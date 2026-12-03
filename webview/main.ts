@@ -113,7 +113,16 @@ btnMcp.addEventListener('click', () => {
 });
 const btnNew = el('button', 'icon-btn', '+') as HTMLButtonElement;
 btnNew.title = 'New Task';
-btnNew.addEventListener('click', () => post({ type: 'session:action', op: 'new' }));
+btnNew.addEventListener('click', () => {
+  // Optimistic UI clear — don't wait on ACP / host round-trip.
+  clearTranscript();
+  state.steps.clear();
+  renderSteps();
+  reviewDock.classList.add('hidden');
+  reviewDock.innerHTML = '';
+  state.review = [];
+  post({ type: 'session:action', op: 'new' });
+});
 header.append(btnHistory, btnMcp, btnNew);
 
 const strip = el('div', 'strip');
@@ -474,12 +483,18 @@ function showBanner(message: string): void {
   bannerHost.appendChild(banner);
 }
 
-function paintThread(thread: ThreadSummary): void {
-  state.activeThreadId = thread.id;
+function clearTranscript(): void {
   transcript.innerHTML = '';
   assistantEl = null;
   state.streamPlain = '';
   state.streamTurnId = '';
+}
+
+function paintThread(thread: ThreadSummary): void {
+  state.activeThreadId = thread.id;
+  clearTranscript();
+  state.steps.clear();
+  renderSteps();
   for (const message of thread.messages) {
     appendMessage(message.role, message.text);
   }
@@ -560,21 +575,24 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       state.activeSessionId = msg.activeSessionId;
       renderDrawers();
       break;
-    case 'threads:list':
+    case 'threads:list': {
+      const previousThreadId = state.activeThreadId;
       state.threads = msg.threads;
       state.activeThreadId = msg.activeThreadId;
       renderDrawers();
       if (msg.activeThreadId) {
         const active = msg.threads.find((t) => t.id === msg.activeThreadId);
-        if (active && !state.running && !state.streamPlain) {
-          // Restore visible UI history without waiting on native session resume.
-          const empty = transcript.childElementCount === 0;
-          if (empty) {
+        if (active && !state.running) {
+          // Always repaint when switching tasks; also restore when transcript is empty.
+          if (msg.activeThreadId !== previousThreadId || transcript.childElementCount === 0) {
             paintThread(active);
           }
         }
+      } else {
+        clearTranscript();
       }
       break;
+    }
     case 'models:catalog':
       state.models = msg.models;
       state.defaultModelId = msg.defaultModelId;

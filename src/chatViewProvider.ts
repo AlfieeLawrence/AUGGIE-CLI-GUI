@@ -68,15 +68,32 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   async newTask(): Promise<void> {
-    await this.ensureStarted();
+    // UI-first: always create/switch the visible thread even if ACP is down.
     const thread = this.threads.create('New Task');
     this.activeThreadId = thread.id;
-    await this.transport.newSession();
-    this.activeSessionId = this.transport.nativeSessionId;
-    this.threads.bindNativeSession(thread.id, this.activeSessionId);
+    this.activeSessionId = undefined;
     this.pushThreads();
-    await this.refreshSessions();
     this.postTurnState('idle');
+
+    try {
+      await this.ensureStarted();
+      if (!this.ready) {
+        throw new Error('Auggie ACP is not ready. Use Reload Session after fixing login/CLI.');
+      }
+      await this.transport.newSession();
+      this.activeSessionId = this.transport.nativeSessionId;
+      this.threads.bindNativeSession(thread.id, this.activeSessionId);
+      this.pushThreads();
+      await this.refreshSessions();
+      this.postTurnState('idle');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({
+        type: 'error:banner',
+        message: `New Task created in the sidebar, but ACP did not restart: ${message}`,
+        recoverable: true,
+      });
+    }
   }
 
   async reloadSession(): Promise<void> {
