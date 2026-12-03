@@ -4,7 +4,6 @@
 .gitignore
 node_modules/**
 src/**
-webview/**
 scripts/**
 **/*.ts
 **/*.map
@@ -16,9 +15,11 @@ TRANSPORT.md
 ACCEPTANCE.md
 AGENTS.md
 **/*.vsix
+webview/main.ts
 
-# Compiled extension + webview must ship in the VSIX (even though dist/ is gitignored).
+# Compiled extension + webview assets must ship in the VSIX (dist/ is gitignored).
 !dist/**
 !media/**
+!webview/styles.css
 !package.json
 !README.md
