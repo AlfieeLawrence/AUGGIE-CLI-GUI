@@ -20,6 +20,7 @@ TRANSPORT.md
 ACCEPTANCE.md
 AGENTS.md
 GEMINI_REVIEW.md
+GEMINI_HANDOFF.md
 _msg.txt
 
 # Exclude everything under dist/webview sources; ship only built JS + CSS.

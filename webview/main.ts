@@ -586,7 +586,9 @@ function renderToolCard(step: StepState): HTMLElement {
   summary.addEventListener('click', () => {
     step.open = !step.open;
     card.classList.toggle('open', !!step.open);
-    if (step.command) post({ type: 'terminal:focus' });
+    if (step.command) {
+      post({ type: 'terminal:focus', callId: step.callId });
+    }
   });
   const preview = el('div', 'preview', step.label !== step.command ? step.label : step.command || '');
   card.append(summary, preview);
@@ -908,10 +910,27 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     case 'error:banner':
       showBanner(msg.message);
       break;
+    case 'feed:divider':
+      appendDivider(msg.text, msg.reason);
+      state.freshContext = true;
+      renderChrome();
+      break;
     default:
       break;
   }
 });
+
+function appendDivider(text: string, reason?: string): void {
+  hideEmptyState();
+  const node = el('div', 'feed-divider');
+  node.title = reason || text;
+  node.appendChild(el('span', '', text));
+  if (reason) {
+    node.appendChild(el('small', '', reason));
+  }
+  transcript.appendChild(node);
+  transcript.scrollTop = transcript.scrollHeight;
+}
 
 renderModelOptions();
 post({ type: 'session:action', op: 'list' });

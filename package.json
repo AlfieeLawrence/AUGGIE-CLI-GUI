@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Fast, credit-efficient Cursor/Copilot-style GUI wrapper for the Auggie CLI 1.x. The extension owns UI + warm ACP transport; Auggie owns sessions, history, indexing, rules, and MCP.",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -86,7 +86,7 @@
   "scripts": {
     "compile": "tsc -p ./ --noEmit && node esbuild.js",
     "watch": "node esbuild.js --watch",
-    "test": "tsc -p ./ --noEmit && tsc -p tsconfig.test.json && node --test dist-test/reviewTracker.test.js",
+    "test": "tsc -p ./ --noEmit && tsc -p tsconfig.test.json && node --test dist-test/*.test.js",
     "spike:session-resume": "node scripts/spike-session-resume.mjs",
     "vscode:prepublish": "tsc -p ./ --noEmit && node esbuild.js --production",
     "package": "npx --yes @vscode/vsce package --no-dependencies"

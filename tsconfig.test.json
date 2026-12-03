@@ -1,6 +1,16 @@
 {
   "extends": "./tsconfig.json",
-  "include": ["src/reviewTracker.ts", "src/reviewTracker.test.ts", "src/types.ts"],
+  "include": [
+    "src/reviewTracker.ts",
+    "src/reviewTracker.test.ts",
+    "src/configOptions.ts",
+    "src/configOptions.test.ts",
+    "src/sessionFiles.ts",
+    "src/sessionFiles.test.ts",
+    "src/ptyText.ts",
+    "src/taskTerminal.test.ts",
+    "src/types.ts"
+  ],
   "exclude": [],
   "compilerOptions": {
     "outDir": "dist-test",

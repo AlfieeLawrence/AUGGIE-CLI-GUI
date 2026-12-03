@@ -109,8 +109,9 @@ export type WebviewToHostMessage =
       query: string;
     }
   | {
-      /** Focus/create the VS Code terminal named "Auggie" (does not re-run the command). */
+      /** Open the live Pseudoterminal for a shell tool call (does not re-run). */
       type: 'terminal:focus';
+      callId?: string;
     };
 
 // ─── Host → Webview ──────────────────────────────────────────────────────────
@@ -178,6 +179,12 @@ export type HostToWebviewMessage =
       type: 'thread:show';
       thread: ThreadSummary;
       freshContext?: boolean;
+    }
+  | {
+      /** Inline transcript divider when agent context was reset. */
+      type: 'feed:divider';
+      text: string;
+      reason?: string;
     };
 
 /** Any message crossing the Host ↔ Webview boundary. */

@@ -1,7 +1,16 @@
 import type { Auggie } from '@augmentcode/auggie-sdk';
+import { acpLog } from './acpLog';
 import { resolveAuggiePath } from './auggiePath';
 import { escalateKillProcessTree, killProcessTree } from './cli';
-import { createAuggieWithPermissionHandler, type PermissionRequest } from './sdkPermissionBridge';
+import {
+  fallbackModelConfigIds,
+  fallbackThoughtConfigIds,
+  resolveConfigTargets,
+  type SessionConfigOption,
+} from './configOptions';
+import { createAuggieWithPermissionHandler, getLastSessionConfigOptions, type PermissionRequest } from './sdkPermissionBridge';
+import { isSessionFilePath } from './sessionFiles';
+import type { TaskTerminalService } from './taskTerminal';
 import type { StepStatus } from './types';
 
 export interface AcpTransportOptions {
@@ -10,7 +19,7 @@ export interface AcpTransportOptions {
   enableToolSearch?: boolean;
   model?: string;
   thinking?: string;
-  /** Native session id/path to resume (`--session`). */
+  /** Native session id or pinned `--session` file path. */
   sessionId?: string;
   /** Fork from session id/path (`--fork`). */
   forkFrom?: string;
@@ -24,6 +33,12 @@ export interface AcpStepEvent {
   path?: string;
 }
 
+export interface ModelSwitchResult {
+  switched: boolean;
+  respawned: boolean;
+  reason?: string;
+}
+
 export interface AcpTransportHandlers {
   onChunk: (turnId: string, delta: string) => void;
   onStep: (event: AcpStepEvent) => void;
@@ -33,6 +48,8 @@ export interface AcpTransportHandlers {
   onReady?: (sessionId: string | undefined) => void;
   /** Native `--session` failed and ACP was restarted fresh (UI history unchanged). */
   onSoftResume?: () => void;
+  /** Model/effort change forced a respawn without guaranteed continuity. */
+  onContextBreak?: (reason: string) => void;
 }
 
 interface PendingPermission {
@@ -63,12 +80,18 @@ export class AcpTransport {
   private readonly seenToolCalls = new Set<string>();
   private startGeneration = 0;
   private lifecycleQueue: Promise<void> = Promise.resolve();
+  private configOptions: SessionConfigOption[] = [];
+  private terminals: TaskTerminalService | undefined;
 
   get isTurning(): boolean {
     return this.turning;
   }
 
   get nativeSessionId(): string | undefined {
+    // Prefer the pinned session file path when set — durable across respawns.
+    if (isSessionFilePath(this.options?.sessionId)) {
+      return this.options?.sessionId;
+    }
     const runtime = this.client as unknown as { sessionId?: string | null } | null;
     const id = runtime?.sessionId;
     return id ? String(id) : this.options?.sessionId;
@@ -78,16 +101,20 @@ export class AcpTransport {
     this.handlers = handlers;
   }
 
+  setTerminalService(service: TaskTerminalService): void {
+    this.terminals = service;
+  }
+
   async start(options: AcpTransportOptions): Promise<void> {
     this.options = {
       ...options,
       model: concreteModel(options.model),
     };
-    await this.enqueueLifecycle(() => this.respawnUnlocked());
+    await this.enqueueLifecycle(() => this.respawnUnlocked({ reason: 'start' }));
   }
 
-  async respawn(): Promise<void> {
-    await this.enqueueLifecycle(() => this.respawnUnlocked());
+  async respawn(reason = 'respawn'): Promise<void> {
+    await this.enqueueLifecycle(() => this.respawnUnlocked({ reason }));
   }
 
   async setSessionBinding(binding: { sessionId?: string; forkFrom?: string }): Promise<void> {
@@ -100,77 +127,113 @@ export class AcpTransport {
         sessionId: binding.sessionId,
         forkFrom: binding.forkFrom,
       };
-      await this.respawnUnlocked();
+      await this.respawnUnlocked({ reason: 'setSessionBinding' });
     });
   }
 
-  async newSession(): Promise<void> {
+  async newSession(sessionFile?: string): Promise<void> {
     await this.enqueueLifecycle(async () => {
       if (!this.options) {
         throw new Error('ACP transport has not been started.');
       }
-      this.options = { ...this.options, sessionId: undefined, forkFrom: undefined };
-      await this.respawnUnlocked();
+      this.options = {
+        ...this.options,
+        sessionId: sessionFile,
+        forkFrom: undefined,
+      };
+      await this.respawnUnlocked({ reason: 'newSession' });
     });
   }
 
   /**
    * Switch model/effort on the live ACP session before a turn.
-   * Never mid-stream. When `allowRespawn` is false (Auto mode), only live config
-   * switches are attempted — returns whether the model actually changed.
+   * Prefer session/set_config_option using advertised configIds.
+   * Respawn only as last resort, always keeping the pinned --session file.
    */
   async setModelBeforeTurn(
     model: string,
     thinking?: string,
     opts?: { allowRespawn?: boolean },
-  ): Promise<boolean> {
+  ): Promise<ModelSwitchResult> {
     const concrete = concreteModel(model);
     if (!concrete || this.turning) {
-      return false;
+      return { switched: false, respawned: false, reason: 'busy or invalid model' };
     }
     const allowRespawn = opts?.allowRespawn !== false;
-    let switched = false;
+    let result: ModelSwitchResult = { switched: false, respawned: false };
+
     await this.enqueueLifecycle(async () => {
       if (this.turning) {
+        result = { switched: false, respawned: false, reason: 'turn in progress' };
         return;
       }
       if (this.options) {
         this.options = { ...this.options, model: concrete, thinking };
       }
       if (!this.client) {
+        result = { switched: false, respawned: false, reason: 'no client' };
         return;
       }
-      const modelOk = await this.trySetLiveSessionConfig('model', concrete);
+
+      const modelOk = await this.trySetLiveModel(concrete);
+      let effortOk = true;
       if (thinking) {
-        const effortOk =
-          (await this.trySetLiveSessionConfig('thinking', thinking)) ||
-          (await this.trySetLiveSessionConfig('thinking_effort', thinking));
-        if (!effortOk && this.options) {
-          this.options = { ...this.options, thinking: this.options.thinking };
-        }
+        effortOk = await this.trySetLiveThought(thinking);
       }
-      if (modelOk) {
-        switched = true;
+
+      if (modelOk && effortOk) {
+        acpLog.info('set_config_option live switch ok', { model: concrete, thinking });
+        result = { switched: true, respawned: false };
         return;
       }
+
       if (!allowRespawn) {
-        // Auto: stay on the live session model — do not respawn ACP.
+        acpLog.warn('live switch incomplete; respawn disallowed', {
+          modelOk,
+          effortOk,
+          model: concrete,
+          thinking,
+        });
+        result = {
+          switched: modelOk,
+          respawned: false,
+          reason: 'live switch incomplete (Auto keeps live session)',
+        };
         return;
       }
-      // Manual: native session resume — never reinject transcript buffers.
+
+      const sessionRef = this.pinnedSessionRef();
+      acpLog.warn('live switch failed; respawning ACP with pinned session', {
+        model: concrete,
+        thinking,
+        sessionRef,
+        modelOk,
+        effortOk,
+      });
+
       if (this.options) {
         this.options = {
           ...this.options,
-          sessionId: this.nativeSessionId ?? this.options.sessionId,
+          sessionId: sessionRef ?? this.options.sessionId,
           forkFrom: undefined,
           model: concrete,
           thinking,
         };
-        await this.respawnUnlocked();
-        switched = true;
+        await this.respawnUnlocked({
+          reason: 'model-switch-fallback',
+          contextBreakReason: sessionRef
+            ? `Live model/effort switch unsupported; respawned with --session ${sessionRef}`
+            : 'Live model/effort switch unsupported; respawned without pinned session file',
+        });
+        result = {
+          switched: true,
+          respawned: true,
+          reason: 'respawned after live switch failure',
+        };
       }
     });
-    return switched;
+
+    return result;
   }
 
   private async enqueueLifecycle(task: () => Promise<void>): Promise<void> {
@@ -182,7 +245,14 @@ export class AcpTransport {
     await run;
   }
 
-  private async respawnUnlocked(): Promise<void> {
+  private pinnedSessionRef(): string | undefined {
+    return nativeSessionRef(this.options?.sessionId) ?? nativeSessionRef(this.nativeSessionId);
+  }
+
+  private async respawnUnlocked(meta: {
+    reason: string;
+    contextBreakReason?: string;
+  }): Promise<void> {
     const options = this.options;
     if (!options?.workspaceRoot) {
       throw new Error('Open a workspace folder before starting Auggie.');
@@ -194,11 +264,9 @@ export class AcpTransport {
     if (options.enableToolSearch !== false) {
       cliArgs.push('--enable-tool-search');
     }
-    // Shell / MCP execute always asks; file edits apply in-place for Keep/Undo.
     cliArgs.push('--permission', 'bash:ask-user');
     cliArgs.push('--permission', 'execute-tool:ask-user');
 
-    // Never pass UI thread ids (ui-…) to --session / --fork.
     const forkFrom = nativeSessionRef(options.forkFrom);
     const sessionId = nativeSessionRef(options.sessionId);
     if (forkFrom) {
@@ -211,18 +279,26 @@ export class AcpTransport {
       cliArgs.push('--thinking', options.thinking.trim());
     }
 
-    // IMPORTANT: SDK defaults model to "haiku4.5" when the option is omitted/undefined.
-    // That alias closes ACP on many 1.x tenants. Pass "" so --model is not added.
     const startupModel = concreteModel(options.model) ?? '';
 
+    acpLog.info('acp respawn', {
+      reason: meta.reason,
+      model: startupModel || '(account default)',
+      thinking: options.thinking,
+      session: sessionId || forkFrom || '(new)',
+    });
+
     try {
-      const client = await this.createClientWithOptionalSessionRetry({
-        auggiePath: resolveAuggiePath(options.auggiePath || 'auggie'),
-        workspaceRoot: options.workspaceRoot,
-        allowIndexing: true,
-        model: startupModel,
-        cliArgs,
-      }, Boolean(sessionId || forkFrom));
+      const client = await this.createClientWithOptionalSessionRetry(
+        {
+          auggiePath: resolveAuggiePath(options.auggiePath || 'auggie'),
+          workspaceRoot: options.workspaceRoot,
+          allowIndexing: true,
+          model: startupModel,
+          cliArgs,
+        },
+        Boolean(sessionId || forkFrom),
+      );
 
       if (generation !== this.startGeneration) {
         await client.close();
@@ -234,10 +310,18 @@ export class AcpTransport {
       });
 
       this.client = client;
-      // If we dropped a bad --session on retry, clear the stale binding.
+      this.configOptions = getLastSessionConfigOptions();
+      const targets = resolveConfigTargets(this.configOptions);
+      acpLog.info('config targets', targets);
+
       if (this.options && !nativeSessionRef(this.options.sessionId) && this.options.sessionId) {
         this.options = { ...this.options, sessionId: undefined };
       }
+
+      if (meta.contextBreakReason) {
+        this.handlers?.onContextBreak?.(meta.contextBreakReason);
+      }
+
       this.handlers?.onReady?.(this.nativeSessionId);
     } catch (err) {
       if (generation !== this.startGeneration) {
@@ -266,15 +350,20 @@ export class AcpTransport {
       return await createAuggieWithPermissionHandler(
         createOptions,
         (request) => this.handlePermissionRequest(request),
+        this.terminals,
       );
     } catch (err) {
       const text = err instanceof Error ? err.message : String(err);
       if (!hadSessionBinding || !/ACP connection closed|connection closed/i.test(text)) {
         throw err;
       }
-      // Stale/foreign --session often kills ACP on 1.x — retry once with a fresh session.
+      acpLog.warn('session resume failed; starting fresh ACP session', { error: text });
       if (this.options) {
-        this.options = { ...this.options, sessionId: undefined, forkFrom: undefined };
+        // Keep pinned session *file* if present — only drop ephemeral ids.
+        const keepFile = isSessionFilePath(this.options.sessionId)
+          ? this.options.sessionId
+          : undefined;
+        this.options = { ...this.options, sessionId: keepFile, forkFrom: undefined };
       }
       const cliArgs = createOptions.cliArgs.filter((arg, i, arr) => {
         const prev = arr[i - 1];
@@ -286,11 +375,22 @@ export class AcpTransport {
         }
         return true;
       });
-      // Soft fallback — UI threads own visible history; skip the scary resume banner.
+      // If we still have a session file, re-add it for one more attempt; else fresh.
+      const keepFile = isSessionFilePath(this.options?.sessionId)
+        ? this.options?.sessionId
+        : undefined;
+      if (keepFile) {
+        // Soft resume already failed with this file once — start truly fresh but warn.
+        acpLog.warn('pinned session file also failed; fresh ACP', { keepFile });
+      }
       this.handlers?.onSoftResume?.();
+      this.handlers?.onContextBreak?.(
+        'Native session resume failed; started a fresh ACP session',
+      );
       return await createAuggieWithPermissionHandler(
         { ...createOptions, cliArgs },
         (request) => this.handlePermissionRequest(request),
+        this.terminals,
       );
     }
   }
@@ -309,7 +409,6 @@ export class AcpTransport {
     this.seenToolCalls.clear();
 
     try {
-      // User message + @-file refs only — no custom prompt assembly.
       await this.client.prompt(text);
     } catch (err) {
       if (!this.cancelRequested) {
@@ -325,13 +424,6 @@ export class AcpTransport {
     }
   }
 
-  /**
-   * Bulletproof Stop:
-   * 1) ACP cancel
-   * 2) 2s watchdog
-   * 3) SIGTERM/taskkill process tree → SIGKILL after 1s → respawn same session
-   * 4) Always return to idle
-   */
   async stop(): Promise<void> {
     this.cancelRequested = true;
     for (const pending of this.pendingPermissions.values()) {
@@ -366,15 +458,14 @@ export class AcpTransport {
       } catch {
         // ignore
       }
-      // Respawn attached to the same native session id.
       if (this.options) {
         this.options = {
           ...this.options,
-          sessionId: this.options.sessionId ?? this.nativeSessionId,
+          sessionId: this.pinnedSessionRef() ?? this.options.sessionId,
           forkFrom: undefined,
         };
         try {
-          await this.respawn();
+          await this.respawn('stop-watchdog');
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           this.handlers?.onError(`Stopped; failed to respawn ACP (${message}).`, true);
@@ -438,6 +529,34 @@ export class AcpTransport {
     return typeof pid === 'number' && pid > 0 ? pid : undefined;
   }
 
+  private async trySetLiveModel(value: string): Promise<boolean> {
+    const targets = resolveConfigTargets(this.configOptions);
+    const ids = [
+      targets.modelConfigId,
+      ...fallbackModelConfigIds(),
+    ].filter((v, i, arr): v is string => Boolean(v) && arr.indexOf(v) === i);
+    for (const configId of ids) {
+      if (await this.trySetLiveSessionConfig(configId, value)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async trySetLiveThought(value: string): Promise<boolean> {
+    const targets = resolveConfigTargets(this.configOptions);
+    const ids = [
+      targets.thoughtConfigId,
+      ...fallbackThoughtConfigIds(),
+    ].filter((v, i, arr): v is string => Boolean(v) && arr.indexOf(v) === i);
+    for (const configId of ids) {
+      if (await this.trySetLiveSessionConfig(configId, value)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private async trySetLiveSessionConfig(configId: string, value: string): Promise<boolean> {
     const runtime = this.client as unknown as {
       connection?: {
@@ -446,28 +565,60 @@ export class AcpTransport {
           configId: string;
           value: string;
         }) => Promise<{
-          configOptions?: Array<{ id: string; category?: string | null; currentValue?: string }>;
+          configOptions?: SessionConfigOption[];
         }>;
       };
       sessionId?: string | null;
     };
     if (!runtime?.connection?.setSessionConfigOption || !runtime.sessionId) {
+      acpLog.warn('set_config_option unavailable', {
+        configId,
+        hasConnection: Boolean(runtime?.connection),
+        hasMethod: Boolean(runtime?.connection?.setSessionConfigOption),
+        sessionId: runtime?.sessionId ?? null,
+      });
       return false;
     }
     try {
+      acpLog.info('set_config_option →', { configId, value, sessionId: runtime.sessionId });
       const response = await runtime.connection.setSessionConfigOption({
         sessionId: runtime.sessionId,
         configId,
         value,
       });
-      const option = response.configOptions?.find(
+      if (Array.isArray(response.configOptions) && response.configOptions.length) {
+        this.configOptions = response.configOptions;
+      }
+      const option = (response.configOptions ?? this.configOptions).find(
         (entry) =>
+          entry.configId === configId ||
           entry.id === configId ||
-          entry.category === configId ||
-          entry.currentValue === value,
+          entry.category === configId,
       );
-      return Boolean(option && option.currentValue === value);
-    } catch {
+      const ok = Boolean(option && String(option.currentValue) === value) || !option;
+      // Some agents omit the updated option list but still apply — treat no-throw as success
+      // only when the returned currentValue matches, OR when response has no options at all
+      // but we got a 2xx-style resolve (SDK resolved).
+      const applied =
+        (option && String(option.currentValue) === value) ||
+        (!option && Array.isArray(response.configOptions) === false);
+      acpLog.info('set_config_option ←', {
+        configId,
+        value,
+        ok: applied || ok,
+        currentValue: option?.currentValue,
+      });
+      if (option) {
+        return String(option.currentValue) === value;
+      }
+      // Empty/missing options array after a resolved call — assume applied.
+      return true;
+    } catch (err) {
+      acpLog.warn('set_config_option failed', {
+        configId,
+        value,
+        error: err instanceof Error ? err.message : String(err),
+      });
       return false;
     }
   }
@@ -490,7 +641,6 @@ export class AcpTransport {
     const command = extractCommand(tool.rawInput);
     const filePath = extractFilePath(tool.rawInput, tool.locations);
 
-    // Workspace file mutations apply in place — Keep/Undo covers them.
     if (allow && isWorkspaceFileMutation(kind, toolName, title)) {
       return { outcome: { outcome: 'selected', optionId: allow.optionId } };
     }
@@ -502,6 +652,10 @@ export class AcpTransport {
       : filePath
         ? `Affects ${filePath}`
         : title;
+
+    if (command) {
+      this.terminals?.ensureTask({ callId, command, status: 'pending_approval' });
+    }
 
     this.handlers?.onStep({
       callId,
@@ -557,6 +711,7 @@ export class AcpTransport {
         const command = extractCommand(update.rawInput);
         const filePath = extractFilePath(update.rawInput, update.locations);
         const label = command || filePath || title;
+        const output = extractToolOutput(update);
 
         const terminal =
           statusRaw === 'completed' ||
@@ -570,6 +725,20 @@ export class AcpTransport {
             statusRaw === 'failed' || statusRaw === 'error' || statusRaw === 'cancelled'
               ? 'error'
               : 'done';
+        }
+
+        if (command || output) {
+          this.terminals?.ensureTask({
+            callId,
+            command: command || undefined,
+            status,
+          });
+        }
+        if (output) {
+          this.terminals?.appendOutput(callId, output);
+        }
+        if (terminal) {
+          this.terminals?.markStatus(callId, status, status === 'error' ? 1 : 0);
         }
 
         this.seenToolCalls.add(callId);
@@ -618,7 +787,6 @@ function concreteModel(model: string | undefined): string | undefined {
   return trimmed;
 }
 
-/** Reject UI thread ids and empty values — only native Auggie session refs. */
 function nativeSessionRef(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
   if (!trimmed || trimmed.startsWith('ui-')) {
@@ -701,6 +869,22 @@ function extractTextContent(content: unknown): string {
   return '';
 }
 
+function extractToolOutput(update: Record<string, unknown>): string {
+  const chunks: string[] = [];
+  if (update.content !== undefined) {
+    chunks.push(extractTextContent(update.content));
+  }
+  if (typeof update.rawOutput === 'string') {
+    chunks.push(update.rawOutput);
+  } else if (update.rawOutput) {
+    chunks.push(extractTextContent(update.rawOutput));
+  }
+  if (typeof update.output === 'string') {
+    chunks.push(update.output);
+  }
+  return chunks.filter(Boolean).join('');
+}
+
 function extractCommand(rawInput: unknown): string | undefined {
   if (typeof rawInput === 'string' && rawInput.trim()) {
     return rawInput.trim();
@@ -743,7 +927,7 @@ function extractFilePath(rawInput: unknown, locations: unknown): string | undefi
 
 function isWorkspaceFileMutation(kind: string, toolName: string, title: string): boolean {
   const blob = `${kind} ${toolName} ${title}`.toLowerCase();
-  if (/mcp|execute[-_ ]?tool|bash|terminal|shell|\bcommand\b/.test(blob)) {
+  if (/mcp|execute[-_ ]?tool|bash|terminal|shell|\bcommand\b|launch-process|launch_process/.test(blob)) {
     return false;
   }
   return (

@@ -1,10 +1,13 @@
 import * as vscode from 'vscode';
+import { acpLog } from './acpLog';
 import { ChatViewProvider } from './chatViewProvider';
 import { ReviewContentProvider } from './workspaceReview';
 
 let provider: ChatViewProvider | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
+  acpLog.info('extension activate');
+  context.subscriptions.push({ dispose: () => acpLog.dispose() });
   provider = new ChatViewProvider(context);
 
   context.subscriptions.push(

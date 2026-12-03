@@ -1,10 +1,13 @@
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { acpLog } from './acpLog';
 import { AcpTransport, isVirtualAutoModel } from './acpTransport';
 import { ModelCatalog } from './modelCatalog';
 import { PassthroughModelRouter, type ModelRouter } from './modelRouter';
+import { ensureSessionFile, sessionFileForThread } from './sessionFiles';
 import { SessionService } from './sessionService';
+import { TaskTerminalService } from './taskTerminal';
 import { ThreadStore } from './threadStore';
 import type {
   HostToWebviewMessage,
@@ -17,6 +20,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private view?: vscode.WebviewView;
   private transport = new AcpTransport();
+  private readonly terminals = new TaskTerminalService();
   private sessions?: SessionService;
   private review?: WorkspaceReview;
   private readonly catalog = new ModelCatalog();
@@ -37,10 +41,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   constructor(private readonly context: vscode.ExtensionContext) {
     this.threads = new ThreadStore(context);
     this.router = new PassthroughModelRouter(this.catalog);
+    this.terminals.setStopHandler(() => {
+      void this.transport.stop();
+    });
+    this.transport.setTerminalService(this.terminals);
     const cfg = vscode.workspace.getConfiguration('auggieChat');
     const saved = (cfg.get<string>('defaultModel') || '').trim();
     // Virtual Auto ids must never seed ACP startup.
     this.activeModel = isVirtualAutoModel(saved) ? '' : saved;
+  }
+
+  /** Durable `--session` file for a UI thread (created under storageUri). */
+  private pinSessionFile(threadId: string): string {
+    const file = ensureSessionFile(sessionFileForThread(this.context, threadId));
+    this.threads.bindNativeSession(threadId, file);
+    return file;
   }
 
   private get extensionUri(): vscode.Uri {
@@ -77,7 +92,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   async newTask(): Promise<void> {
     const thread = this.threads.create('New chat');
     this.activeThreadId = thread.id;
-    this.activeSessionId = undefined;
+    const sessionFile = this.pinSessionFile(thread.id);
+    this.activeSessionId = sessionFile;
     this.freshContext = false;
     this.pushThreads();
     this.post({ type: 'thread:show', thread, freshContext: false });
@@ -89,8 +105,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (!this.ready) {
         throw new Error('Auggie ACP is not ready. Click Reload after fixing login/CLI.');
       }
-      await this.transport.newSession();
-      this.activeSessionId = this.transport.nativeSessionId;
+      await this.transport.newSession(sessionFile);
+      this.activeSessionId = this.transport.nativeSessionId ?? sessionFile;
       this.threads.bindNativeSession(thread.id, this.activeSessionId);
       this.pushThreads();
       await this.refreshSessions();
@@ -116,6 +132,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // ignore
     }
     this.transport = new AcpTransport();
+    this.transport.setTerminalService(this.terminals);
 
     try {
       await this.ensureStarted();
@@ -136,7 +153,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   dispose(): void {
     void this.transport.dispose();
+    this.terminals.dispose();
     this.review?.dispose();
+    acpLog.dispose();
   }
 
   private workspaceRoot(): string | undefined {
@@ -190,9 +209,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (!this.activeThreadId) {
         const existing = this.threads.list()[0];
         this.activeThreadId = existing?.id ?? this.threads.create('New chat').id;
-        this.activeSessionId = existing?.nativeSessionId ?? this.activeSessionId;
       }
+      // Always pin a durable session file for the active thread.
+      this.activeSessionId = this.pinSessionFile(this.activeThreadId);
 
+      this.transport.setTerminalService(this.terminals);
       this.transport.setHandlers({
         onChunk: (turnId, delta) => {
           if (turnId !== this.currentTurnId) {
@@ -221,15 +242,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         },
         onError: (message, recoverable) => {
           if (/native session resume failed|ui history is unchanged|started a fresh acp session/i.test(message)) {
-            this.freshContext = true;
-            this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
+            this.markFreshContext(message);
             return;
           }
           this.post({ type: 'error:banner', message, recoverable });
         },
         onSoftResume: () => {
-          this.freshContext = true;
-          this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
+          this.markFreshContext('Native session resume failed; started a fresh ACP session');
+        },
+        onContextBreak: (reason) => {
+          this.markFreshContext(reason);
         },
         onReady: (sessionId) => {
           this.activeSessionId = sessionId ?? this.activeSessionId;
@@ -310,7 +332,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           });
           break;
         case 'terminal:focus':
-          await focusAuggieTerminal();
+          if (msg.callId) {
+            this.terminals.open(msg.callId);
+          } else {
+            focusAuggieTerminal();
+          }
           break;
         default:
           break;
@@ -368,17 +394,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     if (decision.model && (decision.model !== this.activeModel || decision.thinking)) {
-      const switched = await this.transport.setModelBeforeTurn(
+      const switchResult = await this.transport.setModelBeforeTurn(
         decision.model,
         decision.thinking,
         { allowRespawn: !decision.liveSwitchOnly },
       );
-      if (switched) {
+      if (switchResult.switched) {
         this.activeModel = decision.model;
       } else if (!decision.liveSwitchOnly) {
         this.activeModel = decision.model;
       }
-      // Auto live-switch miss: keep this.activeModel unchanged.
+      if (switchResult.respawned) {
+        // onContextBreak already fires Fresh context + divider from transport.
+        acpLog.warn('model switch used ACP respawn', switchResult);
+      }
     } else if (decision.model) {
       this.activeModel = decision.model;
     }
@@ -487,7 +516,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.pushThreads();
     }
 
-    const nativeId = thread?.nativeSessionId ?? (thread ? undefined : sessionId);
+    const sessionFile = thread ? this.pinSessionFile(thread.id) : undefined;
+    const nativeId = sessionFile ?? thread?.nativeSessionId ?? (thread ? undefined : sessionId);
     if (nativeId) {
       try {
         await this.transport.setSessionBinding({ sessionId: nativeId });
@@ -495,13 +525,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (thread) {
           this.threads.bindNativeSession(thread.id, this.activeSessionId);
         }
-        // If soft-resume callback fired during bind, freshContext is already true.
       } catch {
-        this.freshContext = true;
+        this.markFreshContext('Native session resume failed; started a fresh ACP session');
       }
     } else if (thread) {
-      // No native binding — agent will use whatever warm session is live.
-      this.freshContext = true;
+      this.markFreshContext('No pinned session file for this chat');
     }
 
     if (thread) {
@@ -702,6 +730,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     } catch {
       // stats are best-effort after a turn
     }
+  }
+
+  private markFreshContext(reason: string): void {
+    this.freshContext = true;
+    acpLog.warn('context break', { reason });
+    this.post({
+      type: 'feed:divider',
+      text: 'Fresh agent session',
+      reason,
+    });
+    this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
   }
 
   private postTurnState(status: 'idle' | 'running', routeReason?: string): void {

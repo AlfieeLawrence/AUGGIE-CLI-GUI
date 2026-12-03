@@ -11,7 +11,10 @@ export interface ThreadRecord {
   id: string;
   title: string;
   updatedAt: string;
-  /** Native Auggie session id when known — may fail to restore agent context on prerelease CLI. */
+  /**
+   * Pinned Auggie `--session` file path (preferred) or ephemeral session id.
+   * File paths live under extension storageUri/sessions/.
+   */
   nativeSessionId?: string;
   messages: ThreadMessage[];
 }
