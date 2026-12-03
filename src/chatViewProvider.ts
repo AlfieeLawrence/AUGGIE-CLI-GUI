@@ -59,27 +59,32 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         vscode.Uri.joinPath(this.extensionUri, 'webview'),
       ],
     };
+
+    // Register before HTML so early webview posts are never dropped.
+    this.context.subscriptions.push(
+      webviewView.webview.onDidReceiveMessage((msg: WebviewToHostMessage) => {
+        void this.onMessage(msg);
+      }),
+    );
+
     webviewView.webview.html = this.getHtml(webviewView.webview);
-    webviewView.webview.onDidReceiveMessage((msg: WebviewToHostMessage) => {
-      void this.onMessage(msg);
-    });
     this.pushThreads();
     void this.ensureStarted();
   }
 
   async newTask(): Promise<void> {
-    // UI-first: always create/switch the visible thread even if ACP is down.
     const thread = this.threads.create('New Task');
     this.activeThreadId = thread.id;
     this.activeSessionId = undefined;
     this.pushThreads();
     this.post({ type: 'thread:show', thread });
     this.postTurnState('idle');
+    void vscode.window.setStatusBarMessage(`Auggie: New Task (${thread.title})`, 2500);
 
     try {
       await this.ensureStarted();
       if (!this.ready) {
-        throw new Error('Auggie ACP is not ready. Use Reload Session after fixing login/CLI.');
+        throw new Error('Auggie ACP is not ready. Click Reload after fixing login/CLI.');
       }
       await this.transport.newSession();
       this.activeSessionId = this.transport.nativeSessionId;
@@ -91,25 +96,39 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const message = err instanceof Error ? err.message : String(err);
       this.post({
         type: 'error:banner',
-        message: `New Task is ready in the UI. ACP restart pending: ${message}`,
+        message: `New Task created. ACP still down: ${message}`,
         recoverable: true,
       });
     }
   }
 
   async reloadSession(): Promise<void> {
-    await this.ensureStarted();
-    if (!this.ready) {
-      return;
+    void vscode.window.setStatusBarMessage('Auggie: Reloading session…', 2500);
+    this.ready = false;
+    this.startPromise = undefined;
+
+    try {
+      await this.transport.dispose();
+    } catch {
+      // ignore
     }
-    if (this.activeSessionId) {
-      await this.transport.setSessionBinding({ sessionId: this.activeSessionId });
-    } else {
-      await this.transport.respawn();
+    this.transport = new AcpTransport();
+
+    try {
+      await this.ensureStarted();
+      if (!this.ready) {
+        throw new Error('ACP did not become ready. Check `auggie login` and the model catalog.');
+      }
+      await this.refreshMcp();
+      await this.refreshModels();
+      this.pushThreads();
+      this.postTurnState('idle');
+      void vscode.window.setStatusBarMessage('Auggie: Session reloaded', 2500);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'error:banner', message: `Reload failed: ${message}`, recoverable: true });
+      void vscode.window.showErrorMessage(`Auggie reload failed: ${message}`);
     }
-    await this.refreshMcp();
-    await this.refreshModels();
-    this.postTurnState('idle');
   }
 
   dispose(): void {
@@ -588,6 +607,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private getHtml(webview: vscode.Webview): string {
+    const version = this.context.extension.packageJSON.version ?? 'dev';
     const scriptUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview.js'),
     );
@@ -595,19 +615,45 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       vscode.Uri.joinPath(this.extensionUri, 'webview', 'styles.css'),
     );
     const nonce = getNonce();
+    // Cache-bust so VSIX updates don't keep a stale webview.js after install.
+    const scriptSrc = scriptUri.with({ query: `v=${encodeURIComponent(String(version)) })}`;
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy"
-    content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}; img-src ${webview.cspSource} data:;" />
+    content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${webview.cspSource} data:;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="stylesheet" href="${styleUri}" />
   <title>Auggie</title>
 </head>
 <body>
+  <div class="chrome">
+    <strong>Auggie</strong>
+    <span style="flex:1"></span>
+    <button type="button" class="text-btn" id="chrome-new" title="New Task">New</button>
+    <button type="button" class="text-btn" id="chrome-reload" title="Reload Session">Reload</button>
+  </div>
   <div id="app"></div>
-  <script nonce="${nonce}" src="${scriptUri}"></script>
+  <script nonce="${nonce}">
+    (function () {
+      const api = acquireVsCodeApi();
+      window.__auggieVscode = api;
+      var newBtn = document.getElementById('chrome-new');
+      var reloadBtn = document.getElementById('chrome-reload');
+      if (newBtn) {
+        newBtn.addEventListener('click', function () {
+          api.postMessage({ type: 'session:action', op: 'new' });
+        });
+      }
+      if (reloadBtn) {
+        reloadBtn.addEventListener('click', function () {
+          api.postMessage({ type: 'mcp:action', op: 'reloadSession' });
+        });
+      }
+    })();
+  </script>
+  <script nonce="${nonce}" src="${scriptSrc}"></script>
 </body>
 </html>`;
   }

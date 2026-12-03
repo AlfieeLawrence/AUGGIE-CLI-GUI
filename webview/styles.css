@@ -22,6 +22,8 @@ html, body {
   font-size: var(--vscode-font-size);
   color: var(--vscode-foreground);
   background: var(--vscode-sideBar-background);
+  display: flex;
+  flex-direction: column;
 }
 
 body.vscode-dark, body.vscode-high-contrast:not(.vscode-high-contrast-light) { color-scheme: dark; }
@@ -37,6 +39,21 @@ button, select, textarea, input {
   flex-direction: column;
   height: 100%;
   min-height: 0;
+  flex: 1;
+}
+
+.chrome {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  background: var(--vscode-sideBar-background);
+}
+
+.chrome strong {
+  font-size: 13px;
 }
 
 .header {

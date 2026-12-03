@@ -12,9 +12,17 @@ declare function acquireVsCodeApi(): {
   setState(state: unknown): void;
 };
 
-const vscode = acquireVsCodeApi();
+type VsCodeApi = ReturnType<typeof acquireVsCodeApi>;
 
-marked.setOptions({ gfm: true, breaks: true });
+// Inline HTML bootstrap may already have called acquireVsCodeApi() (only allowed once).
+const vscode: VsCodeApi =
+  (window as unknown as { __auggieVscode?: VsCodeApi }).__auggieVscode ?? acquireVsCodeApi();
+
+try {
+  marked.setOptions({ gfm: true, breaks: true });
+} catch {
+  // markdown optional at boot — never block chrome controls
+}
 
 interface StepState {
   callId: string;
@@ -92,6 +100,7 @@ function el<K extends keyof HTMLElementTagNameMap>(
 const header = el('div', 'header');
 header.appendChild(el('h1', '', 'Auggie'));
 const btnHistory = el('button', 'icon-btn', '◷') as HTMLButtonElement;
+btnHistory.type = 'button';
 btnHistory.title = 'Sessions';
 btnHistory.addEventListener('click', () => {
   state.historyOpen = !state.historyOpen;
@@ -102,6 +111,7 @@ btnHistory.addEventListener('click', () => {
   }
 });
 const btnMcp = el('button', 'icon-btn', '⌁') as HTMLButtonElement;
+btnMcp.type = 'button';
 btnMcp.title = 'MCP';
 btnMcp.addEventListener('click', () => {
   state.mcpOpen = !state.mcpOpen;
@@ -111,27 +121,8 @@ btnMcp.addEventListener('click', () => {
     post({ type: 'mcp:action', op: 'refresh' });
   }
 });
-const btnNew = el('button', 'text-btn', 'New') as HTMLButtonElement;
-btnNew.type = 'button';
-btnNew.title = 'New Task';
-btnNew.addEventListener('click', (event) => {
-  event.preventDefault();
-  event.stopPropagation();
-  try {
-    clearTranscript();
-    state.steps.clear();
-    renderSteps();
-    state.review = [];
-    if (reviewDock) {
-      reviewDock.classList.add('hidden');
-      reviewDock.innerHTML = '';
-    }
-  } catch {
-    // still post to host
-  }
-  post({ type: 'session:action', op: 'new' });
-});
-header.append(btnHistory, btnMcp, btnNew);
+header.append(btnHistory, btnMcp);
+// New / Reload live in static HTML chrome (inline handlers) so they work even if this bundle fails.
 
 const strip = el('div', 'strip');
 const chipModel = el('span', 'chip', 'model');

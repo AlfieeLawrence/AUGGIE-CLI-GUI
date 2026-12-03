@@ -25,13 +25,21 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('auggieChat.newTask', async () => {
-      await provider?.newTask();
+      if (!provider) {
+        void vscode.window.showErrorMessage('Auggie is not active yet.');
+        return;
+      }
+      await provider.newTask();
     }),
   );
 
   context.subscriptions.push(
     vscode.commands.registerCommand('auggieChat.reloadSession', async () => {
-      await provider?.reloadSession();
+      if (!provider) {
+        void vscode.window.showErrorMessage('Auggie is not active yet.');
+        return;
+      }
+      await provider.reloadSession();
     }),
   );
 
