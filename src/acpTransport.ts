@@ -270,10 +270,7 @@ export class AcpTransport {
         }
         return true;
       });
-      this.handlers?.onError(
-        'Native session resume failed; started a fresh ACP session. UI history is unchanged.',
-        true,
-      );
+      // Soft fallback — UI threads own visible history; skip the scary resume banner.
       return await createAuggieWithPermissionHandler(
         { ...createOptions, cliArgs },
         (request) => this.handlePermissionRequest(request),

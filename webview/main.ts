@@ -14,14 +14,13 @@ declare function acquireVsCodeApi(): {
 
 type VsCodeApi = ReturnType<typeof acquireVsCodeApi>;
 
-// Inline HTML bootstrap may already have called acquireVsCodeApi() (only allowed once).
 const vscode: VsCodeApi =
   (window as unknown as { __auggieVscode?: VsCodeApi }).__auggieVscode ?? acquireVsCodeApi();
 
 try {
   marked.setOptions({ gfm: true, breaks: true });
 } catch {
-  // markdown optional at boot — never block chrome controls
+  // ignore
 }
 
 interface StepState {
@@ -37,12 +36,6 @@ interface ReviewFile {
   status: string;
 }
 
-interface SessionSummary {
-  id: string;
-  title: string;
-  updatedAt: string;
-}
-
 interface McpServer {
   name: string;
   status: string;
@@ -51,7 +44,7 @@ interface McpServer {
 const state = {
   running: false,
   activeModel: '',
-  mode: 'auto' as 'manual' | 'auto',
+  mode: 'manual' as 'manual' | 'auto',
   manualModel: '',
   contextPct: undefined as number | undefined,
   cost: undefined as string | undefined,
@@ -59,9 +52,7 @@ const state = {
   steps: new Map<string, StepState>(),
   stepsOpen: true,
   review: [] as ReviewFile[],
-  sessions: [] as SessionSummary[],
   threads: [] as ThreadSummary[],
-  activeSessionId: undefined as string | undefined,
   activeThreadId: undefined as string | undefined,
   models: [] as CatalogModelInfo[],
   defaultModelId: undefined as string | undefined,
@@ -70,11 +61,10 @@ const state = {
   mcpOpen: false,
   streamPlain: '',
   streamTurnId: '',
-  fileResults: [] as string[],
-  suggestOpen: false,
 };
 
 const app = document.getElementById('app')!;
+const chromeEl = document.querySelector('.chrome') as HTMLElement | null;
 
 function post(msg: WebviewToHostMessage): void {
   vscode.postMessage(msg);
@@ -95,52 +85,92 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
-// ── Layout ───────────────────────────────────────────────────────────────────
+function modelLabel(id: string): string {
+  return state.models.find((m) => m.id === id)?.label || id || 'Model';
+}
 
-const header = el('div', 'header');
-header.appendChild(el('h1', '', 'Auggie'));
-const btnHistory = el('button', 'icon-btn', '◷') as HTMLButtonElement;
-btnHistory.type = 'button';
-btnHistory.title = 'Sessions';
-btnHistory.addEventListener('click', () => {
-  state.historyOpen = !state.historyOpen;
-  state.mcpOpen = false;
-  renderDrawers();
-  if (state.historyOpen) {
-    post({ type: 'session:action', op: 'list' });
+function relativeTime(iso: string): string {
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) {
+    return '';
   }
-});
-const btnMcp = el('button', 'icon-btn', '⌁') as HTMLButtonElement;
-btnMcp.type = 'button';
-btnMcp.title = 'MCP';
-btnMcp.addEventListener('click', () => {
-  state.mcpOpen = !state.mcpOpen;
-  state.historyOpen = false;
-  renderDrawers();
-  if (state.mcpOpen) {
-    post({ type: 'mcp:action', op: 'refresh' });
-  }
-});
-header.append(btnHistory, btnMcp);
-// New / Reload live in static HTML chrome (inline handlers) so they work even if this bundle fails.
+  const delta = Date.now() - t;
+  const mins = Math.round(delta / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.round(hours / 24);
+  if (days < 14) return `${days}d ago`;
+  return new Date(t).toLocaleDateString();
+}
 
-const strip = el('div', 'strip');
-const chipModel = el('span', 'chip', 'model');
-const chipCtx = el('span', 'chip', 'ctx —');
-const chipCost = el('span', 'chip', 'cost —');
-const chipRoute = el('span', 'chip');
-chipRoute.style.display = 'none';
-const btnCompact = el('button', 'text-btn', '/compact') as HTMLButtonElement;
-btnCompact.title = 'Compact context';
-btnCompact.addEventListener('click', () => post({ type: 'session:action', op: 'compact' }));
-strip.append(chipModel, chipCtx, chipCost, chipRoute, btnCompact);
+// ── Chrome actions (icons only — title comes from the VS Code view) ───────────
 
-const historyDrawer = el('div', 'history-drawer');
-const mcpDrawer = el('div', 'mcp-drawer');
+if (chromeEl) {
+  chromeEl.innerHTML = '';
+  const btnHistory = el('button', 'icon-btn', '◷') as HTMLButtonElement;
+  btnHistory.type = 'button';
+  btnHistory.title = 'Chat history';
+  btnHistory.id = 'chrome-history';
+  const btnMcp = el('button', 'icon-btn', '⌁') as HTMLButtonElement;
+  btnMcp.type = 'button';
+  btnMcp.title = 'MCP servers';
+  btnMcp.id = 'chrome-mcp';
+  const meta = el('span', 'chrome-meta');
+  meta.id = 'chrome-meta';
+  const spacer = el('span', 'chrome-spacer');
+  const btnNew = el('button', 'icon-btn', '+') as HTMLButtonElement;
+  btnNew.type = 'button';
+  btnNew.title = 'New chat';
+  btnNew.id = 'chrome-new';
+  const btnReload = el('button', 'icon-btn', '↻') as HTMLButtonElement;
+  btnReload.type = 'button';
+  btnReload.title = 'Reload session';
+  btnReload.id = 'chrome-reload';
+  chromeEl.append(btnHistory, btnMcp, meta, spacer, btnNew, btnReload);
+
+  btnHistory.addEventListener('click', () => {
+    state.historyOpen = !state.historyOpen;
+    state.mcpOpen = false;
+    renderPanels();
+    if (state.historyOpen) {
+      post({ type: 'session:action', op: 'list' });
+    }
+  });
+  btnMcp.addEventListener('click', () => {
+    state.mcpOpen = !state.mcpOpen;
+    state.historyOpen = false;
+    renderPanels();
+    if (state.mcpOpen) {
+      post({ type: 'mcp:action', op: 'refresh' });
+    }
+  });
+  btnNew.addEventListener('click', () => {
+    state.historyOpen = false;
+    state.mcpOpen = false;
+    renderPanels();
+    clearTranscript();
+    showEmptyState();
+    post({ type: 'session:action', op: 'new' });
+  });
+  btnReload.addEventListener('click', () => {
+    post({ type: 'mcp:action', op: 'reloadSession' });
+  });
+}
+
+// ── App body ─────────────────────────────────────────────────────────────────
+
+const historyPanel = el('div', 'panel');
+historyPanel.id = 'history-panel';
+const mcpPanel = el('div', 'panel');
+mcpPanel.id = 'mcp-panel';
 const bannerHost = el('div');
 const transcript = el('div', 'transcript');
 const stepsHost = el('div', 'steps');
 const reviewDock = el('div', 'review-dock hidden');
+const emptyState = el('div', 'empty-state');
+emptyState.innerHTML = `<strong>How can I help?</strong>Ask about your code, request an edit, or start a task.`;
 
 const composer = el('div', 'composer');
 const composerTop = el('div', 'composer-top');
@@ -155,37 +185,27 @@ const modelSelect = el('select') as HTMLSelectElement;
 modelSelect.disabled = state.mode === 'auto';
 modelSelect.addEventListener('change', () => {
   state.manualModel = modelSelect.value;
+  renderChromeMeta();
 });
-composerTop.append(el('label', '', 'Mode'), modeSelect, el('label', '', 'Model'), modelSelect);
-renderModelOptions();
-
-function renderModelOptions(): void {
-  const previous = modelSelect.value || state.manualModel;
-  modelSelect.innerHTML = '';
-  if (!state.models.length) {
-    const opt = el('option', '', 'Loading models…') as HTMLOptionElement;
-    opt.value = '';
-    opt.disabled = true;
-    modelSelect.appendChild(opt);
-    return;
-  }
-  for (const model of state.models) {
-    const opt = el('option', '', model.label || model.id) as HTMLOptionElement;
-    opt.value = model.id;
-    modelSelect.appendChild(opt);
-  }
-  const preferred =
-    (previous && state.models.some((m) => m.id === previous) && previous) ||
-    state.defaultModelId ||
-    state.models[0]?.id ||
-    '';
-  modelSelect.value = preferred;
-  state.manualModel = preferred;
-}
+const chipCtx = el('span', 'chip', 'ctx —');
+const chipCost = el('span', 'chip', 'cost —');
+const btnCompact = el('button', 'text-btn', 'Compact') as HTMLButtonElement;
+btnCompact.type = 'button';
+btnCompact.title = 'Compact context';
+btnCompact.addEventListener('click', () => post({ type: 'session:action', op: 'compact' }));
+composerTop.append(
+  el('label', '', 'Mode'),
+  modeSelect,
+  el('label', '', 'Model'),
+  modelSelect,
+  chipCtx,
+  chipCost,
+  btnCompact,
+);
 
 const inputWrap = el('div', 'composer-input-wrap');
 const textarea = el('textarea') as HTMLTextAreaElement;
-textarea.placeholder = 'Message Auggie…  (@file to attach)';
+textarea.placeholder = 'Ask about your code, request an edit, or run a task…';
 textarea.rows = 3;
 const suggest = el('div', 'suggest');
 inputWrap.append(textarea, suggest);
@@ -194,13 +214,15 @@ const composerBottom = el('div', 'composer-bottom');
 const meterHint = el('span', '', '');
 meterHint.style.fontSize = '11px';
 meterHint.style.opacity = '0.75';
-const spacer = el('span', 'spacer');
 const sendBtn = el('button', 'primary-btn', 'Send') as HTMLButtonElement;
+sendBtn.type = 'button';
 sendBtn.addEventListener('click', onSendOrStop);
-composerBottom.append(meterHint, spacer, sendBtn);
+composerBottom.append(meterHint, el('span', 'spacer'), sendBtn);
 composer.append(composerTop, inputWrap, composerBottom);
 
-app.append(header, strip, historyDrawer, mcpDrawer, bannerHost, transcript, stepsHost, reviewDock, composer);
+app.append(historyPanel, mcpPanel, bannerHost, transcript, stepsHost, reviewDock, composer);
+showEmptyState();
+renderModelOptions();
 
 let assistantEl: HTMLDivElement | null = null;
 let mdTimer: number | undefined;
@@ -236,6 +258,7 @@ function onSendOrStop(): void {
   if (!text) {
     return;
   }
+  hideEmptyState();
   const attachedFiles = extractAtFiles(text);
   appendMessage('user', text);
   textarea.value = '';
@@ -264,7 +287,42 @@ function extractAtFiles(text: string): string[] {
   return files;
 }
 
+function showEmptyState(): void {
+  if (!transcript.contains(emptyState) && transcript.childElementCount === 0) {
+    transcript.appendChild(emptyState);
+  }
+}
+
+function hideEmptyState(): void {
+  emptyState.remove();
+}
+
+function clearTranscript(): void {
+  transcript.innerHTML = '';
+  assistantEl = null;
+  state.streamPlain = '';
+  state.streamTurnId = '';
+}
+
+function paintThread(thread: ThreadSummary): void {
+  state.activeThreadId = thread.id;
+  clearTranscript();
+  state.steps.clear();
+  renderSteps();
+  hideEmptyState();
+  if (!thread.messages.length) {
+    showEmptyState();
+  } else {
+    for (const message of thread.messages) {
+      appendMessage(message.role, message.text);
+    }
+  }
+  renderChromeMeta();
+  renderPanels();
+}
+
 function appendMessage(role: 'user' | 'assistant', text: string): HTMLDivElement {
+  hideEmptyState();
   const node = el('div', `msg ${role}`) as HTMLDivElement;
   if (role === 'assistant') {
     const md = el('div', 'md');
@@ -291,7 +349,11 @@ function paintStream(plain: boolean): void {
   if (plain) {
     md.textContent = state.streamPlain;
   } else {
-    md.innerHTML = marked.parse(state.streamPlain, { async: false }) as string;
+    try {
+      md.innerHTML = marked.parse(state.streamPlain, { async: false }) as string;
+    } catch {
+      md.textContent = state.streamPlain;
+    }
   }
   transcript.scrollTop = transcript.scrollHeight;
 }
@@ -306,22 +368,52 @@ function scheduleMarkdown(): void {
   }, 120);
 }
 
-function renderStrip(): void {
-  chipModel.textContent = state.activeModel || 'model';
-  chipCtx.textContent =
-    state.contextPct != null ? `ctx ${state.contextPct}%` : 'ctx —';
-  chipCtx.classList.toggle('warn', (state.contextPct ?? 0) >= 55);
-  chipCost.textContent = state.cost ? `cost ${state.cost}` : 'cost —';
-  if (state.routeReason) {
-    chipRoute.style.display = '';
-    chipRoute.textContent = state.routeReason;
-  } else {
-    chipRoute.style.display = 'none';
+function renderModelOptions(): void {
+  const previous = modelSelect.value || state.manualModel;
+  modelSelect.innerHTML = '';
+  if (!state.models.length) {
+    const opt = el('option', '', 'Loading models…') as HTMLOptionElement;
+    opt.value = '';
+    opt.disabled = true;
+    modelSelect.appendChild(opt);
+    return;
   }
+  for (const model of state.models) {
+    const opt = el('option', '', model.label || model.id) as HTMLOptionElement;
+    opt.value = model.id;
+    modelSelect.appendChild(opt);
+  }
+  const preferred =
+    (previous && state.models.some((m) => m.id === previous) && previous) ||
+    state.defaultModelId ||
+    state.models[0]?.id ||
+    '';
+  modelSelect.value = preferred;
+  state.manualModel = preferred;
+  renderChromeMeta();
+}
+
+function renderChromeMeta(): void {
+  const meta = document.getElementById('chrome-meta');
+  if (!meta) {
+    return;
+  }
+  const title =
+    state.threads.find((t) => t.id === state.activeThreadId)?.title ||
+    'New chat';
+  meta.textContent = title;
+  meta.title = `${title} · ${modelLabel(state.activeModel || state.manualModel)}`;
+}
+
+function renderStrip(): void {
+  chipCtx.textContent = state.contextPct != null ? `ctx ${state.contextPct}%` : 'ctx —';
+  chipCtx.classList.toggle('warn', (state.contextPct ?? 0) >= 55);
+  chipCost.textContent = state.cost ? `${state.cost}` : 'cost —';
   meterHint.textContent =
-    (state.contextPct ?? 0) >= 55 ? 'Context high — consider /compact' : '';
-  sendBtn.textContent = state.running ? '■ Stop' : 'Send';
+    (state.contextPct ?? 0) >= 55 ? 'Context high — Compact recommended' : '';
+  sendBtn.textContent = state.running ? 'Stop' : 'Send';
   sendBtn.classList.toggle('stop', state.running);
+  renderChromeMeta();
 }
 
 function renderSteps(): void {
@@ -346,8 +438,7 @@ function renderSteps(): void {
       row.addEventListener('click', () => post({ type: 'terminal:focus' }));
     }
     row.appendChild(el('span', 'status'));
-    const label = el('span', '', step.label);
-    row.appendChild(label);
+    row.appendChild(el('span', '', step.label));
     if (step.status === 'pending_approval') {
       const actions = el('div', 'step-actions');
       const allow = el('button', 'text-btn', 'Allow') as HTMLButtonElement;
@@ -395,124 +486,110 @@ function renderReview(): void {
   reviewDock.append(head, body);
 }
 
-function renderDrawers(): void {
-  historyDrawer.classList.toggle('open', state.historyOpen);
-  mcpDrawer.classList.toggle('open', state.mcpOpen);
-  historyDrawer.innerHTML = '';
-  mcpDrawer.innerHTML = '';
+function renderPanels(): void {
+  const historyBtn = document.getElementById('chrome-history');
+  const mcpBtn = document.getElementById('chrome-mcp');
+  historyBtn?.classList.toggle('active', state.historyOpen);
+  mcpBtn?.classList.toggle('active', state.mcpOpen);
+
+  historyPanel.classList.toggle('open', state.historyOpen);
+  mcpPanel.classList.toggle('open', state.mcpOpen);
+  historyPanel.innerHTML = '';
+  mcpPanel.innerHTML = '';
 
   if (state.historyOpen) {
-    // Prefer UI thread index (always available); native sessions are supplemental.
-    const threads = state.threads;
-    if (!threads.length && !state.sessions.length) {
-      historyDrawer.appendChild(el('div', 'mcp-empty', 'No saved threads in this workspace yet.'));
-    }
-    for (const thread of threads) {
-      const row = el(
-        'div',
-        `session-row${thread.id === state.activeThreadId ? ' active' : ''}`,
+    const head = el('div', 'panel-head', 'Chats');
+    historyPanel.appendChild(head);
+    if (!state.threads.length) {
+      historyPanel.appendChild(
+        el('div', 'panel-empty', 'No chats yet. Send a message or click + to start one.'),
       );
-      row.appendChild(el('span', '', thread.title || thread.id.slice(0, 8)));
-      row.appendChild(el('span', 'meta', new Date(thread.updatedAt).toLocaleString()));
-      row.addEventListener('click', () => {
-        paintThread(thread);
-        post({ type: 'session:action', op: 'resume', sessionId: thread.id });
-        state.historyOpen = false;
-        renderDrawers();
-      });
-      if (thread.nativeSessionId) {
-        const fork = el('button', 'text-btn', 'Fork') as HTMLButtonElement;
-        fork.addEventListener('click', (e) => {
-          e.stopPropagation();
-          post({ type: 'session:action', op: 'fork', sessionId: thread.nativeSessionId });
-        });
-        row.appendChild(fork);
-      }
-      historyDrawer.appendChild(row);
     }
-    if (state.sessions.length) {
-      historyDrawer.appendChild(el('div', 'mcp-empty', 'Native Auggie sessions'));
-      for (const session of state.sessions) {
-        const row = el(
-          'div',
-          `session-row${session.id === state.activeSessionId ? ' active' : ''}`,
-        );
-        row.appendChild(el('span', '', session.title || session.id.slice(0, 8)));
-        row.appendChild(el('span', 'meta', new Date(session.updatedAt).toLocaleString()));
-        row.addEventListener('click', () => {
-          post({ type: 'session:action', op: 'resume', sessionId: session.id });
-          state.historyOpen = false;
-          renderDrawers();
-        });
-        historyDrawer.appendChild(row);
-      }
+    for (const thread of state.threads) {
+      const item = el(
+        'button',
+        `history-item${thread.id === state.activeThreadId ? ' active' : ''}`,
+      ) as HTMLButtonElement;
+      item.type = 'button';
+      item.appendChild(el('span', 'history-title', thread.title || 'New chat'));
+      item.appendChild(el('span', 'history-time', relativeTime(thread.updatedAt)));
+      const count = thread.messages.length;
+      item.appendChild(
+        el(
+          'span',
+          'history-sub',
+          count ? `${count} message${count === 1 ? '' : 's'}` : 'Empty chat',
+        ),
+      );
+      item.addEventListener('click', () => {
+        paintThread(thread);
+        state.historyOpen = false;
+        renderPanels();
+        post({ type: 'session:action', op: 'resume', sessionId: thread.id });
+      });
+      historyPanel.appendChild(item);
     }
   }
 
   if (state.mcpOpen) {
-    const actions = el('div', 'composer-top');
-    const openCfg = el('button', 'text-btn', 'Open MCP Config') as HTMLButtonElement;
-    const reload = el('button', 'text-btn', 'Reload Session') as HTMLButtonElement;
+    const head = el('div', 'panel-head', 'MCP');
+    mcpPanel.appendChild(head);
+    const actions = el('div', 'mcp-actions');
+    const openCfg = el('button', 'text-btn', 'Open config') as HTMLButtonElement;
+    const reload = el('button', 'text-btn', 'Reload') as HTMLButtonElement;
     openCfg.addEventListener('click', () => post({ type: 'mcp:action', op: 'openConfig' }));
     reload.addEventListener('click', () => post({ type: 'mcp:action', op: 'reloadSession' }));
     actions.append(openCfg, reload);
-    mcpDrawer.appendChild(actions);
+    mcpPanel.appendChild(actions);
     if (!state.mcp.length) {
-      mcpDrawer.appendChild(
+      mcpPanel.appendChild(
         el(
           'div',
-          'mcp-empty',
-          'No MCP servers configured. Add servers in ~/.augment/settings.json, then Reload Session.',
+          'panel-empty',
+          'No MCP servers configured yet. Add them in ~/.augment/settings.json, then Reload.',
         ),
       );
     } else {
       for (const server of state.mcp) {
         const row = el('div', 'mcp-row');
         row.appendChild(el('span', '', server.name));
-        row.appendChild(el('span', 'meta', server.status));
-        mcpDrawer.appendChild(row);
+        row.appendChild(el('span', '', server.status));
+        mcpPanel.appendChild(row);
       }
     }
   }
 }
 
-function showBanner(message: string): void {
+function showBanner(message: string, soft = false): void {
   bannerHost.innerHTML = '';
-  const banner = el('div', 'banner', message);
+  // Soft notices for expected 1.x resume fallbacks — don't look like hard failures.
+  const softNotice =
+    soft ||
+    /native session resume failed|ui history is unchanged|started a fresh acp session/i.test(
+      message,
+    );
+  const banner = el('div', softNotice ? 'banner soft' : 'banner');
+  banner.appendChild(el('span', '', message));
+  const dismiss = el('button', '', '✕') as HTMLButtonElement;
+  dismiss.type = 'button';
+  dismiss.addEventListener('click', () => {
+    bannerHost.innerHTML = '';
+  });
+  banner.appendChild(dismiss);
   bannerHost.appendChild(banner);
 }
 
-function clearTranscript(): void {
-  transcript.innerHTML = '';
-  assistantEl = null;
-  state.streamPlain = '';
-  state.streamTurnId = '';
-}
-
-function paintThread(thread: ThreadSummary): void {
-  state.activeThreadId = thread.id;
-  clearTranscript();
-  state.steps.clear();
-  renderSteps();
-  for (const message of thread.messages) {
-    appendMessage(message.role, message.text);
-  }
-}
-
 function closeSuggest(): void {
-  state.suggestOpen = false;
   suggest.classList.remove('open');
   suggest.innerHTML = '';
 }
 
 function renderSuggest(files: string[]): void {
-  state.fileResults = files;
   suggest.innerHTML = '';
   if (!files.length) {
     closeSuggest();
     return;
   }
-  state.suggestOpen = true;
   suggest.classList.add('open');
   for (const file of files.slice(0, 20)) {
     const item = el('div', 'suggest-item', file);
@@ -529,12 +606,11 @@ function renderSuggest(files: string[]): void {
   }
 }
 
-// ── Host messages ────────────────────────────────────────────────────────────
-
 window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) => {
   const msg = event.data;
   switch (msg.type) {
     case 'stream:chunk':
+      hideEmptyState();
       if (msg.turnId !== state.streamTurnId) {
         state.streamTurnId = msg.turnId;
         state.streamPlain = '';
@@ -570,34 +646,31 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       renderReview();
       break;
     case 'sessions:list':
-      state.sessions = msg.sessions;
-      state.activeSessionId = msg.activeSessionId;
-      renderDrawers();
+      // Native sessions are optional metadata; UI threads own visible history.
       break;
     case 'threads:list': {
-      const previousThreadId = state.activeThreadId;
+      const previous = state.activeThreadId;
       state.threads = msg.threads;
       state.activeThreadId = msg.activeThreadId;
-      renderDrawers();
+      renderPanels();
+      renderChromeMeta();
       if (msg.activeThreadId) {
         const active = msg.threads.find((t) => t.id === msg.activeThreadId);
         if (active && !state.running) {
-          if (msg.activeThreadId !== previousThreadId || transcript.childElementCount === 0) {
+          if (msg.activeThreadId !== previous || transcript.childElementCount === 0 || transcript.contains(emptyState)) {
             paintThread(active);
           }
         }
-      } else {
-        clearTranscript();
       }
       break;
     }
     case 'thread:show':
-      state.activeThreadId = msg.thread.id;
       if (!state.threads.some((t) => t.id === msg.thread.id)) {
         state.threads = [msg.thread, ...state.threads];
+      } else {
+        state.threads = state.threads.map((t) => (t.id === msg.thread.id ? msg.thread : t));
       }
       paintThread(msg.thread);
-      renderDrawers();
       break;
     case 'models:catalog':
       state.models = msg.models;
@@ -606,13 +679,13 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     case 'mcp:status':
       state.mcp = msg.servers;
-      renderDrawers();
+      renderPanels();
       break;
     case 'files:results':
       renderSuggest(msg.files);
       break;
     case 'error:banner':
-      showBanner(msg.message);
+      showBanner(msg.message, !msg.recoverable ? false : undefined);
       break;
     default:
       break;
@@ -622,4 +695,3 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
 renderStrip();
 renderReview();
 post({ type: 'session:action', op: 'list' });
-post({ type: 'mcp:action', op: 'refresh' });

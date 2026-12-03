@@ -216,8 +216,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           }
           this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
         },
-        onError: (message, recoverable) =>
-          this.post({ type: 'error:banner', message, recoverable }),
+        onError: (message, recoverable) => {
+          // Soft ACP resume fallbacks are expected on 1.x — keep the chat chrome clean.
+          if (/native session resume failed|ui history is unchanged|started a fresh acp session/i.test(message)) {
+            void vscode.window.setStatusBarMessage('Auggie: chat history restored (agent session fresh)', 3000);
+            return;
+          }
+          this.post({ type: 'error:banner', message, recoverable });
+        },
         onReady: (sessionId) => {
           this.activeSessionId = sessionId ?? this.activeSessionId;
           if (this.activeThreadId) {
@@ -244,6 +250,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
       this.ready = true;
       this.pushThreads();
+      const active = this.activeThreadId ? this.threads.get(this.activeThreadId) : undefined;
+      if (active) {
+        this.post({ type: 'thread:show', thread: active });
+      }
       await this.refreshSessions();
       await this.refreshMcp();
       this.postTurnState('idle');
@@ -439,6 +449,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     if (thread) {
       this.activeThreadId = thread.id;
+      // Always paint UI history first — native ACP resume is best-effort on 1.x.
+      this.post({ type: 'thread:show', thread });
       this.pushThreads();
     }
 
@@ -446,17 +458,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (nativeId) {
       try {
         await this.transport.setSessionBinding({ sessionId: nativeId });
-        this.activeSessionId = nativeId;
+        this.activeSessionId = this.transport.nativeSessionId ?? nativeId;
         if (thread) {
-          this.threads.bindNativeSession(thread.id, this.transport.nativeSessionId ?? nativeId);
+          this.threads.bindNativeSession(thread.id, this.activeSessionId);
         }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        this.post({
-          type: 'error:banner',
-          message: `Native session resume failed (UI history still shown): ${message}`,
-          recoverable: true,
-        });
+      } catch {
+        // Soft: keep UI transcript; agent continues on a fresh ACP session.
+        void vscode.window.setStatusBarMessage(
+          'Auggie: opened chat history (agent session started fresh)',
+          3500,
+        );
       }
     }
 
@@ -546,10 +557,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         activeSessionId: this.activeSessionId,
         sessions,
       });
-    } catch (err) {
+    } catch {
       // Native list is best-effort; UI threads still populate history.
-      const message = err instanceof Error ? err.message : String(err);
-      this.post({ type: 'error:banner', message, recoverable: true });
       this.post({
         type: 'sessions:list',
         activeSessionId: this.activeSessionId,
@@ -565,9 +574,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     try {
       const servers = await this.sessions.listMcpServers();
       this.post({ type: 'mcp:status', servers });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.post({ type: 'error:banner', message, recoverable: true });
+    } catch {
       this.post({ type: 'mcp:status', servers: [] });
     }
   }
@@ -615,8 +622,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       vscode.Uri.joinPath(this.extensionUri, 'webview', 'styles.css'),
     );
     const nonce = getNonce();
-    // Cache-bust so VSIX updates don't keep a stale webview.js after install.
-    const scriptSrc = scriptUri.with({ query: `v=${encodeURIComponent(String(version))}` });
+    // Cache-bust so VSIX updates don't keep a stale webview after install.
+    const vq = `v=${encodeURIComponent(String(version))}`;
+    const scriptSrc = scriptUri.with({ query: vq });
+    const styleSrc = styleUri.with({ query: vq });
+    // Single icon chrome — webview/main.ts owns the toolbar (no duplicate "Auggie" titles).
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -624,33 +634,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   <meta http-equiv="Content-Security-Policy"
     content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${webview.cspSource} data:;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <link rel="stylesheet" href="${styleUri}" />
+  <link rel="stylesheet" href="${styleSrc}" />
   <title>Auggie</title>
 </head>
 <body>
-  <div class="chrome">
-    <strong>Auggie</strong>
-    <span style="flex:1"></span>
-    <button type="button" class="text-btn" id="chrome-new" title="New Task">New</button>
-    <button type="button" class="text-btn" id="chrome-reload" title="Reload Session">Reload</button>
-  </div>
+  <div class="chrome" aria-label="Chat toolbar"></div>
   <div id="app"></div>
   <script nonce="${nonce}">
     (function () {
-      const api = acquireVsCodeApi();
-      window.__auggieVscode = api;
-      var newBtn = document.getElementById('chrome-new');
-      var reloadBtn = document.getElementById('chrome-reload');
-      if (newBtn) {
-        newBtn.addEventListener('click', function () {
-          api.postMessage({ type: 'session:action', op: 'new' });
-        });
-      }
-      if (reloadBtn) {
-        reloadBtn.addEventListener('click', function () {
-          api.postMessage({ type: 'mcp:action', op: 'reloadSession' });
-        });
-      }
+      window.__auggieVscode = acquireVsCodeApi();
     })();
   </script>
   <script nonce="${nonce}" src="${scriptSrc}"></script>
