@@ -5,9 +5,11 @@
 node_modules/**
 src/**
 scripts/**
+webview/**
 **/*.ts
 **/*.map
 tsconfig.json
+esbuild.js
 esbuild.webview.js
 package-lock.json
 V2_REBUILD_PLAN.md
@@ -15,11 +17,14 @@ TRANSPORT.md
 ACCEPTANCE.md
 AGENTS.md
 **/*.vsix
-webview/main.ts
 
-# Compiled extension + webview assets must ship in the VSIX (dist/ is gitignored).
-!dist/**
+# Ship only the bundled entrypoints + assets (SDK is bundled into dist/extension.js).
+dist/**
+!dist/
+!dist/extension.js
+!dist/webview.js
 !media/**
+!webview/
 !webview/styles.css
 !package.json
 !README.md
