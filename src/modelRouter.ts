@@ -3,13 +3,8 @@ import type { ModelCatalog } from './modelCatalog';
 /**
  * Isolated Auto-routing layer.
  *
- * Phase 1 (launch): PassthroughModelRouter — returns manual/default model only,
- * always validated against the live ModelCatalog.
- * Future: cross-vendor Claude/Gemini ↔ GPT rules live HERE ONLY.
- *
  * Route strictly before a turn starts. Never mid-stream.
- * Transport and webview must depend on ModelRouter, not on concrete heuristics.
- *
+ * Auto prefers the live session model (no ACP respawn). Manual may change model.
  * Do NOT hardcode account model IDs here.
  */
 
@@ -26,6 +21,8 @@ export interface TurnRouteDecision {
   model: string;
   thinking?: 'low' | 'medium' | 'high' | 'max';
   reason?: string;
+  /** When true, transport must not respawn ACP to apply the model. */
+  liveSwitchOnly?: boolean;
 }
 
 export interface ModelRouter {
@@ -35,19 +32,35 @@ export interface ModelRouter {
 const VIRTUAL_AUTO = new Set(['auto', 'auto:efficient', 'auto:max']);
 
 /**
- * Phase 1 passthrough stub. Auto toggle stays wired in UI/state;
- * every decision is validated against the live catalog from CLI/SDK.
+ * Auto stays on the current live catalog-validated model (no respawn).
+ * Manual uses the picker selection, validated against the live catalog.
  */
 export class PassthroughModelRouter implements ModelRouter {
   constructor(private readonly catalog: ModelCatalog) {}
 
   resolveBeforeTurn(req: TurnRouteRequest): TurnRouteDecision {
+    if (req.selectedMode === 'auto') {
+      const current = this.catalog.validate(req.currentModel.trim());
+      if (current) {
+        return {
+          model: current,
+          liveSwitchOnly: true,
+          reason: `Auto → ${current}`,
+        };
+      }
+      const fallback = this.catalog.resolveOrDefault(undefined);
+      return {
+        model: fallback ?? '',
+        liveSwitchOnly: true,
+        reason: fallback ? `Auto → ${fallback}` : 'No live models available',
+      };
+    }
+
     const preferred = (req.manualModel ?? req.currentModel).trim();
     const withoutVirtual = VIRTUAL_AUTO.has(preferred) ? undefined : preferred;
     const model = this.catalog.resolveOrDefault(withoutVirtual);
 
     if (!model) {
-      // Catalog empty (offline / not logged in) — leave blank so transport omits --model.
       return {
         model: '',
         reason: 'No live models available',
@@ -57,12 +70,8 @@ export class PassthroughModelRouter implements ModelRouter {
     const validated = this.catalog.validate(model) ?? model;
     return {
       model: validated,
-      reason:
-        req.selectedMode === 'auto'
-          ? `Auto → ${validated}`
-          : this.catalog.validate(withoutVirtual)
-            ? undefined
-            : `Fell back to ${validated}`,
+      liveSwitchOnly: false,
+      reason: this.catalog.validate(withoutVirtual) ? undefined : `Fell back to ${validated}`,
     };
   }
 }

@@ -5,10 +5,13 @@
 node_modules/**
 src/**
 scripts/**
-webview/**
 **/*.ts
+**/*.tsx
 **/*.map
+**/*.test.js
+**/*.vsix
 tsconfig.json
+tsconfig.test.json
 esbuild.js
 esbuild.webview.js
 package-lock.json
@@ -16,15 +19,22 @@ V2_REBUILD_PLAN.md
 TRANSPORT.md
 ACCEPTANCE.md
 AGENTS.md
-**/*.vsix
+GEMINI_REVIEW.md
+_msg.txt
 
-# Ship only the bundled entrypoints + assets (SDK is bundled into dist/extension.js).
+# Exclude everything under dist/webview sources; ship only built JS + CSS.
 dist/**
-!dist/
+dist-test/**
 !dist/extension.js
 !dist/webview.js
-!media/**
-!webview/
+
+webview/**
 !webview/styles.css
+
+media/**
+!media/icon.svg
+
 !package.json
 !README.md
+!readme.md
+!LICENSE

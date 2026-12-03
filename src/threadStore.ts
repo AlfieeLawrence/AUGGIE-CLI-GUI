@@ -38,7 +38,7 @@ export class ThreadStore {
     return this.read().find((t) => t.id === id);
   }
 
-  create(title = 'New Task'): ThreadRecord {
+  create(title = 'New chat'): ThreadRecord {
     const thread: ThreadRecord = {
       id: `ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
       title,
@@ -72,7 +72,10 @@ export class ThreadStore {
       if (t.messages.length > MAX_MESSAGES_PER_THREAD) {
         t.messages = t.messages.slice(-MAX_MESSAGES_PER_THREAD);
       }
-      if (message.role === 'user' && (!t.title || t.title === 'New Task')) {
+      if (
+        message.role === 'user' &&
+        (!t.title || t.title === 'New Task' || t.title === 'New chat')
+      ) {
         t.title = message.text.trim().slice(0, 80) || t.title;
       }
       t.updatedAt = new Date().toISOString();
@@ -93,6 +96,17 @@ export class ThreadStore {
           at: new Date().toISOString(),
         });
       }
+      t.updatedAt = new Date().toISOString();
+    });
+  }
+
+  rename(threadId: string, title: string): void {
+    const next = title.trim().slice(0, 120);
+    if (!next) {
+      return;
+    }
+    this.update(threadId, (t) => {
+      t.title = next;
       t.updatedAt = new Date().toISOString();
     });
   }

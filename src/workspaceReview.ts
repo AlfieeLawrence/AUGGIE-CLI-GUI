@@ -1,9 +1,15 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import {
+  ReviewTracker,
+  normalizeRel,
+  shouldIgnore,
+  type ReviewTrackerFs,
+} from './reviewTracker';
 import type { ReviewFile, ReviewFileStatus } from './types';
 
-/** Data-engineering ignore defaults (baked in). */
+/** Data-engineering ignore defaults (baked in) — used by @file search. */
 const IGNORE_GLOBS = [
   '**/.venv/**',
   '**/site-packages/**',
@@ -22,13 +28,25 @@ const IGNORE_GLOBS = [
   '**/.git/**',
 ];
 
-interface TrackedChange {
-  path: string;
-  status: ReviewFileStatus;
-  before?: string | null;
-  createdThisTurn: boolean;
-  deletedThisTurn: boolean;
-}
+const nodeFs: ReviewTrackerFs = {
+  exists: (abs) => fs.existsSync(abs),
+  read: (abs) => {
+    try {
+      return fs.readFileSync(abs, 'utf8');
+    } catch {
+      return null;
+    }
+  },
+  write: (abs, content) => {
+    fs.writeFileSync(abs, content, 'utf8');
+  },
+  unlink: (abs) => {
+    fs.unlinkSync(abs);
+  },
+  mkdirp: (dir) => {
+    fs.mkdirSync(dir, { recursive: true });
+  },
+};
 
 /**
  * Keep/Undo diff tracker, data-engineering ignore list, ephemeral filtering, @file search.
@@ -37,11 +55,12 @@ export class WorkspaceReview {
   private readonly workspaceRoot: string;
   private watcher: vscode.FileSystemWatcher | undefined;
   private tracking = false;
-  private readonly changes = new Map<string, TrackedChange>();
+  private readonly tracker: ReviewTracker;
   private onChange: ((files: ReviewFile[]) => void) | undefined;
 
-  constructor(workspaceRoot: string) {
+  constructor(workspaceRoot: string, fsImpl: ReviewTrackerFs = nodeFs) {
     this.workspaceRoot = workspaceRoot;
+    this.tracker = new ReviewTracker(workspaceRoot, fsImpl, path.join);
   }
 
   setOnChange(handler: (files: ReviewFile[]) => void): void {
@@ -50,7 +69,7 @@ export class WorkspaceReview {
 
   startTurn(): void {
     this.tracking = true;
-    this.changes.clear();
+    this.tracker.clear();
     this.ensureWatcher();
     this.emit();
   }
@@ -61,22 +80,11 @@ export class WorkspaceReview {
   }
 
   listPending(): ReviewFile[] {
-    const files: ReviewFile[] = [];
-    for (const change of this.changes.values()) {
-      // Ephemeral: created and deleted in the same turn.
-      if (change.createdThisTurn && change.deletedThisTurn) {
-        continue;
-      }
-      files.push({ path: change.path, status: change.status });
-    }
-    return files.sort((a, b) => a.path.localeCompare(b.path));
+    return this.tracker.listPending();
   }
 
   async keep(paths?: string[]): Promise<void> {
-    const targets = paths?.length ? paths : this.listPending().map((f) => f.path);
-    for (const p of targets) {
-      this.changes.delete(normalizeRel(p));
-    }
+    this.tracker.keep(paths);
     this.emit();
   }
 
@@ -84,38 +92,28 @@ export class WorkspaceReview {
     const targets = paths?.length ? paths : this.listPending().map((f) => f.path);
     for (const rel of targets) {
       const key = normalizeRel(rel);
-      const change = this.changes.get(key);
+      const change = this.tracker.get(key);
       if (!change) {
         continue;
       }
-      const abs = path.join(this.workspaceRoot, key);
-      try {
-        if (change.status === 'added' || (change.createdThisTurn && change.before == null)) {
-          if (fs.existsSync(abs)) {
-            await fs.promises.unlink(abs);
-          }
-        } else if (change.status === 'deleted') {
-          if (change.before != null) {
-            await fs.promises.mkdir(path.dirname(abs), { recursive: true });
-            await fs.promises.writeFile(abs, change.before, 'utf8');
-          }
-        } else if (change.before != null) {
-          await fs.promises.writeFile(abs, change.before, 'utf8');
-        } else {
-          // No in-memory snapshot — restore from git when available.
-          await gitCheckout(this.workspaceRoot, key);
-        }
-      } catch {
-        // Best-effort undo
+      // Prefer in-memory snapshot; fall back to git for modified files without before.
+      if (
+        change.status === 'modified' &&
+        change.before == null &&
+        !change.createdThisTurn
+      ) {
+        await gitCheckout(this.workspaceRoot, key);
+        this.tracker.keep([key]);
+        continue;
       }
-      this.changes.delete(key);
+      this.tracker.undo([key]);
     }
     this.emit();
   }
 
   async openDiff(filePath: string): Promise<void> {
     const key = normalizeRel(filePath);
-    const change = this.changes.get(key);
+    const change = this.tracker.get(key);
     const abs = path.join(this.workspaceRoot, key);
     const right = vscode.Uri.file(abs);
     if (!change || change.before == null) {
@@ -134,7 +132,7 @@ export class WorkspaceReview {
   }
 
   /**
-   * Fast workspace file search respecting .gitignore-ish defaults + baked ignore list.
+   * Fast workspace file search respecting baked ignore list.
    */
   async searchFiles(query: string, limit = 40): Promise<string[]> {
     const q = query.trim().replace(/^@/, '');
@@ -143,14 +141,14 @@ export class WorkspaceReview {
     const uris = await vscode.workspace.findFiles(pattern, exclude, limit);
     return uris
       .map((uri) => path.relative(this.workspaceRoot, uri.fsPath).replace(/\\/g, '/'))
-      .filter((rel) => rel && !rel.startsWith('..'))
+      .filter((rel) => rel && !rel.startsWith('..') && !shouldIgnore(rel))
       .sort((a, b) => a.length - b.length || a.localeCompare(b));
   }
 
   dispose(): void {
     this.watcher?.dispose();
     this.watcher = undefined;
-    this.changes.clear();
+    this.tracker.clear();
   }
 
   private ensureWatcher(): void {
@@ -173,47 +171,24 @@ export class WorkspaceReview {
       return;
     }
     const key = normalizeRel(rel);
-    const existing = this.changes.get(key);
-    if (status === 'added') {
-      this.changes.set(key, {
-        path: key,
-        status: 'added',
-        before: null,
-        createdThisTurn: true,
-        deletedThisTurn: existing?.deletedThisTurn ?? false,
-      });
-    } else if (status === 'deleted') {
-      let before = existing?.before ?? null;
-      if (before == null && existing?.status !== 'added') {
-        // File already gone — keep prior snapshot if we had one.
-        before = existing?.before ?? null;
-      }
-      this.changes.set(key, {
-        path: key,
-        status: existing?.createdThisTurn ? 'added' : 'deleted',
-        before,
-        createdThisTurn: existing?.createdThisTurn ?? false,
-        deletedThisTurn: true,
-      });
-    } else {
-      let before = existing?.before;
-      if (before === undefined) {
-        try {
-          // Snapshot current content as "before" only if we somehow missed create;
-          // for modifications mid-turn without a snapshot, leave undo as best-effort.
-          before = null;
-        } catch {
-          before = null;
-        }
-      }
-      this.changes.set(key, {
-        path: key,
-        status: existing?.status === 'added' ? 'added' : 'modified',
-        before: before ?? null,
-        createdThisTurn: existing?.createdThisTurn ?? false,
-        deletedThisTurn: false,
-      });
+    const abs = path.join(this.workspaceRoot, key);
+    const existing = this.tracker.get(key);
+
+    let beforeHint: string | null | undefined;
+    if (status !== 'added' && existing?.before == null && !existing?.createdThisTurn) {
+      beforeHint = await gitShow(this.workspaceRoot, key);
     }
+
+    let afterContent: string | null = null;
+    if (status !== 'deleted') {
+      try {
+        afterContent = fs.readFileSync(abs, 'utf8');
+      } catch {
+        afterContent = null;
+      }
+    }
+
+    this.tracker.applyEvent(key, status, { beforeHint, afterContent });
     this.emit();
   }
 
@@ -230,25 +205,28 @@ export class ReviewContentProvider implements vscode.TextDocumentContentProvider
   }
 }
 
-function normalizeRel(p: string): string {
-  return p.replace(/\\/g, '/').replace(/^\.\/+/, '');
-}
-
-function shouldIgnore(rel: string): boolean {
-  const n = rel.replace(/\\/g, '/');
-  if (n.includes('/.venv/') || n.startsWith('.venv/')) return true;
-  if (n.includes('/site-packages/')) return true;
-  if (n.includes('/__pycache__/')) return true;
-  if (n.includes('/.pytest_cache/')) return true;
-  if (/(^|\/)data\//.test(n) || /(^|\/)logs\//.test(n)) return true;
-  if (/(^|\/)node_modules\//.test(n) || /(^|\/)dist\//.test(n) || /(^|\/)\.git\//.test(n)) return true;
-  if (/(^|\/)\.tmp[^/]*$/.test(n) || /(^|\/)\.tmp[^/]*\//.test(n)) return true;
-  if (/\.(parquet|csv|duckdb|sqlite|db)$/i.test(n)) return true;
-  return false;
-}
-
 function escapeGlob(value: string): string {
   return value.replace(/[\\*{}\[\]?]/g, '\\$&');
+}
+
+async function gitShow(cwd: string, relPath: string): Promise<string | null> {
+  const { spawn } = await import('child_process');
+  return await new Promise<string | null>((resolve) => {
+    const child = spawn('git', ['show', `HEAD:${relPath.replace(/\\/g, '/')}`], {
+      cwd,
+      windowsHide: true,
+    });
+    const chunks: Buffer[] = [];
+    child.stdout?.on('data', (d: Buffer) => chunks.push(d));
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      } else {
+        resolve(null);
+      }
+    });
+    child.on('error', () => resolve(null));
+  });
 }
 
 async function gitCheckout(cwd: string, relPath: string): Promise<void> {

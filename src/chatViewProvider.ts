@@ -31,6 +31,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private startPromise: Promise<void> | undefined;
   private currentAssistant = '';
   private currentTurnId = '';
+  /** Native ACP resume fell back to a fresh session while UI history remains. */
+  private freshContext = false;
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.threads = new ThreadStore(context);
@@ -73,13 +75,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   async newTask(): Promise<void> {
-    const thread = this.threads.create('New Task');
+    const thread = this.threads.create('New chat');
     this.activeThreadId = thread.id;
     this.activeSessionId = undefined;
+    this.freshContext = false;
     this.pushThreads();
-    this.post({ type: 'thread:show', thread });
+    this.post({ type: 'thread:show', thread, freshContext: false });
     this.postTurnState('idle');
-    void vscode.window.setStatusBarMessage(`Auggie: New Task (${thread.title})`, 2500);
+    void vscode.window.setStatusBarMessage(`Auggie: New chat (${thread.title})`, 2500);
 
     try {
       await this.ensureStarted();
@@ -96,7 +99,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const message = err instanceof Error ? err.message : String(err);
       this.post({
         type: 'error:banner',
-        message: `New Task created. ACP still down: ${message}`,
+        message: `New chat created. ACP still down: ${message}`,
         recoverable: true,
       });
     }
@@ -186,7 +189,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
       if (!this.activeThreadId) {
         const existing = this.threads.list()[0];
-        this.activeThreadId = existing?.id ?? this.threads.create('New Task').id;
+        this.activeThreadId = existing?.id ?? this.threads.create('New chat').id;
         this.activeSessionId = existing?.nativeSessionId ?? this.activeSessionId;
       }
 
@@ -217,12 +220,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
         },
         onError: (message, recoverable) => {
-          // Soft ACP resume fallbacks are expected on 1.x — keep the chat chrome clean.
           if (/native session resume failed|ui history is unchanged|started a fresh acp session/i.test(message)) {
-            void vscode.window.setStatusBarMessage('Auggie: chat history restored (agent session fresh)', 3000);
+            this.freshContext = true;
+            this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
             return;
           }
           this.post({ type: 'error:banner', message, recoverable });
+        },
+        onSoftResume: () => {
+          this.freshContext = true;
+          this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
         },
         onReady: (sessionId) => {
           this.activeSessionId = sessionId ?? this.activeSessionId;
@@ -252,7 +259,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.pushThreads();
       const active = this.activeThreadId ? this.threads.get(this.activeThreadId) : undefined;
       if (active) {
-        this.post({ type: 'thread:show', thread: active });
+        this.post({
+          type: 'thread:show',
+          thread: active,
+          freshContext: this.freshContext,
+        });
       }
       await this.refreshSessions();
       await this.refreshMcp();
@@ -281,6 +292,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'session:action':
           await this.handleSession(msg.op, msg.sessionId);
+          break;
+        case 'thread:action':
+          await this.handleThreadAction(msg.op, msg.threadId, msg.title);
           break;
         case 'review:action':
           await this.handleReview(msg.op, msg.paths);
@@ -320,7 +334,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     if (!this.activeThreadId) {
-      this.activeThreadId = this.threads.create('New Task').id;
+      this.activeThreadId = this.threads.create('New chat').id;
     }
 
     // Refresh catalog occasionally so router validation stays current.
@@ -346,10 +360,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
-    if (decision.model !== this.activeModel || decision.thinking) {
-      await this.transport.setModelBeforeTurn(decision.model, decision.thinking);
+    if (decision.model && (decision.model !== this.activeModel || decision.thinking)) {
+      const switched = await this.transport.setModelBeforeTurn(
+        decision.model,
+        decision.thinking,
+        { allowRespawn: !decision.liveSwitchOnly },
+      );
+      if (switched) {
+        this.activeModel = decision.model;
+      } else if (!decision.liveSwitchOnly) {
+        this.activeModel = decision.model;
+      }
+      // Auto live-switch miss: keep this.activeModel unchanged.
+    } else if (decision.model) {
+      this.activeModel = decision.model;
     }
-    this.activeModel = decision.model;
 
     const turnId = `turn-${Date.now()}`;
     this.currentTurnId = turnId;
@@ -447,10 +472,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.threads.get(sessionId) ??
       this.threads.list().find((t) => t.nativeSessionId === sessionId);
 
+    this.freshContext = false;
     if (thread) {
       this.activeThreadId = thread.id;
       // Always paint UI history first — native ACP resume is best-effort on 1.x.
-      this.post({ type: 'thread:show', thread });
+      this.post({ type: 'thread:show', thread, freshContext: false });
       this.pushThreads();
     }
 
@@ -462,18 +488,57 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (thread) {
           this.threads.bindNativeSession(thread.id, this.activeSessionId);
         }
+        // If soft-resume callback fired during bind, freshContext is already true.
       } catch {
-        // Soft: keep UI transcript; agent continues on a fresh ACP session.
-        void vscode.window.setStatusBarMessage(
-          'Auggie: opened chat history (agent session started fresh)',
-          3500,
-        );
+        this.freshContext = true;
       }
+    } else if (thread) {
+      // No native binding — agent will use whatever warm session is live.
+      this.freshContext = true;
     }
 
+    if (thread) {
+      this.post({
+        type: 'thread:show',
+        thread,
+        freshContext: this.freshContext,
+      });
+    }
     this.pushThreads();
     await this.refreshSessions();
     this.postTurnState('idle');
+  }
+
+  private async handleThreadAction(
+    op: 'rename' | 'delete',
+    threadId: string,
+    title?: string,
+  ): Promise<void> {
+    if (op === 'rename') {
+      this.threads.rename(threadId, title ?? '');
+      this.pushThreads();
+      if (threadId === this.activeThreadId) {
+        const thread = this.threads.get(threadId);
+        if (thread) {
+          this.post({
+            type: 'thread:show',
+            thread,
+            freshContext: this.freshContext,
+          });
+        }
+      }
+      return;
+    }
+
+    this.threads.remove(threadId);
+    if (this.activeThreadId === threadId) {
+      const next = this.threads.list()[0] ?? this.threads.create('New chat');
+      this.activeThreadId = next.id;
+      this.activeSessionId = next.nativeSessionId;
+      this.freshContext = false;
+      this.post({ type: 'thread:show', thread: next, freshContext: false });
+    }
+    this.pushThreads();
   }
 
   private async handleReview(op: 'keep' | 'undo' | 'diff', paths?: string[]): Promise<void> {
@@ -606,6 +671,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       routeReason,
       contextPct: this.contextPct,
       cost: this.cost,
+      freshContext: this.freshContext,
     });
   }
 

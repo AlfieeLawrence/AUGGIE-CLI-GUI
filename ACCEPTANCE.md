@@ -10,7 +10,9 @@ Manual verification after `npm run compile` / F5:
 - [ ] **Model switching:** Manual model change mid-session uses live ACP config / native `--session` respawn (no history reinject).
 - [ ] **Bulletproof Stop:** Stop during hung bash returns composer to idle within ~3s.
 - [ ] **Readable Steps:** Generic tool labels update to command/path; shell step click focuses **Auggie** terminal.
-- [ ] **Review Dock:** Ignores `.venv`, caches, parquet/csv/duckdb, same-turn create→delete; max-height 50vh scroll.
+- [ ] **Change Tracker:** Collapsed `N Files (+X −Y)` bar above composer; expand for per-file Keep/Undo + `vscode.diff`; ignores `.venv`, caches, parquet/csv/duckdb, same-turn create→delete; max-height ~40vh scroll. Unit tests: `npm test`.
+- [ ] **Fresh context pill:** Soft native resume shows muted `Fresh context` in the header while UI history remains.
+- [ ] **Composer card:** Unified Mode/Model pills + context ring + Send/Stop; Auto never respawns ACP for model switches.
 - [ ] **Honest MCP Drawer:** Empty list shows unconfigured copy (never “0 healthy”); Open Config + Reload Session work.
 - [ ] **Remote:** With Remote-SSH/Dev Containers, extension runs as `workspace` kind (CLI/MCP on remote host).
 

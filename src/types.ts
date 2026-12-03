@@ -15,6 +15,8 @@ export type ReviewFileStatus = 'added' | 'modified' | 'deleted';
 
 export type SessionOp = 'list' | 'new' | 'resume' | 'fork' | 'compact';
 
+export type ThreadOp = 'rename' | 'delete';
+
 export type ReviewOp = 'keep' | 'undo' | 'diff';
 
 export type McpOp = 'refresh' | 'openConfig' | 'reloadSession';
@@ -24,6 +26,10 @@ export type ToolDecision = 'allow' | 'deny';
 export interface ReviewFile {
   path: string;
   status: ReviewFileStatus;
+  /** Line additions vs pre-edit snapshot (best-effort). */
+  additions?: number;
+  /** Line deletions vs pre-edit snapshot (best-effort). */
+  deletions?: number;
 }
 
 export interface SessionSummary {
@@ -83,6 +89,12 @@ export type WebviewToHostMessage =
       sessionId?: string;
     }
   | {
+      type: 'thread:action';
+      op: ThreadOp;
+      threadId: string;
+      title?: string;
+    }
+  | {
       type: 'review:action';
       op: ReviewOp;
       paths?: string[];
@@ -123,6 +135,8 @@ export type HostToWebviewMessage =
       routeReason?: string;
       contextPct?: number;
       cost?: string;
+      /** True when native ACP resume fell back to a fresh session. */
+      freshContext?: boolean;
     }
   | {
       type: 'review:files';
@@ -161,6 +175,7 @@ export type HostToWebviewMessage =
       /** Force the webview to show this thread (clears transcript if empty/new). */
       type: 'thread:show';
       thread: ThreadSummary;
+      freshContext?: boolean;
     };
 
 /** Any message crossing the Host ↔ Webview boundary. */

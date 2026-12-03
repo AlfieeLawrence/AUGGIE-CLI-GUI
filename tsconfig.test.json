@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["src/reviewTracker.ts", "src/reviewTracker.test.ts", "src/types.ts"],
+  "exclude": [],
+  "compilerOptions": {
+    "outDir": "dist-test",
+    "rootDir": "src",
+    "module": "commonjs",
+    "noEmit": false,
+    "declaration": false,
+    "sourceMap": false,
+    "types": ["node"]
+  }
+}

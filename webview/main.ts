@@ -2,6 +2,7 @@ import { marked } from 'marked';
 import type {
   CatalogModelInfo,
   HostToWebviewMessage,
+  ReviewFile,
   ThreadSummary,
   WebviewToHostMessage,
 } from '../src/types';
@@ -29,17 +30,29 @@ interface StepState {
   label: string;
   command?: string;
   path?: string;
-}
-
-interface ReviewFile {
-  path: string;
-  status: string;
+  open?: boolean;
 }
 
 interface McpServer {
   name: string;
   status: string;
 }
+
+const ICONS = {
+  history:
+    '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>',
+  mcp: '<svg viewBox="0 0 16 16"><path d="M3 8h10M8 3v10"/><circle cx="8" cy="8" r="6"/></svg>',
+  plus: '<svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg>',
+  reload: '<svg viewBox="0 0 16 16"><path d="M3 8a5 5 0 0 1 8.5-3.5M13 8a5 5 0 0 1-8.5 3.5"/><path d="M11.5 2.5V4.5H9.5M4.5 13.5V11.5H6.5"/></svg>',
+  at: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M10.2 8v1.1a1.6 1.6 0 0 0 3.1-.6A5.3 5.3 0 1 1 8 2.7"/></svg>',
+  send: '<svg viewBox="0 0 16 16"><path d="M3 8h9M8 3.5 12.5 8 8 12.5"/></svg>',
+  stop: '<svg viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1.2"/></svg>',
+  copy: '<svg viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="7" height="7" rx="1"/><path d="M3.5 10.5V3.5h7"/></svg>',
+  revert:
+    '<svg viewBox="0 0 16 16"><path d="M4 8h7.5A2.5 2.5 0 0 0 14 5.5v0A2.5 2.5 0 0 0 11.5 3H9"/><path d="M4 8 6.5 5.5M4 8l2.5 2.5"/></svg>',
+  rename: '<svg viewBox="0 0 16 16"><path d="M3 12.5 12.5 3l1.5 1.5L4.5 14H3z"/></svg>',
+  trash: '<svg viewBox="0 0 16 16"><path d="M3.5 5h9M6 5V3.5h4V5M5 5.5l.5 7h5l.5-7"/></svg>',
+};
 
 const state = {
   running: false,
@@ -48,10 +61,11 @@ const state = {
   manualModel: '',
   contextPct: undefined as number | undefined,
   cost: undefined as string | undefined,
-  routeReason: undefined as string | undefined,
+  freshContext: false,
   steps: new Map<string, StepState>(),
   stepsOpen: true,
   review: [] as ReviewFile[],
+  reviewOpen: false,
   threads: [] as ThreadSummary[],
   activeThreadId: undefined as string | undefined,
   models: [] as CatalogModelInfo[],
@@ -59,12 +73,13 @@ const state = {
   mcp: [] as McpServer[],
   historyOpen: false,
   mcpOpen: false,
+  ctxOpen: false,
   streamPlain: '',
   streamTurnId: '',
 };
 
 const app = document.getElementById('app')!;
-const chromeEl = document.querySelector('.chrome') as HTMLElement | null;
+const chromeEl = document.querySelector('.chrome') as HTMLElement;
 
 function post(msg: WebviewToHostMessage): void {
   vscode.postMessage(msg);
@@ -76,26 +91,24 @@ function el<K extends keyof HTMLElementTagNameMap>(
   text?: string,
 ): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
-  if (className) {
-    node.className = className;
-  }
-  if (text != null) {
-    node.textContent = text;
-  }
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
   return node;
 }
 
-function modelLabel(id: string): string {
-  return state.models.find((m) => m.id === id)?.label || id || 'Model';
+function iconBtn(title: string, svg: string, id?: string): HTMLButtonElement {
+  const btn = el('button', 'icon-btn') as HTMLButtonElement;
+  btn.type = 'button';
+  btn.title = title;
+  btn.innerHTML = svg;
+  if (id) btn.id = id;
+  return btn;
 }
 
 function relativeTime(iso: string): string {
   const t = Date.parse(iso);
-  if (!Number.isFinite(t)) {
-    return '';
-  }
-  const delta = Date.now() - t;
-  const mins = Math.round(delta / 60000);
+  if (!Number.isFinite(t)) return '';
+  const mins = Math.round((Date.now() - t) / 60000);
   if (mins < 1) return 'just now';
   if (mins < 60) return `${mins}m ago`;
   const hours = Math.round(mins / 60);
@@ -105,59 +118,64 @@ function relativeTime(iso: string): string {
   return new Date(t).toLocaleDateString();
 }
 
-// ── Chrome actions (icons only — title comes from the VS Code view) ───────────
-
-if (chromeEl) {
-  chromeEl.innerHTML = '';
-  const btnHistory = el('button', 'icon-btn', '◷') as HTMLButtonElement;
-  btnHistory.type = 'button';
-  btnHistory.title = 'Chat history';
-  btnHistory.id = 'chrome-history';
-  const btnMcp = el('button', 'icon-btn', '⌁') as HTMLButtonElement;
-  btnMcp.type = 'button';
-  btnMcp.title = 'MCP servers';
-  btnMcp.id = 'chrome-mcp';
-  const meta = el('span', 'chrome-meta');
-  meta.id = 'chrome-meta';
-  const spacer = el('span', 'chrome-spacer');
-  const btnNew = el('button', 'icon-btn', '+') as HTMLButtonElement;
-  btnNew.type = 'button';
-  btnNew.title = 'New chat';
-  btnNew.id = 'chrome-new';
-  const btnReload = el('button', 'icon-btn', '↻') as HTMLButtonElement;
-  btnReload.type = 'button';
-  btnReload.title = 'Reload session';
-  btnReload.id = 'chrome-reload';
-  chromeEl.append(btnHistory, btnMcp, meta, spacer, btnNew, btnReload);
-
-  btnHistory.addEventListener('click', () => {
-    state.historyOpen = !state.historyOpen;
-    state.mcpOpen = false;
-    renderPanels();
-    if (state.historyOpen) {
-      post({ type: 'session:action', op: 'list' });
-    }
-  });
-  btnMcp.addEventListener('click', () => {
-    state.mcpOpen = !state.mcpOpen;
-    state.historyOpen = false;
-    renderPanels();
-    if (state.mcpOpen) {
-      post({ type: 'mcp:action', op: 'refresh' });
-    }
-  });
-  btnNew.addEventListener('click', () => {
-    state.historyOpen = false;
-    state.mcpOpen = false;
-    renderPanels();
-    clearTranscript();
-    showEmptyState();
-    post({ type: 'session:action', op: 'new' });
-  });
-  btnReload.addEventListener('click', () => {
-    post({ type: 'mcp:action', op: 'reloadSession' });
-  });
+function basename(p: string): string {
+  const parts = p.replace(/\\/g, '/').split('/');
+  return parts[parts.length - 1] || p;
 }
+
+function totalDiff(files: ReviewFile[]): { add: number; del: number } {
+  return files.reduce(
+    (acc, f) => ({
+      add: acc.add + (f.additions ?? 0),
+      del: acc.del + (f.deletions ?? 0),
+    }),
+    { add: 0, del: 0 },
+  );
+}
+
+// ── Chrome ───────────────────────────────────────────────────────────────────
+
+chromeEl.innerHTML = '';
+const titleEl = el('div', 'chrome-title', 'New chat');
+titleEl.id = 'chrome-title';
+const freshPill = el('span', 'fresh-pill', 'Fresh context');
+freshPill.id = 'fresh-pill';
+freshPill.title = 'UI history is shown; the agent session started fresh';
+const actions = el('div', 'chrome-actions');
+const btnHistory = iconBtn('Chat history', ICONS.history, 'chrome-history');
+const btnMcp = iconBtn('MCP servers', ICONS.mcp, 'chrome-mcp');
+const btnNew = iconBtn('New chat', ICONS.plus, 'chrome-new');
+const btnReload = iconBtn('Reload session', ICONS.reload, 'chrome-reload');
+actions.append(btnHistory, btnMcp, btnNew, btnReload);
+chromeEl.append(titleEl, freshPill, actions);
+
+btnHistory.addEventListener('click', () => {
+  state.historyOpen = !state.historyOpen;
+  state.mcpOpen = false;
+  state.ctxOpen = false;
+  renderPanels();
+  renderCtxPopover();
+  if (state.historyOpen) post({ type: 'session:action', op: 'list' });
+});
+btnMcp.addEventListener('click', () => {
+  state.mcpOpen = !state.mcpOpen;
+  state.historyOpen = false;
+  state.ctxOpen = false;
+  renderPanels();
+  renderCtxPopover();
+  if (state.mcpOpen) post({ type: 'mcp:action', op: 'refresh' });
+});
+btnNew.addEventListener('click', () => {
+  state.historyOpen = false;
+  state.mcpOpen = false;
+  renderPanels();
+  clearTranscript();
+  showEmptyState();
+  state.freshContext = false;
+  renderChrome();
+  post({ type: 'session:action', op: 'new' });
+});
+btnReload.addEventListener('click', () => post({ type: 'mcp:action', op: 'reloadSession' }));
 
 // ── App body ─────────────────────────────────────────────────────────────────
 
@@ -170,73 +188,15 @@ const transcript = el('div', 'transcript');
 const stepsHost = el('div', 'steps');
 const reviewDock = el('div', 'review-dock hidden');
 const emptyState = el('div', 'empty-state');
-emptyState.innerHTML = `<strong>How can I help?</strong>Ask about your code, request an edit, or start a task.`;
+emptyState.innerHTML = `<strong>How can I help?</strong>Plan, build, or ask about your code. Use @ to attach files.`;
 
-const composer = el('div', 'composer');
-const composerTop = el('div', 'composer-top');
-const modeSelect = el('select') as HTMLSelectElement;
-modeSelect.innerHTML = `<option value="auto">Auto</option><option value="manual">Manual</option>`;
-modeSelect.value = state.mode;
-modeSelect.addEventListener('change', () => {
-  state.mode = modeSelect.value as 'manual' | 'auto';
-  modelSelect.disabled = state.mode === 'auto';
-});
-const modelSelect = el('select') as HTMLSelectElement;
-modelSelect.disabled = state.mode === 'auto';
-modelSelect.addEventListener('change', () => {
-  state.manualModel = modelSelect.value;
-  renderChromeMeta();
-});
-const chipCtx = el('span', 'chip', 'ctx —');
-const chipCost = el('span', 'chip', 'cost —');
-const btnCompact = el('button', 'text-btn', 'Compact') as HTMLButtonElement;
-btnCompact.type = 'button';
-btnCompact.title = 'Compact context';
-btnCompact.addEventListener('click', () => post({ type: 'session:action', op: 'compact' }));
-composerTop.append(
-  el('label', '', 'Mode'),
-  modeSelect,
-  el('label', '', 'Model'),
-  modelSelect,
-  chipCtx,
-  chipCost,
-  btnCompact,
-);
-
-const inputWrap = el('div', 'composer-input-wrap');
+const composerWrap = el('div', 'composer-wrap');
+const composerCard = el('div', 'composer-card');
 const textarea = el('textarea') as HTMLTextAreaElement;
-textarea.placeholder = 'Ask about your code, request an edit, or run a task…';
-textarea.rows = 3;
-const suggest = el('div', 'suggest');
-inputWrap.append(textarea, suggest);
-
-const composerBottom = el('div', 'composer-bottom');
-const meterHint = el('span', '', '');
-meterHint.style.fontSize = '11px';
-meterHint.style.opacity = '0.75';
-const sendBtn = el('button', 'primary-btn', 'Send') as HTMLButtonElement;
-sendBtn.type = 'button';
-sendBtn.addEventListener('click', onSendOrStop);
-composerBottom.append(meterHint, el('span', 'spacer'), sendBtn);
-composer.append(composerTop, inputWrap, composerBottom);
-
-app.append(historyPanel, mcpPanel, bannerHost, transcript, stepsHost, reviewDock, composer);
-showEmptyState();
-renderModelOptions();
-
-let assistantEl: HTMLDivElement | null = null;
-let mdTimer: number | undefined;
-
-textarea.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' && !event.shiftKey) {
-    event.preventDefault();
-    if (!state.running) {
-      onSendOrStop();
-    }
-  }
-});
-
+textarea.placeholder = 'Plan, Build, @ for context';
+textarea.rows = 2;
 textarea.addEventListener('input', () => {
+  autosize();
   const value = textarea.value;
   const at = value.lastIndexOf('@');
   if (at >= 0) {
@@ -248,6 +208,81 @@ textarea.addEventListener('input', () => {
   }
   closeSuggest();
 });
+textarea.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault();
+    if (!state.running) onSendOrStop();
+  }
+});
+
+const footer = el('div', 'composer-footer');
+const modeSelect = el('select', 'pill-select') as HTMLSelectElement;
+modeSelect.innerHTML = `<option value="manual">Manual</option><option value="auto">Auto</option>`;
+modeSelect.value = state.mode;
+modeSelect.title = 'Mode';
+modeSelect.addEventListener('change', () => {
+  state.mode = modeSelect.value as 'manual' | 'auto';
+  modelSelect.disabled = state.mode === 'auto';
+});
+const modelSelect = el('select', 'pill-select') as HTMLSelectElement;
+modelSelect.title = 'Model';
+modelSelect.addEventListener('change', () => {
+  state.manualModel = modelSelect.value;
+});
+
+const spacer = el('span', 'spacer');
+const ctxBtn = el('button', 'ctx-ring-btn') as HTMLButtonElement;
+ctxBtn.type = 'button';
+ctxBtn.title = 'Context usage';
+ctxBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.ctxOpen = !state.ctxOpen;
+  renderCtxPopover();
+});
+const attachBtn = iconBtn('Attach file (@)', ICONS.at);
+attachBtn.addEventListener('click', () => {
+  const v = textarea.value;
+  textarea.value = v && !v.endsWith(' ') && !v.endsWith('\n') ? `${v} @` : `${v}@`;
+  textarea.focus();
+  autosize();
+  post({ type: 'files:search', query: '' });
+});
+const sendBtn = el('button', 'send-btn') as HTMLButtonElement;
+sendBtn.type = 'button';
+sendBtn.title = 'Send';
+sendBtn.innerHTML = ICONS.send;
+sendBtn.addEventListener('click', onSendOrStop);
+
+footer.append(modeSelect, modelSelect, spacer, ctxBtn, attachBtn, sendBtn);
+
+const ctxPopover = el('div', 'ctx-popover');
+ctxPopover.id = 'ctx-popover';
+const suggest = el('div', 'suggest');
+
+composerCard.append(textarea, footer, ctxPopover, suggest);
+composerWrap.appendChild(composerCard);
+
+app.append(historyPanel, mcpPanel, bannerHost, transcript, stepsHost, reviewDock, composerWrap);
+showEmptyState();
+renderModelOptions();
+renderChrome();
+renderCtxRing();
+renderReview();
+
+let assistantEl: HTMLDivElement | null = null;
+let mdTimer: number | undefined;
+
+document.addEventListener('click', () => {
+  if (state.ctxOpen) {
+    state.ctxOpen = false;
+    renderCtxPopover();
+  }
+});
+
+function autosize(): void {
+  textarea.style.height = 'auto';
+  textarea.style.height = `${Math.min(160, Math.max(44, textarea.scrollHeight))}px`;
+}
 
 function onSendOrStop(): void {
   if (state.running) {
@@ -255,13 +290,12 @@ function onSendOrStop(): void {
     return;
   }
   const text = textarea.value.trim();
-  if (!text) {
-    return;
-  }
+  if (!text) return;
   hideEmptyState();
   const attachedFiles = extractAtFiles(text);
-  appendMessage('user', text);
+  appendUserMessage(text);
   textarea.value = '';
+  autosize();
   closeSuggest();
   state.streamPlain = '';
   state.streamTurnId = '';
@@ -281,9 +315,7 @@ function extractAtFiles(text: string): string[] {
   const files: string[] = [];
   const re = /@([^\s]+)/g;
   let match: RegExpExecArray | null;
-  while ((match = re.exec(text))) {
-    files.push(match[1]);
-  }
+  while ((match = re.exec(text))) files.push(match[1]);
   return files;
 }
 
@@ -304,33 +336,63 @@ function clearTranscript(): void {
   state.streamTurnId = '';
 }
 
-function paintThread(thread: ThreadSummary): void {
+function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
   state.activeThreadId = thread.id;
+  if (freshContext != null) state.freshContext = freshContext;
   clearTranscript();
   state.steps.clear();
   renderSteps();
-  hideEmptyState();
   if (!thread.messages.length) {
     showEmptyState();
   } else {
+    hideEmptyState();
     for (const message of thread.messages) {
-      appendMessage(message.role, message.text);
+      if (message.role === 'user') appendUserMessage(message.text);
+      else appendAssistantMessage(message.text);
     }
   }
-  renderChromeMeta();
+  renderChrome();
   renderPanels();
 }
 
-function appendMessage(role: 'user' | 'assistant', text: string): HTMLDivElement {
+function appendUserMessage(text: string): HTMLDivElement {
   hideEmptyState();
-  const node = el('div', `msg ${role}`) as HTMLDivElement;
-  if (role === 'assistant') {
-    const md = el('div', 'md');
+  const node = el('div', 'msg user') as HTMLDivElement;
+  const body = el('div', 'user-body', text);
+  const actionsRow = el('div', 'msg-actions');
+  const copy = iconBtn('Copy', ICONS.copy);
+  copy.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // ignore
+    }
+  });
+  const revert = iconBtn('Revert to input', ICONS.revert);
+  revert.addEventListener('click', (e) => {
+    e.stopPropagation();
+    textarea.value = text;
+    autosize();
+    textarea.focus();
+  });
+  actionsRow.append(copy, revert);
+  node.append(body, actionsRow);
+  transcript.appendChild(node);
+  transcript.scrollTop = transcript.scrollHeight;
+  return node;
+}
+
+function appendAssistantMessage(text: string): HTMLDivElement {
+  hideEmptyState();
+  const node = el('div', 'msg assistant') as HTMLDivElement;
+  const md = el('div', 'md');
+  try {
+    md.innerHTML = marked.parse(text, { async: false }) as string;
+  } catch {
     md.textContent = text;
-    node.appendChild(md);
-  } else {
-    node.textContent = text;
   }
+  node.appendChild(md);
   transcript.appendChild(node);
   transcript.scrollTop = transcript.scrollHeight;
   return node;
@@ -338,7 +400,10 @@ function appendMessage(role: 'user' | 'assistant', text: string): HTMLDivElement
 
 function ensureAssistant(): HTMLDivElement {
   if (!assistantEl) {
-    assistantEl = appendMessage('assistant', '');
+    assistantEl = el('div', 'msg assistant') as HTMLDivElement;
+    assistantEl.appendChild(el('div', 'md'));
+    hideEmptyState();
+    transcript.appendChild(assistantEl);
   }
   return assistantEl;
 }
@@ -346,9 +411,8 @@ function ensureAssistant(): HTMLDivElement {
 function paintStream(plain: boolean): void {
   const node = ensureAssistant();
   const md = node.querySelector('.md') as HTMLDivElement;
-  if (plain) {
-    md.textContent = state.streamPlain;
-  } else {
+  if (plain) md.textContent = state.streamPlain;
+  else {
     try {
       md.innerHTML = marked.parse(state.streamPlain, { async: false }) as string;
     } catch {
@@ -359,9 +423,7 @@ function paintStream(plain: boolean): void {
 }
 
 function scheduleMarkdown(): void {
-  if (mdTimer != null) {
-    return;
-  }
+  if (mdTimer != null) return;
   mdTimer = window.setTimeout(() => {
     mdTimer = undefined;
     paintStream(false);
@@ -372,7 +434,7 @@ function renderModelOptions(): void {
   const previous = modelSelect.value || state.manualModel;
   modelSelect.innerHTML = '';
   if (!state.models.length) {
-    const opt = el('option', '', 'Loading models…') as HTMLOptionElement;
+    const opt = el('option', '', '…') as HTMLOptionElement;
     opt.value = '';
     opt.disabled = true;
     modelSelect.appendChild(opt);
@@ -390,38 +452,65 @@ function renderModelOptions(): void {
     '';
   modelSelect.value = preferred;
   state.manualModel = preferred;
-  renderChromeMeta();
+  modelSelect.disabled = state.mode === 'auto';
 }
 
-function renderChromeMeta(): void {
-  const meta = document.getElementById('chrome-meta');
-  if (!meta) {
-    return;
-  }
+function renderChrome(): void {
   const title =
-    state.threads.find((t) => t.id === state.activeThreadId)?.title ||
-    'New chat';
-  meta.textContent = title;
-  meta.title = `${title} · ${modelLabel(state.activeModel || state.manualModel)}`;
+    state.threads.find((t) => t.id === state.activeThreadId)?.title || 'New chat';
+  titleEl.textContent = title;
+  titleEl.title = title;
+  freshPill.classList.toggle('show', state.freshContext);
 }
 
-function renderStrip(): void {
-  chipCtx.textContent = state.contextPct != null ? `ctx ${state.contextPct}%` : 'ctx —';
-  chipCtx.classList.toggle('warn', (state.contextPct ?? 0) >= 55);
-  chipCost.textContent = state.cost ? `${state.cost}` : 'cost —';
-  meterHint.textContent =
-    (state.contextPct ?? 0) >= 55 ? 'Context high — Compact recommended' : '';
-  sendBtn.textContent = state.running ? 'Stop' : 'Send';
+function renderCtxRing(): void {
+  const pct = Math.max(0, Math.min(100, state.contextPct ?? 0));
+  const r = 8;
+  const c = 2 * Math.PI * r;
+  const dash = (pct / 100) * c;
+  ctxBtn.classList.toggle('warn', pct >= 55 && pct < 85);
+  ctxBtn.classList.toggle('hot', pct >= 85);
+  ctxBtn.innerHTML = `<svg viewBox="0 0 22 22">
+    <circle class="track" cx="11" cy="11" r="${r}" />
+    <circle class="value" cx="11" cy="11" r="${r}"
+      stroke-dasharray="${dash} ${c}" stroke-dashoffset="0" />
+  </svg>`;
+  sendBtn.innerHTML = state.running ? ICONS.stop : ICONS.send;
   sendBtn.classList.toggle('stop', state.running);
-  renderChromeMeta();
+  sendBtn.title = state.running ? 'Stop' : 'Send';
+}
+
+function renderCtxPopover(): void {
+  ctxPopover.classList.toggle('open', state.ctxOpen);
+  if (!state.ctxOpen) return;
+  ctxPopover.innerHTML = '';
+  const pctRow = el('div', 'row');
+  pctRow.append(el('span', '', 'Context'), el('strong', '', state.contextPct != null ? `${state.contextPct}%` : '—'));
+  const costRow = el('div', 'row');
+  costRow.append(el('span', '', 'Cost'), el('strong', '', state.cost || '—'));
+  const compact = el('button', 'primary-btn', 'Compact') as HTMLButtonElement;
+  compact.type = 'button';
+  compact.style.width = '100%';
+  compact.style.marginTop = '6px';
+  compact.addEventListener('click', (e) => {
+    e.stopPropagation();
+    state.ctxOpen = false;
+    renderCtxPopover();
+    post({ type: 'session:action', op: 'compact' });
+  });
+  ctxPopover.append(pctRow, costRow, compact);
 }
 
 function renderSteps(): void {
   stepsHost.innerHTML = '';
-  if (state.steps.size === 0) {
-    return;
-  }
-  const toggle = el('button', 'steps-toggle text-btn', state.stepsOpen ? 'Hide steps' : 'Show steps');
+  if (state.steps.size === 0) return;
+
+  const toggle = el(
+    'button',
+    'steps-toggle text-btn muted',
+    state.stepsOpen ? 'Hide steps' : 'Show steps',
+  ) as HTMLButtonElement;
+  toggle.type = 'button';
   toggle.addEventListener('click', () => {
     state.stepsOpen = !state.stepsOpen;
     stepsHost.classList.toggle('collapsed', !state.stepsOpen);
@@ -429,81 +518,142 @@ function renderSteps(): void {
   });
   stepsHost.classList.toggle('collapsed', !state.stepsOpen);
   stepsHost.appendChild(toggle);
+
   const body = el('div', 'step-body');
   for (const step of state.steps.values()) {
-    const row = el('div', `step ${step.status}`);
-    if (step.command) {
-      row.classList.add('clickable');
-      row.title = 'Focus Auggie terminal';
-      row.addEventListener('click', () => post({ type: 'terminal:focus' }));
+    if (step.path && !step.command) {
+      body.appendChild(renderEditCard(step));
+    } else {
+      body.appendChild(renderToolCard(step));
     }
-    row.appendChild(el('span', 'status'));
-    row.appendChild(el('span', '', step.label));
-    if (step.status === 'pending_approval') {
-      const actions = el('div', 'step-actions');
-      const allow = el('button', 'text-btn', 'Allow') as HTMLButtonElement;
-      const deny = el('button', 'text-btn', 'Deny') as HTMLButtonElement;
-      allow.addEventListener('click', (e) => {
-        e.stopPropagation();
-        post({ type: 'tool:approve', callId: step.callId, decision: 'allow' });
-      });
-      deny.addEventListener('click', (e) => {
-        e.stopPropagation();
-        post({ type: 'tool:approve', callId: step.callId, decision: 'deny' });
-      });
-      actions.append(allow, deny);
-      row.appendChild(actions);
-    }
-    body.appendChild(row);
   }
   stepsHost.appendChild(body);
+}
+
+function renderToolCard(step: StepState): HTMLElement {
+  const card = el('div', `step-card ${step.status}`);
+  const summary = el('button', 'step-summary') as HTMLButtonElement;
+  summary.type = 'button';
+  summary.appendChild(el('span', 'status-dot'));
+  summary.appendChild(el('span', 'prompt', '>_'));
+  summary.appendChild(el('span', 'cmd', step.command || step.label));
+  if (step.status === 'pending_approval') {
+    const actionsRow = el('div', 'step-actions');
+    const allow = el('button', 'text-btn', 'Allow') as HTMLButtonElement;
+    const deny = el('button', 'text-btn muted', 'Deny') as HTMLButtonElement;
+    allow.type = 'button';
+    deny.type = 'button';
+    allow.addEventListener('click', (e) => {
+      e.stopPropagation();
+      post({ type: 'tool:approve', callId: step.callId, decision: 'allow' });
+    });
+    deny.addEventListener('click', (e) => {
+      e.stopPropagation();
+      post({ type: 'tool:approve', callId: step.callId, decision: 'deny' });
+    });
+    actionsRow.append(allow, deny);
+    summary.appendChild(actionsRow);
+  }
+  summary.addEventListener('click', () => {
+    step.open = !step.open;
+    card.classList.toggle('open', !!step.open);
+    if (step.command) post({ type: 'terminal:focus' });
+  });
+  const preview = el('div', 'preview', step.label !== step.command ? step.label : step.command || '');
+  card.append(summary, preview);
+  if (step.open) card.classList.add('open');
+  return card;
+}
+
+function renderEditCard(step: StepState): HTMLElement {
+  const card = el('div', `edit-card ${step.status}`);
+  const summary = el('button', 'edit-summary') as HTMLButtonElement;
+  summary.type = 'button';
+  summary.appendChild(el('span', 'status-dot'));
+  summary.appendChild(el('span', 'file', basename(step.path || step.label)));
+  const stats = el('span', 'stats');
+  stats.innerHTML = `<span class="add">+?</span> <span class="del">-?</span>`;
+  summary.appendChild(stats);
+  summary.addEventListener('click', () => {
+    step.open = !step.open;
+    card.classList.toggle('open', !!step.open);
+  });
+  const preview = el('div', 'preview', step.path || step.label);
+  card.append(summary, preview);
+  if (step.open) card.classList.add('open');
+  return card;
 }
 
 function renderReview(): void {
   reviewDock.innerHTML = '';
   if (!state.review.length) {
     reviewDock.classList.add('hidden');
+    reviewDock.classList.remove('open');
     return;
   }
   reviewDock.classList.remove('hidden');
-  const head = el('div', 'review-head');
-  head.appendChild(el('span', '', `${state.review.length} changed`));
-  const undo = el('button', 'text-btn', 'Undo') as HTMLButtonElement;
-  const keep = el('button', 'primary-btn', 'Keep') as HTMLButtonElement;
-  undo.addEventListener('click', () => post({ type: 'review:action', op: 'undo' }));
-  keep.addEventListener('click', () => post({ type: 'review:action', op: 'keep' }));
-  head.append(undo, keep);
+  reviewDock.classList.toggle('open', state.reviewOpen);
+
+  const totals = totalDiff(state.review);
+  const bar = el('div', 'review-bar');
+  const toggle = el(
+    'button',
+    'toggle',
+    `${state.reviewOpen ? '∨' : '>'} ${state.review.length} File${state.review.length === 1 ? '' : 's'} (+${totals.add} −${totals.del})`,
+  ) as HTMLButtonElement;
+  toggle.type = 'button';
+  toggle.addEventListener('click', () => {
+    state.reviewOpen = !state.reviewOpen;
+    renderReview();
+  });
+  const actionsRow = el('div', 'actions');
+  const undoAll = el('button', 'text-btn muted', 'Undo All') as HTMLButtonElement;
+  undoAll.type = 'button';
+  undoAll.addEventListener('click', () => post({ type: 'review:action', op: 'undo' }));
+  const keepAll = el('button', 'primary-btn', 'Keep All') as HTMLButtonElement;
+  keepAll.type = 'button';
+  keepAll.addEventListener('click', () => post({ type: 'review:action', op: 'keep' }));
+  actionsRow.append(undoAll, keepAll);
+  bar.append(toggle, actionsRow);
+
   const body = el('div', 'review-body');
   for (const file of state.review) {
     const row = el('div', 'review-row');
-    row.appendChild(el('span', 'badge', file.status));
-    row.appendChild(el('span', 'path', file.path));
-    row.addEventListener('click', () =>
+    const pathBtn = el('span', 'path', basename(file.path));
+    pathBtn.title = file.path;
+    pathBtn.addEventListener('click', () =>
       post({ type: 'review:action', op: 'diff', paths: [file.path] }),
     );
+    const stats = el('span', 'stats');
+    stats.innerHTML = `<span class="add">+${file.additions ?? 0}</span> <span class="del">−${file.deletions ?? 0}</span>`;
+    const rowActions = el('div', 'row-actions');
+    const keep = iconBtn('Keep', '✓');
+    keep.addEventListener('click', () =>
+      post({ type: 'review:action', op: 'keep', paths: [file.path] }),
+    );
+    const undo = iconBtn('Undo', '↩');
+    undo.addEventListener('click', () =>
+      post({ type: 'review:action', op: 'undo', paths: [file.path] }),
+    );
+    rowActions.append(keep, undo);
+    row.append(pathBtn, stats, rowActions);
     body.appendChild(row);
   }
-  reviewDock.append(head, body);
+  reviewDock.append(bar, body);
 }
 
 function renderPanels(): void {
-  const historyBtn = document.getElementById('chrome-history');
-  const mcpBtn = document.getElementById('chrome-mcp');
-  historyBtn?.classList.toggle('active', state.historyOpen);
-  mcpBtn?.classList.toggle('active', state.mcpOpen);
-
+  btnHistory.classList.toggle('active', state.historyOpen);
+  btnMcp.classList.toggle('active', state.mcpOpen);
   historyPanel.classList.toggle('open', state.historyOpen);
   mcpPanel.classList.toggle('open', state.mcpOpen);
   historyPanel.innerHTML = '';
   mcpPanel.innerHTML = '';
 
   if (state.historyOpen) {
-    const head = el('div', 'panel-head', 'Chats');
-    historyPanel.appendChild(head);
+    historyPanel.appendChild(el('div', 'panel-head', 'Chats'));
     if (!state.threads.length) {
-      historyPanel.appendChild(
-        el('div', 'panel-empty', 'No chats yet. Send a message or click + to start one.'),
-      );
+      historyPanel.appendChild(el('div', 'panel-empty', 'No chats yet. Click + to start one.'));
     }
     for (const thread of state.threads) {
       const item = el(
@@ -515,12 +665,26 @@ function renderPanels(): void {
       item.appendChild(el('span', 'history-time', relativeTime(thread.updatedAt)));
       const count = thread.messages.length;
       item.appendChild(
-        el(
-          'span',
-          'history-sub',
-          count ? `${count} message${count === 1 ? '' : 's'}` : 'Empty chat',
-        ),
+        el('span', 'history-sub', count ? `${count} message${count === 1 ? '' : 's'}` : 'Empty chat'),
       );
+      const rowActions = el('div', 'history-actions');
+      const rename = iconBtn('Rename', ICONS.rename);
+      rename.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const next = window.prompt('Rename chat', thread.title || 'New chat');
+        if (next != null && next.trim()) {
+          post({ type: 'thread:action', op: 'rename', threadId: thread.id, title: next.trim() });
+        }
+      });
+      const del = iconBtn('Delete', ICONS.trash);
+      del.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (window.confirm(`Delete “${thread.title || 'New chat'}”?`)) {
+          post({ type: 'thread:action', op: 'delete', threadId: thread.id });
+        }
+      });
+      rowActions.append(rename, del);
+      item.appendChild(rowActions);
       item.addEventListener('click', () => {
         paintThread(thread);
         state.historyOpen = false;
@@ -532,15 +696,16 @@ function renderPanels(): void {
   }
 
   if (state.mcpOpen) {
-    const head = el('div', 'panel-head', 'MCP');
-    mcpPanel.appendChild(head);
-    const actions = el('div', 'mcp-actions');
+    mcpPanel.appendChild(el('div', 'panel-head', 'MCP'));
+    const actionsRow = el('div', 'mcp-actions');
     const openCfg = el('button', 'text-btn', 'Open config') as HTMLButtonElement;
     const reload = el('button', 'text-btn', 'Reload') as HTMLButtonElement;
+    openCfg.type = 'button';
+    reload.type = 'button';
     openCfg.addEventListener('click', () => post({ type: 'mcp:action', op: 'openConfig' }));
     reload.addEventListener('click', () => post({ type: 'mcp:action', op: 'reloadSession' }));
-    actions.append(openCfg, reload);
-    mcpPanel.appendChild(actions);
+    actionsRow.append(openCfg, reload);
+    mcpPanel.appendChild(actionsRow);
     if (!state.mcp.length) {
       mcpPanel.appendChild(
         el(
@@ -552,23 +717,20 @@ function renderPanels(): void {
     } else {
       for (const server of state.mcp) {
         const row = el('div', 'mcp-row');
-        row.appendChild(el('span', '', server.name));
-        row.appendChild(el('span', '', server.status));
+        row.append(el('span', '', server.name), el('span', '', server.status));
         mcpPanel.appendChild(row);
       }
     }
   }
 }
 
-function showBanner(message: string, soft = false): void {
+function showBanner(message: string): void {
   bannerHost.innerHTML = '';
-  // Soft notices for expected 1.x resume fallbacks — don't look like hard failures.
-  const softNotice =
-    soft ||
+  const soft =
     /native session resume failed|ui history is unchanged|started a fresh acp session/i.test(
       message,
     );
-  const banner = el('div', softNotice ? 'banner soft' : 'banner');
+  const banner = el('div', soft ? 'banner soft' : 'banner');
   banner.appendChild(el('span', '', message));
   const dismiss = el('button', '', '✕') as HTMLButtonElement;
   dismiss.type = 'button';
@@ -596,10 +758,9 @@ function renderSuggest(files: string[]): void {
     item.addEventListener('click', () => {
       const value = textarea.value;
       const at = value.lastIndexOf('@');
-      if (at >= 0) {
-        textarea.value = `${value.slice(0, at)}@${file} `;
-      }
+      if (at >= 0) textarea.value = `${value.slice(0, at)}@${file} `;
       closeSuggest();
+      autosize();
       textarea.focus();
     });
     suggest.appendChild(item);
@@ -627,39 +788,43 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         label: msg.label,
         command: msg.command,
         path: msg.path,
+        open: state.steps.get(msg.callId)?.open,
       });
       renderSteps();
       break;
     case 'turn:state':
       state.running = msg.status === 'running';
       state.activeModel = msg.activeModel;
-      state.routeReason = msg.routeReason;
       state.contextPct = msg.contextPct;
       state.cost = msg.cost;
-      renderStrip();
-      if (msg.status === 'idle' && state.streamPlain) {
-        paintStream(false);
-      }
+      if (msg.freshContext != null) state.freshContext = msg.freshContext;
+      renderChrome();
+      renderCtxRing();
+      if (msg.status === 'idle' && state.streamPlain) paintStream(false);
       break;
     case 'review:files':
       state.review = msg.files;
+      if (!msg.files.length) state.reviewOpen = false;
       renderReview();
       break;
     case 'sessions:list':
-      // Native sessions are optional metadata; UI threads own visible history.
       break;
     case 'threads:list': {
       const previous = state.activeThreadId;
       state.threads = msg.threads;
       state.activeThreadId = msg.activeThreadId;
       renderPanels();
-      renderChromeMeta();
+      renderChrome();
       if (msg.activeThreadId) {
         const active = msg.threads.find((t) => t.id === msg.activeThreadId);
-        if (active && !state.running) {
-          if (msg.activeThreadId !== previous || transcript.childElementCount === 0 || transcript.contains(emptyState)) {
-            paintThread(active);
-          }
+        if (
+          active &&
+          !state.running &&
+          (msg.activeThreadId !== previous ||
+            transcript.childElementCount === 0 ||
+            transcript.contains(emptyState))
+        ) {
+          paintThread(active, state.freshContext);
         }
       }
       break;
@@ -670,7 +835,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       } else {
         state.threads = state.threads.map((t) => (t.id === msg.thread.id ? msg.thread : t));
       }
-      paintThread(msg.thread);
+      paintThread(msg.thread, msg.freshContext);
       break;
     case 'models:catalog':
       state.models = msg.models;
@@ -685,13 +850,12 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       renderSuggest(msg.files);
       break;
     case 'error:banner':
-      showBanner(msg.message, !msg.recoverable ? false : undefined);
+      showBanner(msg.message);
       break;
     default:
       break;
   }
 });
 
-renderStrip();
-renderReview();
+renderModelOptions();
 post({ type: 'session:action', op: 'list' });

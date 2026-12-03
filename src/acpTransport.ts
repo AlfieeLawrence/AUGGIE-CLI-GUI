@@ -31,6 +31,8 @@ export interface AcpTransportHandlers {
   onUsage?: (info: { contextPct?: number; cost?: string }) => void;
   onError: (message: string, recoverable: boolean) => void;
   onReady?: (sessionId: string | undefined) => void;
+  /** Native `--session` failed and ACP was restarted fresh (UI history unchanged). */
+  onSoftResume?: () => void;
 }
 
 interface PendingPermission {
@@ -114,13 +116,20 @@ export class AcpTransport {
 
   /**
    * Switch model/effort on the live ACP session before a turn.
-   * Never mid-stream. Falls back to respawn with `--session` (no history reinject).
+   * Never mid-stream. When `allowRespawn` is false (Auto mode), only live config
+   * switches are attempted — returns whether the model actually changed.
    */
-  async setModelBeforeTurn(model: string, thinking?: string): Promise<void> {
+  async setModelBeforeTurn(
+    model: string,
+    thinking?: string,
+    opts?: { allowRespawn?: boolean },
+  ): Promise<boolean> {
     const concrete = concreteModel(model);
     if (!concrete || this.turning) {
-      return;
+      return false;
     }
+    const allowRespawn = opts?.allowRespawn !== false;
+    let switched = false;
     await this.enqueueLifecycle(async () => {
       if (this.turning) {
         return;
@@ -141,9 +150,14 @@ export class AcpTransport {
         }
       }
       if (modelOk) {
+        switched = true;
         return;
       }
-      // Native session resume — never reinject transcript buffers.
+      if (!allowRespawn) {
+        // Auto: stay on the live session model — do not respawn ACP.
+        return;
+      }
+      // Manual: native session resume — never reinject transcript buffers.
       if (this.options) {
         this.options = {
           ...this.options,
@@ -153,8 +167,10 @@ export class AcpTransport {
           thinking,
         };
         await this.respawnUnlocked();
+        switched = true;
       }
     });
+    return switched;
   }
 
   private async enqueueLifecycle(task: () => Promise<void>): Promise<void> {
@@ -271,6 +287,7 @@ export class AcpTransport {
         return true;
       });
       // Soft fallback — UI threads own visible history; skip the scary resume banner.
+      this.handlers?.onSoftResume?.();
       return await createAuggieWithPermissionHandler(
         { ...createOptions, cliArgs },
         (request) => this.handlePermissionRequest(request),
