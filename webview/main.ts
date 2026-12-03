@@ -226,13 +226,18 @@ modeSelect.addEventListener('change', () => {
   state.mode = modeSelect.value as 'manual' | 'auto';
   modelSelect.disabled = state.mode === 'auto';
 });
-const modelSelect = el('select', 'pill-select') as HTMLSelectElement;
+const modelSelect = el('select', 'pill-select model-select') as HTMLSelectElement;
 modelSelect.title = 'Model (from live Auggie catalog)';
+modelSelect.setAttribute('aria-label', 'Model');
 modelSelect.addEventListener('change', () => {
   state.manualModel = modelSelect.value;
+  state.mode = 'manual';
+  modeSelect.value = 'manual';
+  modelSelect.disabled = false;
   renderEffortOptions();
 });
 const effortSelect = el('select', 'pill-select') as HTMLSelectElement;
+effortSelect.setAttribute('aria-label', 'Thinking effort');
 effortSelect.title = 'Thinking effort — how hard the model reasons (low → max)';
 effortSelect.addEventListener('change', () => {
   state.thinkingEffort = effortSelect.value as 'low' | 'medium' | 'high' | 'max';
@@ -440,13 +445,14 @@ function scheduleMarkdown(): void {
 }
 
 function renderModelOptions(): void {
-  const previous = modelSelect.value || state.manualModel;
+  const previous = modelSelect.value || state.manualModel || state.activeModel;
   modelSelect.innerHTML = '';
   if (!state.models.length) {
-    const opt = el('option', '', '…') as HTMLOptionElement;
+    const opt = el('option', '', 'Loading models…') as HTMLOptionElement;
     opt.value = '';
     opt.disabled = true;
     modelSelect.appendChild(opt);
+    modelSelect.disabled = true;
     renderEffortOptions();
     return;
   }
@@ -457,6 +463,7 @@ function renderModelOptions(): void {
   }
   const preferred =
     (previous && state.models.some((m) => m.id === previous) && previous) ||
+    (state.activeModel && state.models.some((m) => m.id === state.activeModel) && state.activeModel) ||
     state.defaultModelId ||
     state.models[0]?.id ||
     '';

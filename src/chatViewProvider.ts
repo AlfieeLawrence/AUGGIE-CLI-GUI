@@ -458,6 +458,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     switch (op) {
       case 'list':
         this.pushThreads();
+        // Re-push catalog — startup models:catalog can race the webview listener.
+        await this.refreshModels();
         await this.refreshSessions();
         break;
       case 'new':
