@@ -128,29 +128,44 @@ button, select, textarea, input {
 .panel {
   display: none;
   position: absolute;
-  top: 6px;
-  left: 6px;
-  right: 6px;
+  inset: 0;
   z-index: 30;
-  max-height: min(50vh, 380px);
-  overflow: auto;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--vscode-editorSuggestWidget-background, var(--vscode-sideBar-background));
-  box-shadow: 0 10px 28px color-mix(in srgb, #000 32%, transparent);
-  padding: 6px;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  overflow: hidden;
+  border: none;
+  border-radius: 0;
+  background: var(--vscode-sideBar-background);
+  box-shadow: none;
+  padding: 0;
+  flex-direction: column;
 }
-.panel.open { display: flex; flex-direction: column; gap: 2px; }
+.panel.open { display: flex; }
 
 .panel-head {
-  padding: 4px 8px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  opacity: 0.7;
+  opacity: 0.85;
   border-bottom: 1px solid var(--border);
-  margin-bottom: 4px;
+  flex-shrink: 0;
+}
+
+.panel-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .panel-empty {
@@ -162,9 +177,9 @@ button, select, textarea, input {
 }
 
 .history-item {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 2px 8px;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
   padding: 8px 10px;
   border-radius: 8px;
   cursor: pointer;
@@ -178,6 +193,13 @@ button, select, textarea, input {
 .history-item:hover { background: var(--soft-2); }
 .history-item.active {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.history-main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 8px;
 }
 .history-title {
   font-size: 13px;
@@ -196,13 +218,13 @@ button, select, textarea, input {
   opacity: 0.65;
 }
 .history-actions {
-  grid-column: 1 / -1;
-  display: none;
-  gap: 4px;
-  margin-top: 2px;
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0.35;
 }
 .history-item:hover .history-actions,
-.history-item:focus-within .history-actions { display: flex; }
+.history-item:focus-within .history-actions { opacity: 1; }
 .history-actions .icon-btn {
   width: 24px;
   height: 24px;
@@ -550,6 +572,7 @@ button, select, textarea, input {
 
 .composer-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding-top: 2px;
@@ -562,7 +585,8 @@ button, select, textarea, input {
   border-radius: 999px;
   padding: 3px 22px 3px 10px;
   font-size: 11px;
-  max-width: 140px;
+  max-width: 128px;
+  min-width: 0;
   cursor: pointer;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23888' stroke-width='1.4'/%3E%3C/svg%3E");
   background-repeat: no-repeat;

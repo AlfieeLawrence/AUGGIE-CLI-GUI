@@ -59,6 +59,7 @@ const state = {
   activeModel: '',
   mode: 'manual' as 'manual' | 'auto',
   manualModel: '',
+  thinkingEffort: 'medium' as 'low' | 'medium' | 'high' | 'max',
   contextPct: undefined as number | undefined,
   cost: undefined as string | undefined,
   freshContext: false,
@@ -217,17 +218,24 @@ textarea.addEventListener('keydown', (event) => {
 
 const footer = el('div', 'composer-footer');
 const modeSelect = el('select', 'pill-select') as HTMLSelectElement;
-modeSelect.innerHTML = `<option value="manual">Manual</option><option value="auto">Auto</option>`;
+modeSelect.innerHTML = `<option value="manual">Manual model</option><option value="auto">Auto (keep live)</option>`;
 modeSelect.value = state.mode;
-modeSelect.title = 'Mode';
+modeSelect.title =
+  'Manual model: you pick the model (may restart ACP). Auto: keep the live session model — no ACP restart.';
 modeSelect.addEventListener('change', () => {
   state.mode = modeSelect.value as 'manual' | 'auto';
   modelSelect.disabled = state.mode === 'auto';
 });
 const modelSelect = el('select', 'pill-select') as HTMLSelectElement;
-modelSelect.title = 'Model';
+modelSelect.title = 'Model (from live Auggie catalog)';
 modelSelect.addEventListener('change', () => {
   state.manualModel = modelSelect.value;
+  renderEffortOptions();
+});
+const effortSelect = el('select', 'pill-select') as HTMLSelectElement;
+effortSelect.title = 'Thinking effort — how hard the model reasons (low → max)';
+effortSelect.addEventListener('change', () => {
+  state.thinkingEffort = effortSelect.value as 'low' | 'medium' | 'high' | 'max';
 });
 
 const spacer = el('span', 'spacer');
@@ -253,7 +261,7 @@ sendBtn.title = 'Send';
 sendBtn.innerHTML = ICONS.send;
 sendBtn.addEventListener('click', onSendOrStop);
 
-footer.append(modeSelect, modelSelect, spacer, ctxBtn, attachBtn, sendBtn);
+footer.append(modeSelect, modelSelect, effortSelect, spacer, ctxBtn, attachBtn, sendBtn);
 
 const ctxPopover = el('div', 'ctx-popover');
 ctxPopover.id = 'ctx-popover';
@@ -308,6 +316,7 @@ function onSendOrStop(): void {
     attachedFiles,
     mode: state.mode,
     manualModel: state.mode === 'manual' ? modelSelect.value : undefined,
+    thinkingEffort: state.thinkingEffort,
   });
 }
 
@@ -438,6 +447,7 @@ function renderModelOptions(): void {
     opt.value = '';
     opt.disabled = true;
     modelSelect.appendChild(opt);
+    renderEffortOptions();
     return;
   }
   for (const model of state.models) {
@@ -453,6 +463,25 @@ function renderModelOptions(): void {
   modelSelect.value = preferred;
   state.manualModel = preferred;
   modelSelect.disabled = state.mode === 'auto';
+  renderEffortOptions();
+}
+
+function renderEffortOptions(): void {
+  const model = state.models.find((m) => m.id === modelSelect.value);
+  const levels =
+    model?.effortLevels?.filter(Boolean).length
+      ? model.effortLevels!
+      : ['low', 'medium', 'high', 'max'];
+  const previous = state.thinkingEffort;
+  effortSelect.innerHTML = '';
+  for (const level of levels) {
+    const opt = el('option', '', level) as HTMLOptionElement;
+    opt.value = level;
+    effortSelect.appendChild(opt);
+  }
+  const next = levels.includes(previous) ? previous : levels.includes('medium') ? 'medium' : levels[0];
+  effortSelect.value = next;
+  state.thinkingEffort = next as 'low' | 'medium' | 'high' | 'max';
 }
 
 function renderChrome(): void {
@@ -651,52 +680,77 @@ function renderPanels(): void {
   mcpPanel.innerHTML = '';
 
   if (state.historyOpen) {
-    historyPanel.appendChild(el('div', 'panel-head', 'Chats'));
+    const head = el('div', 'panel-head');
+    head.appendChild(el('span', '', 'Chats'));
+    const close = iconBtn('Close', '✕');
+    close.addEventListener('click', () => {
+      state.historyOpen = false;
+      renderPanels();
+    });
+    head.appendChild(close);
+    historyPanel.appendChild(head);
+    const list = el('div', 'panel-list');
     if (!state.threads.length) {
-      historyPanel.appendChild(el('div', 'panel-empty', 'No chats yet. Click + to start one.'));
+      list.appendChild(el('div', 'panel-empty', 'No chats yet. Click + to start one.'));
     }
     for (const thread of state.threads) {
       const item = el(
-        'button',
+        'div',
         `history-item${thread.id === state.activeThreadId ? ' active' : ''}`,
-      ) as HTMLButtonElement;
-      item.type = 'button';
-      item.appendChild(el('span', 'history-title', thread.title || 'New chat'));
-      item.appendChild(el('span', 'history-time', relativeTime(thread.updatedAt)));
+      );
+      item.tabIndex = 0;
+      item.setAttribute('role', 'button');
+      const main = el('div', 'history-main');
+      main.appendChild(el('span', 'history-title', thread.title || 'New chat'));
+      main.appendChild(el('span', 'history-time', relativeTime(thread.updatedAt)));
       const count = thread.messages.length;
-      item.appendChild(
+      main.appendChild(
         el('span', 'history-sub', count ? `${count} message${count === 1 ? '' : 's'}` : 'Empty chat'),
       );
       const rowActions = el('div', 'history-actions');
       const rename = iconBtn('Rename', ICONS.rename);
       rename.addEventListener('click', (e) => {
         e.stopPropagation();
-        const next = window.prompt('Rename chat', thread.title || 'New chat');
-        if (next != null && next.trim()) {
-          post({ type: 'thread:action', op: 'rename', threadId: thread.id, title: next.trim() });
-        }
+        // Host shows InputBox — webview prompt() is unsupported in VS Code.
+        post({ type: 'thread:action', op: 'rename', threadId: thread.id });
       });
       const del = iconBtn('Delete', ICONS.trash);
       del.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (window.confirm(`Delete “${thread.title || 'New chat'}”?`)) {
-          post({ type: 'thread:action', op: 'delete', threadId: thread.id });
-        }
+        // Host shows modal confirm — webview confirm() is unsupported.
+        post({ type: 'thread:action', op: 'delete', threadId: thread.id });
       });
       rowActions.append(rename, del);
-      item.appendChild(rowActions);
-      item.addEventListener('click', () => {
+      item.append(main, rowActions);
+      const openThread = () => {
         paintThread(thread);
         state.historyOpen = false;
         renderPanels();
         post({ type: 'session:action', op: 'resume', sessionId: thread.id });
+      };
+      main.addEventListener('click', openThread);
+      item.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openThread();
+        }
       });
-      historyPanel.appendChild(item);
+      list.appendChild(item);
     }
+    historyPanel.appendChild(list);
   }
 
   if (state.mcpOpen) {
-    mcpPanel.appendChild(el('div', 'panel-head', 'MCP'));
+    const head = el('div', 'panel-head');
+    head.appendChild(el('span', '', 'MCP'));
+    const close = iconBtn('Close', '✕');
+    close.addEventListener('click', () => {
+      state.mcpOpen = false;
+      renderPanels();
+    });
+    head.appendChild(close);
+    mcpPanel.appendChild(head);
+    const list = el('div', 'panel-list');
     const actionsRow = el('div', 'mcp-actions');
     const openCfg = el('button', 'text-btn', 'Open config') as HTMLButtonElement;
     const reload = el('button', 'text-btn', 'Reload') as HTMLButtonElement;
@@ -705,9 +759,9 @@ function renderPanels(): void {
     openCfg.addEventListener('click', () => post({ type: 'mcp:action', op: 'openConfig' }));
     reload.addEventListener('click', () => post({ type: 'mcp:action', op: 'reloadSession' }));
     actionsRow.append(openCfg, reload);
-    mcpPanel.appendChild(actionsRow);
+    list.appendChild(actionsRow);
     if (!state.mcp.length) {
-      mcpPanel.appendChild(
+      list.appendChild(
         el(
           'div',
           'panel-empty',
@@ -718,9 +772,10 @@ function renderPanels(): void {
       for (const server of state.mcp) {
         const row = el('div', 'mcp-row');
         row.append(el('span', '', server.name), el('span', '', server.status));
-        mcpPanel.appendChild(row);
+        list.appendChild(row);
       }
     }
+    mcpPanel.appendChild(list);
   }
 }
 
@@ -840,6 +895,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     case 'models:catalog':
       state.models = msg.models;
       state.defaultModelId = msg.defaultModelId;
+      if (msg.thinkingEffort) state.thinkingEffort = msg.thinkingEffort;
       renderModelOptions();
       break;
     case 'mcp:status':

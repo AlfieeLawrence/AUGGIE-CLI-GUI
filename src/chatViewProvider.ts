@@ -342,6 +342,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.refreshModels();
     }
 
+    const cfgEffort = (vscode.workspace.getConfiguration('auggieChat').get<string>('thinkingEffort') ||
+      'medium') as 'low' | 'medium' | 'high' | 'max';
+    const effort = msg.thinkingEffort || cfgEffort;
+
     const decision = this.router.resolveBeforeTurn({
       prompt: msg.text,
       attachedFiles: msg.attachedFiles,
@@ -350,6 +354,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       manualModel: msg.manualModel,
       contextPercent: this.contextPct ?? 0,
     });
+    if (!decision.thinking) {
+      decision.thinking = effort;
+    }
 
     if (!decision.model) {
       this.post({
@@ -514,8 +521,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     threadId: string,
     title?: string,
   ): Promise<void> {
+    const existing = this.threads.get(threadId);
+    if (!existing) {
+      return;
+    }
+
     if (op === 'rename') {
-      this.threads.rename(threadId, title ?? '');
+      // Webviews cannot use window.prompt — host InputBox is required.
+      const next =
+        title?.trim() ||
+        (
+          await vscode.window.showInputBox({
+            title: 'Rename chat',
+            value: existing.title || 'New chat',
+            prompt: 'Chat title',
+            ignoreFocusOut: true,
+          })
+        )?.trim();
+      if (!next) {
+        return;
+      }
+      this.threads.rename(threadId, next);
       this.pushThreads();
       if (threadId === this.activeThreadId) {
         const thread = this.threads.get(threadId);
@@ -527,6 +553,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           });
         }
       }
+      return;
+    }
+
+    const confirm = await vscode.window.showWarningMessage(
+      `Delete “${existing.title || 'New chat'}”?`,
+      { modal: true },
+      'Delete',
+    );
+    if (confirm !== 'Delete') {
       return;
     }
 
@@ -579,6 +614,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const root = this.workspaceRoot();
     try {
       await this.catalog.refresh(auggiePath, root);
+      const thinkingEffort = (cfg.get<string>('thinkingEffort') || 'medium') as
+        | 'low'
+        | 'medium'
+        | 'high'
+        | 'max';
       this.post({
         type: 'models:catalog',
         models: this.catalog.models.map((m) => ({
@@ -588,6 +628,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           effortLevels: m.effortLevels,
         })),
         defaultModelId: this.catalog.defaultModelId,
+        thinkingEffort,
       });
       if (!this.catalog.validate(this.activeModel)) {
         this.activeModel = this.catalog.defaultModelId ?? '';

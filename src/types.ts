@@ -74,6 +74,7 @@ export type WebviewToHostMessage =
       attachedFiles: string[];
       mode: TurnMode;
       manualModel?: string;
+      thinkingEffort?: 'low' | 'medium' | 'high' | 'max';
     }
   | {
       type: 'turn:stop';
@@ -164,6 +165,7 @@ export type HostToWebviewMessage =
       type: 'models:catalog';
       models: CatalogModelInfo[];
       defaultModelId?: string;
+      thinkingEffort?: 'low' | 'medium' | 'high' | 'max';
     }
   | {
       /** UI-only thread index (visible history). Native sessionId is best-effort on Auggie 1.x. */
