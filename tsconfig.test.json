@@ -9,6 +9,8 @@
     "src/sessionFiles.test.ts",
     "src/ptyText.ts",
     "src/taskTerminal.test.ts",
+    "src/defaults.ts",
+    "src/defaults.test.ts",
     "src/types.ts"
   ],
   "exclude": [],

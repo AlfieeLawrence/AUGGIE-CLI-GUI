@@ -5,16 +5,15 @@ export interface ThreadMessage {
   text: string;
   turnId?: string;
   at: string;
+  model?: string;
+  effort?: string;
+  routeReason?: string;
 }
 
 export interface ThreadRecord {
   id: string;
   title: string;
   updatedAt: string;
-  /**
-   * Pinned Auggie `--session` file path (preferred) or ephemeral session id.
-   * File paths live under extension storageUri/sessions/.
-   */
   nativeSessionId?: string;
   messages: ThreadMessage[];
 }
@@ -25,7 +24,6 @@ const MAX_MESSAGES_PER_THREAD = 200;
 
 /**
  * UI-only thread index (metadata + visible messages + native sessionId).
- * Auggie 1.x ACP/SDK session recovery is not guaranteed — this keeps sidebar history non-blank.
  * Does NOT reinject history into prompts.
  */
 export class ThreadStore {
@@ -86,17 +84,30 @@ export class ThreadStore {
   }
 
   /** Replace assistant text for an in-progress turn (streaming finalize). */
-  upsertAssistant(threadId: string, turnId: string, text: string): void {
+  upsertAssistant(
+    threadId: string,
+    turnId: string,
+    text: string,
+    meta?: { model?: string; effort?: string; routeReason?: string },
+  ): void {
     this.update(threadId, (t) => {
-      const existing = [...t.messages].reverse().find((m) => m.turnId === turnId && m.role === 'assistant');
+      const existing = [...t.messages]
+        .reverse()
+        .find((m) => m.turnId === turnId && m.role === 'assistant');
       if (existing) {
         existing.text = text;
+        if (meta?.model) existing.model = meta.model;
+        if (meta?.effort != null) existing.effort = meta.effort;
+        if (meta?.routeReason != null) existing.routeReason = meta.routeReason;
       } else {
         t.messages.push({
           role: 'assistant',
           text,
           turnId,
           at: new Date().toISOString(),
+          model: meta?.model,
+          effort: meta?.effort,
+          routeReason: meta?.routeReason,
         });
       }
       t.updatedAt = new Date().toISOString();

@@ -20,8 +20,17 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.registerTextDocumentContentProvider('auggie-review', new ReviewContentProvider()),
   );
 
+  const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90);
+  statusBar.name = 'Auggie';
+  statusBar.text = '$(comment-discussion) Auggie';
+  statusBar.tooltip = 'Open Auggie Chat (Ctrl+Shift+A / ⌘⇧A)';
+  statusBar.command = 'auggieChat.open';
+  statusBar.show();
+  context.subscriptions.push(statusBar);
+
   context.subscriptions.push(
     vscode.commands.registerCommand('auggieChat.open', async () => {
+      // Focus wherever the user docked the view (activity bar or Secondary Side Bar).
       await vscode.commands.executeCommand('auggieChat.sidebarView.focus');
     }),
   );

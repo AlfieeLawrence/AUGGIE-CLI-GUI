@@ -2,7 +2,12 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { acpLog } from './acpLog';
-import { AcpTransport, isVirtualAutoModel } from './acpTransport';
+import { AcpTransport, isVirtualAutoModel, type PermissionPreset } from './acpTransport';
+import {
+  resolveDefaultEffort,
+  resolveDefaultModel,
+  type ThinkingEffort,
+} from './defaults';
 import { ModelCatalog } from './modelCatalog';
 import { PassthroughModelRouter, type ModelRouter } from './modelRouter';
 import { ensureSessionFile, sessionFileForThread } from './sessionFiles';
@@ -29,6 +34,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private activeSessionId?: string;
   private activeThreadId?: string;
   private activeModel = '';
+  private activeEffort: ThinkingEffort = 'medium';
+  private lastRouteReason?: string;
+  private permissionPreset: PermissionPreset = 'assisted';
   private contextPct?: number;
   private cost?: string;
   private ready = false;
@@ -45,10 +53,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       void this.transport.stop();
     });
     this.transport.setTerminalService(this.terminals);
+    this.readSettingsIntoState();
+  }
+
+  private readSettingsIntoState(): void {
     const cfg = vscode.workspace.getConfiguration('auggieChat');
     const saved = (cfg.get<string>('defaultModel') || '').trim();
     // Virtual Auto ids must never seed ACP startup.
     this.activeModel = isVirtualAutoModel(saved) ? '' : saved;
+    this.activeEffort = this.readConfiguredEffort();
+    const preset = (cfg.get<string>('permissionPreset') || 'assisted').toLowerCase();
+    this.permissionPreset = preset === 'strict' ? 'strict' : 'assisted';
+  }
+
+  private readConfiguredEffort(): ThinkingEffort {
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    const preferred =
+      cfg.get<string>('defaultEffort') ??
+      cfg.get<string>('thinkingEffort') ??
+      'medium';
+    return (preferred || '') as ThinkingEffort;
+  }
+
+  /** Apply validated defaultModel/defaultEffort from settings + live catalog. */
+  private applyDefaultsFromCatalog(): void {
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    const preferredModel = (cfg.get<string>('defaultModel') || '').trim();
+    const resolvedModel = resolveDefaultModel(
+      this.catalog.models,
+      isVirtualAutoModel(preferredModel) ? undefined : preferredModel,
+      this.catalog.defaultModelId,
+    );
+    if (resolvedModel) {
+      this.activeModel = resolvedModel;
+    }
+    const modelInfo = this.catalog.models.find((m) => m.id === this.activeModel);
+    this.activeEffort = resolveDefaultEffort(modelInfo, this.readConfiguredEffort());
   }
 
   /** Durable `--session` file for a UI thread (created under storageUri). */
@@ -95,6 +135,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const sessionFile = this.pinSessionFile(thread.id);
     this.activeSessionId = sessionFile;
     this.freshContext = false;
+    this.lastRouteReason = undefined;
     this.pushThreads();
     this.post({ type: 'thread:show', thread, freshContext: false });
     this.postTurnState('idle');
@@ -105,7 +146,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (!this.ready) {
         throw new Error('Auggie ACP is not ready. Click Reload after fixing login/CLI.');
       }
+      // Re-apply settings defaults on every New Chat.
+      await this.refreshModels({ applyDefaults: true });
       await this.transport.newSession(sessionFile);
+      // Prefer live config switch so New Chat keeps the chosen defaults without a full respawn.
+      if (this.activeModel) {
+        await this.transport.setModelBeforeTurn(this.activeModel, this.activeEffort || undefined, {
+          allowRespawn: false,
+        });
+      }
       this.activeSessionId = this.transport.nativeSessionId ?? sessionFile;
       this.threads.bindNativeSession(thread.id, this.activeSessionId);
       this.pushThreads();
@@ -189,22 +238,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private async startClient(root: string): Promise<void> {
     try {
+      this.readSettingsIntoState();
       const cfg = vscode.workspace.getConfiguration('auggieChat');
       const auggiePath = cfg.get<string>('auggiePath') || 'auggie';
       const enableToolSearch = cfg.get<boolean>('enableToolSearch') ?? true;
-      const thinking = cfg.get<string>('thinkingEffort') || 'medium';
 
       this.sessions = new SessionService(root, auggiePath);
       this.review?.dispose();
       this.review = new WorkspaceReview(root);
       this.review.setOnChange((files) => this.post({ type: 'review:files', files }));
 
-      await this.refreshModels();
+      await this.refreshModels({ applyDefaults: true });
 
-      const startupModel = this.catalog.resolveOrDefault(
-        isVirtualAutoModel(this.activeModel) ? undefined : this.activeModel,
-      );
-      this.activeModel = startupModel ?? '';
+      const startupModel = this.activeModel || undefined;
+      const thinking = this.activeEffort || undefined;
 
       if (!this.activeThreadId) {
         const existing = this.threads.list()[0];
@@ -272,6 +319,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         model: startupModel,
         thinking,
         sessionId: this.activeSessionId,
+        permissionPreset: this.permissionPreset,
       });
       this.activeSessionId = this.transport.nativeSessionId ?? this.activeSessionId;
       if (this.activeThreadId) {
@@ -338,6 +386,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             focusAuggieTerminal();
           }
           break;
+        case 'config:set':
+          await this.handleConfigSet(msg);
+          break;
         default:
           break;
       }
@@ -368,16 +419,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.refreshModels();
     }
 
-    const cfgEffort = (vscode.workspace.getConfiguration('auggieChat').get<string>('thinkingEffort') ||
-      'medium') as 'low' | 'medium' | 'high' | 'max';
-    const effort = msg.thinkingEffort || cfgEffort;
+    const effort = (msg.thinkingEffort ?? this.activeEffort ?? this.readConfiguredEffort()) as ThinkingEffort;
 
     const decision = this.router.resolveBeforeTurn({
       prompt: msg.text,
       attachedFiles: msg.attachedFiles,
       currentModel: this.activeModel,
-      selectedMode: msg.mode,
       manualModel: msg.manualModel,
+      thinkingEffort: effort,
       contextPercent: this.contextPct ?? 0,
     });
     if (!decision.thinking) {
@@ -393,16 +442,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
-    if (decision.model && (decision.model !== this.activeModel || decision.thinking)) {
+    if (decision.model && (decision.model !== this.activeModel || decision.thinking !== this.activeEffort)) {
       const switchResult = await this.transport.setModelBeforeTurn(
         decision.model,
-        decision.thinking,
+        decision.thinking || undefined,
         { allowRespawn: !decision.liveSwitchOnly },
       );
-      if (switchResult.switched) {
+      if (switchResult.switched || !decision.liveSwitchOnly) {
         this.activeModel = decision.model;
-      } else if (!decision.liveSwitchOnly) {
-        this.activeModel = decision.model;
+        if (decision.thinking != null) {
+          this.activeEffort = decision.thinking;
+        }
       }
       if (switchResult.respawned) {
         // onContextBreak already fires Fresh context + divider from transport.
@@ -410,8 +460,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     } else if (decision.model) {
       this.activeModel = decision.model;
+      if (decision.thinking != null) {
+        this.activeEffort = decision.thinking;
+      }
     }
 
+    this.lastRouteReason = decision.reason;
     const turnId = `turn-${Date.now()}`;
     this.currentTurnId = turnId;
     this.currentAssistant = '';
@@ -442,11 +496,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private async handleConfigSet(
+    msg: Extract<WebviewToHostMessage, { type: 'config:set' }>,
+  ): Promise<void> {
+    if (msg.permissionPreset) {
+      const next: PermissionPreset = msg.permissionPreset === 'strict' ? 'strict' : 'assisted';
+      this.permissionPreset = next;
+      await vscode.workspace
+        .getConfiguration('auggieChat')
+        .update('permissionPreset', next, vscode.ConfigurationTarget.Global);
+      // Permission flags are CLI argv — require an ACP respawn to take effect.
+      if (this.ready) {
+        try {
+          await this.transport.setPermissionPreset(next);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.post({
+            type: 'error:banner',
+            message: `Permission preset saved, but ACP reload failed: ${message}`,
+            recoverable: true,
+          });
+        }
+      }
+      await this.refreshModels();
+      this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
+    }
+  }
+
   private finalizeAssistantTurn(): void {
     if (!this.activeThreadId || !this.currentTurnId || !this.currentAssistant.trim()) {
       return;
     }
-    this.threads.upsertAssistant(this.activeThreadId, this.currentTurnId, this.currentAssistant);
+    this.threads.upsertAssistant(this.activeThreadId, this.currentTurnId, this.currentAssistant, {
+      model: this.activeModel,
+      effort: this.activeEffort || undefined,
+      routeReason: this.lastRouteReason,
+    });
     this.pushThreads();
   }
 
@@ -638,17 +723,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async refreshModels(): Promise<void> {
+  private async refreshModels(opts?: { applyDefaults?: boolean }): Promise<void> {
     const cfg = vscode.workspace.getConfiguration('auggieChat');
     const auggiePath = cfg.get<string>('auggiePath') || 'auggie';
     const root = this.workspaceRoot();
     try {
       await this.catalog.refresh(auggiePath, root);
-      const thinkingEffort = (cfg.get<string>('thinkingEffort') || 'medium') as
-        | 'low'
-        | 'medium'
-        | 'high'
-        | 'max';
+      if (opts?.applyDefaults) {
+        this.applyDefaultsFromCatalog();
+      } else if (!this.catalog.validate(this.activeModel)) {
+        // Mid-session: only fall back if the current selection vanished from the catalog.
+        this.activeModel =
+          resolveDefaultModel(this.catalog.models, undefined, this.catalog.defaultModelId) ?? '';
+        const modelInfo = this.catalog.models.find((m) => m.id === this.activeModel);
+        this.activeEffort = resolveDefaultEffort(modelInfo, this.activeEffort);
+      } else {
+        const modelInfo = this.catalog.models.find((m) => m.id === this.activeModel);
+        this.activeEffort = resolveDefaultEffort(modelInfo, this.activeEffort);
+      }
       this.post({
         type: 'models:catalog',
         models: this.catalog.models.map((m) => ({
@@ -657,12 +749,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           provider: m.provider,
           effortLevels: m.effortLevels,
         })),
-        defaultModelId: this.catalog.defaultModelId,
-        thinkingEffort,
+        defaultModelId: this.activeModel || this.catalog.defaultModelId,
+        thinkingEffort: this.activeEffort,
+        permissionPreset: this.permissionPreset,
       });
-      if (!this.catalog.validate(this.activeModel)) {
-        this.activeModel = this.catalog.defaultModelId ?? '';
-      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.post({
@@ -670,7 +760,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         message: `Could not load model catalog: ${message}`,
         recoverable: true,
       });
-      this.post({ type: 'models:catalog', models: [], defaultModelId: undefined });
+      this.post({
+        type: 'models:catalog',
+        models: [],
+        defaultModelId: undefined,
+        permissionPreset: this.permissionPreset,
+      });
     }
   }
 
@@ -750,6 +845,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       type: 'turn:state',
       status,
       activeModel: this.activeModel || '—',
+      activeEffort: this.activeEffort || undefined,
       routeReason,
       contextPct: this.contextPct,
       cost: this.cost,

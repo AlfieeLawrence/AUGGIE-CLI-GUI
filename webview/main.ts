@@ -2,10 +2,13 @@ import { marked } from 'marked';
 import type {
   CatalogModelInfo,
   HostToWebviewMessage,
+  PermissionPreset,
   ReviewFile,
+  ThinkingEffort,
   ThreadSummary,
   WebviewToHostMessage,
 } from '../src/types';
+import { formatModelEffortBadge } from '../src/defaults';
 
 declare function acquireVsCodeApi(): {
   postMessage(msg: WebviewToHostMessage): void;
@@ -57,9 +60,10 @@ const ICONS = {
 const state = {
   running: false,
   activeModel: '',
-  mode: 'manual' as 'manual' | 'auto',
+  activeEffort: '' as ThinkingEffort,
   manualModel: '',
-  thinkingEffort: 'medium' as 'low' | 'medium' | 'high' | 'max',
+  thinkingEffort: 'medium' as ThinkingEffort,
+  permissionPreset: 'assisted' as PermissionPreset,
   contextPct: undefined as number | undefined,
   cost: undefined as string | undefined,
   freshContext: false,
@@ -77,6 +81,9 @@ const state = {
   ctxOpen: false,
   streamPlain: '',
   streamTurnId: '',
+  streamModel: '' as string | undefined,
+  streamEffort: '' as string | undefined,
+  streamRouteReason: '' as string | undefined,
 };
 
 const app = document.getElementById('app')!;
@@ -217,30 +224,33 @@ textarea.addEventListener('keydown', (event) => {
 });
 
 const footer = el('div', 'composer-footer');
-const modeSelect = el('select', 'pill-select') as HTMLSelectElement;
-modeSelect.innerHTML = `<option value="manual">Manual model</option><option value="auto">Auto (keep live)</option>`;
-modeSelect.value = state.mode;
-modeSelect.title =
-  'Manual model: you pick the model (may restart ACP). Auto: keep the live session model — no ACP restart.';
-modeSelect.addEventListener('change', () => {
-  state.mode = modeSelect.value as 'manual' | 'auto';
-  modelSelect.disabled = state.mode === 'auto';
-});
+
+const modelEffort = el('div', 'model-effort');
+modelEffort.title = 'Model · effort';
 const modelSelect = el('select', 'pill-select model-select') as HTMLSelectElement;
-modelSelect.title = 'Model (from live Auggie catalog)';
 modelSelect.setAttribute('aria-label', 'Model');
 modelSelect.addEventListener('change', () => {
   state.manualModel = modelSelect.value;
-  state.mode = 'manual';
-  modeSelect.value = 'manual';
-  modelSelect.disabled = false;
   renderEffortOptions();
 });
-const effortSelect = el('select', 'pill-select') as HTMLSelectElement;
+const effortDot = el('span', 'model-effort-dot', '·');
+const effortSelect = el('select', 'pill-select effort-select') as HTMLSelectElement;
 effortSelect.setAttribute('aria-label', 'Thinking effort');
-effortSelect.title = 'Thinking effort — how hard the model reasons (low → max)';
+effortSelect.title = 'Thinking effort';
 effortSelect.addEventListener('change', () => {
-  state.thinkingEffort = effortSelect.value as 'low' | 'medium' | 'high' | 'max';
+  state.thinkingEffort = effortSelect.value as ThinkingEffort;
+});
+modelEffort.append(modelSelect, effortDot, effortSelect);
+
+const permSelect = el('select', 'pill-select perm-select') as HTMLSelectElement;
+permSelect.setAttribute('aria-label', 'Permission preset');
+permSelect.title =
+  'Assisted asks on bash & tools. Strict also asks on edit & write. Wired via Auggie --permission only.';
+permSelect.innerHTML = `<option value="assisted">Assisted</option><option value="strict">Strict</option>`;
+permSelect.value = state.permissionPreset;
+permSelect.addEventListener('change', () => {
+  state.permissionPreset = permSelect.value as PermissionPreset;
+  post({ type: 'config:set', permissionPreset: state.permissionPreset });
 });
 
 const spacer = el('span', 'spacer');
@@ -266,7 +276,7 @@ sendBtn.title = 'Send';
 sendBtn.innerHTML = ICONS.send;
 sendBtn.addEventListener('click', onSendOrStop);
 
-footer.append(modeSelect, modelSelect, effortSelect, spacer, ctxBtn, attachBtn, sendBtn);
+footer.append(modelEffort, permSelect, spacer, ctxBtn, attachBtn, sendBtn);
 
 const ctxPopover = el('div', 'ctx-popover');
 ctxPopover.id = 'ctx-popover';
@@ -315,12 +325,14 @@ function onSendOrStop(): void {
   assistantEl = null;
   state.steps.clear();
   renderSteps();
+  state.streamModel = modelSelect.value || state.manualModel || state.activeModel;
+  state.streamEffort = state.thinkingEffort;
+  state.streamRouteReason = undefined;
   post({
     type: 'turn:send',
     text,
     attachedFiles,
-    mode: state.mode,
-    manualModel: state.mode === 'manual' ? modelSelect.value : undefined,
+    manualModel: modelSelect.value || state.manualModel || undefined,
     thinkingEffort: state.thinkingEffort,
   });
 }
@@ -362,7 +374,13 @@ function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
     hideEmptyState();
     for (const message of thread.messages) {
       if (message.role === 'user') appendUserMessage(message.text);
-      else appendAssistantMessage(message.text);
+      else {
+        appendAssistantMessage(message.text, {
+          model: message.model,
+          effort: message.effort,
+          routeReason: message.routeReason,
+        });
+      }
     }
   }
   renderChrome();
@@ -397,7 +415,33 @@ function appendUserMessage(text: string): HTMLDivElement {
   return node;
 }
 
-function appendAssistantMessage(text: string): HTMLDivElement {
+function modelLabelFor(id: string | undefined): string {
+  if (!id) return '';
+  return state.models.find((m) => m.id === id)?.label || id;
+}
+
+function setAssistantBadge(
+  node: HTMLElement,
+  meta?: { model?: string; effort?: string; routeReason?: string },
+): void {
+  let badge = node.querySelector('.msg-model-badge') as HTMLDivElement | null;
+  const text = formatModelEffortBadge(modelLabelFor(meta?.model), meta?.effort);
+  if (!text || text === 'Model') {
+    badge?.remove();
+    return;
+  }
+  if (!badge) {
+    badge = el('div', 'msg-model-badge') as HTMLDivElement;
+    node.appendChild(badge);
+  }
+  badge.textContent = text;
+  badge.title = meta?.routeReason || text;
+}
+
+function appendAssistantMessage(
+  text: string,
+  meta?: { model?: string; effort?: string; routeReason?: string },
+): HTMLDivElement {
   hideEmptyState();
   const node = el('div', 'msg assistant') as HTMLDivElement;
   const md = el('div', 'md');
@@ -407,6 +451,7 @@ function appendAssistantMessage(text: string): HTMLDivElement {
     md.textContent = text;
   }
   node.appendChild(md);
+  setAssistantBadge(node, meta);
   transcript.appendChild(node);
   transcript.scrollTop = transcript.scrollHeight;
   return node;
@@ -420,6 +465,15 @@ function ensureAssistant(): HTMLDivElement {
     transcript.appendChild(assistantEl);
   }
   return assistantEl;
+}
+
+function finalizeStreamBadge(): void {
+  if (!assistantEl) return;
+  setAssistantBadge(assistantEl, {
+    model: state.streamModel || state.activeModel,
+    effort: state.streamEffort || state.activeEffort || state.thinkingEffort,
+    routeReason: state.streamRouteReason,
+  });
 }
 
 function paintStream(plain: boolean): void {
@@ -456,6 +510,7 @@ function renderModelOptions(): void {
     renderEffortOptions();
     return;
   }
+  modelSelect.disabled = false;
   for (const model of state.models) {
     const opt = el('option', '', model.label || model.id) as HTMLOptionElement;
     opt.value = model.id;
@@ -469,7 +524,6 @@ function renderModelOptions(): void {
     '';
   modelSelect.value = preferred;
   state.manualModel = preferred;
-  modelSelect.disabled = state.mode === 'auto';
   renderEffortOptions();
 }
 
@@ -479,16 +533,28 @@ function renderEffortOptions(): void {
     model?.effortLevels?.filter(Boolean).length
       ? model.effortLevels!
       : ['low', 'medium', 'high', 'max'];
-  const previous = state.thinkingEffort;
+  const previous = state.thinkingEffort || state.activeEffort || 'medium';
   effortSelect.innerHTML = '';
+  // Empty = account/model default when settings allow it.
+  if (!levels.includes('') && previous === '') {
+    const def = el('option', '', 'default') as HTMLOptionElement;
+    def.value = '';
+    effortSelect.appendChild(def);
+  }
   for (const level of levels) {
-    const opt = el('option', '', level) as HTMLOptionElement;
+    const opt = el('option', '', level || 'default') as HTMLOptionElement;
     opt.value = level;
     effortSelect.appendChild(opt);
   }
-  const next = levels.includes(previous) ? previous : levels.includes('medium') ? 'medium' : levels[0];
+  const values = [...effortSelect.options].map((o) => o.value);
+  const next = values.includes(previous)
+    ? previous
+    : values.includes('medium')
+      ? 'medium'
+      : values[0] || '';
   effortSelect.value = next;
-  state.thinkingEffort = next as 'low' | 'medium' | 'high' | 'max';
+  state.thinkingEffort = next as ThinkingEffort;
+  permSelect.value = state.permissionPreset;
 }
 
 function renderChrome(): void {
@@ -859,12 +925,21 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     case 'turn:state':
       state.running = msg.status === 'running';
       state.activeModel = msg.activeModel;
+      if (msg.activeEffort != null) state.activeEffort = msg.activeEffort as ThinkingEffort;
+      if (msg.routeReason != null) state.streamRouteReason = msg.routeReason;
       state.contextPct = msg.contextPct;
       state.cost = msg.cost;
       if (msg.freshContext != null) state.freshContext = msg.freshContext;
+      if (msg.status === 'running') {
+        state.streamModel = msg.activeModel;
+        state.streamEffort = msg.activeEffort || state.thinkingEffort;
+      }
       renderChrome();
       renderCtxRing();
-      if (msg.status === 'idle' && state.streamPlain) paintStream(false);
+      if (msg.status === 'idle' && state.streamPlain) {
+        paintStream(false);
+        finalizeStreamBadge();
+      }
       break;
     case 'review:files':
       state.review = msg.files;
@@ -904,7 +979,15 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     case 'models:catalog':
       state.models = msg.models;
       state.defaultModelId = msg.defaultModelId;
-      if (msg.thinkingEffort) state.thinkingEffort = msg.thinkingEffort;
+      if (msg.thinkingEffort != null) state.thinkingEffort = msg.thinkingEffort;
+      if (msg.defaultModelId) {
+        state.activeModel = msg.defaultModelId;
+        state.manualModel = msg.defaultModelId;
+      }
+      if (msg.permissionPreset) {
+        state.permissionPreset = msg.permissionPreset;
+        permSelect.value = msg.permissionPreset;
+      }
       renderModelOptions();
       break;
     case 'mcp:status':

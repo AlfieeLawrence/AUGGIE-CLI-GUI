@@ -13,6 +13,8 @@ import { isSessionFilePath } from './sessionFiles';
 import type { TaskTerminalService } from './taskTerminal';
 import type { StepStatus } from './types';
 
+export type PermissionPreset = 'assisted' | 'strict';
+
 export interface AcpTransportOptions {
   workspaceRoot: string;
   auggiePath?: string;
@@ -23,6 +25,8 @@ export interface AcpTransportOptions {
   sessionId?: string;
   /** Fork from session id/path (`--fork`). */
   forkFrom?: string;
+  /** CLI-native --permission preset. */
+  permissionPreset?: PermissionPreset;
 }
 
 export interface AcpStepEvent {
@@ -145,6 +149,20 @@ export class AcpTransport {
     });
   }
 
+  /** Apply CLI-native --permission preset and respawn ACP so argv takes effect. */
+  async setPermissionPreset(preset: PermissionPreset): Promise<void> {
+    await this.enqueueLifecycle(async () => {
+      if (!this.options) {
+        throw new Error('ACP transport has not been started.');
+      }
+      this.options = {
+        ...this.options,
+        permissionPreset: preset,
+      };
+      await this.respawnUnlocked({ reason: 'permissionPreset' });
+    });
+  }
+
   /**
    * Switch model/effort on the live ACP session before a turn.
    * Prefer session/set_config_option using advertised configIds.
@@ -264,8 +282,14 @@ export class AcpTransport {
     if (options.enableToolSearch !== false) {
       cliArgs.push('--enable-tool-search');
     }
+    // Native Auggie --permission flags only (no prompt-stuffed modes).
+    const preset = options.permissionPreset === 'strict' ? 'strict' : 'assisted';
     cliArgs.push('--permission', 'bash:ask-user');
     cliArgs.push('--permission', 'execute-tool:ask-user');
+    if (preset === 'strict') {
+      cliArgs.push('--permission', 'edit:ask-user');
+      cliArgs.push('--permission', 'write:ask-user');
+    }
 
     const forkFrom = nativeSessionRef(options.forkFrom);
     const sessionId = nativeSessionRef(options.sessionId);

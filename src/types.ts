@@ -3,9 +3,11 @@
  * All postMessage traffic must use these discriminated unions — no ad-hoc shapes.
  */
 
-// ─── Shared primitives ───────────────────────────────────────────────────────
+import type { ThinkingEffort } from './defaults';
 
-export type TurnMode = 'manual' | 'auto';
+export type { ThinkingEffort };
+
+// ─── Shared primitives ───────────────────────────────────────────────────────
 
 export type TurnStatus = 'idle' | 'running';
 
@@ -23,12 +25,12 @@ export type McpOp = 'refresh' | 'openConfig' | 'reloadSession';
 
 export type ToolDecision = 'allow' | 'deny';
 
+export type PermissionPreset = 'assisted' | 'strict';
+
 export interface ReviewFile {
   path: string;
   status: ReviewFileStatus;
-  /** Line additions vs pre-edit snapshot (best-effort). */
   additions?: number;
-  /** Line deletions vs pre-edit snapshot (best-effort). */
   deletions?: number;
 }
 
@@ -55,6 +57,11 @@ export interface ThreadMessageView {
   text: string;
   turnId?: string;
   at: string;
+  /** Assistant-turn model id (persisted for badges). */
+  model?: string;
+  /** Assistant-turn effort (persisted for badges). */
+  effort?: string;
+  routeReason?: string;
 }
 
 export interface ThreadSummary {
@@ -72,9 +79,8 @@ export type WebviewToHostMessage =
       type: 'turn:send';
       text: string;
       attachedFiles: string[];
-      mode: TurnMode;
       manualModel?: string;
-      thinkingEffort?: 'low' | 'medium' | 'high' | 'max';
+      thinkingEffort?: ThinkingEffort;
     }
   | {
       type: 'turn:stop';
@@ -109,9 +115,12 @@ export type WebviewToHostMessage =
       query: string;
     }
   | {
-      /** Open the live Pseudoterminal for a shell tool call (does not re-run). */
       type: 'terminal:focus';
       callId?: string;
+    }
+  | {
+      type: 'config:set';
+      permissionPreset?: PermissionPreset;
     };
 
 // ─── Host → Webview ──────────────────────────────────────────────────────────
@@ -134,10 +143,10 @@ export type HostToWebviewMessage =
       type: 'turn:state';
       status: TurnStatus;
       activeModel: string;
+      activeEffort?: string;
       routeReason?: string;
       contextPct?: number;
       cost?: string;
-      /** True when native ACP resume fell back to a fresh session. */
       freshContext?: boolean;
     }
   | {
@@ -166,26 +175,23 @@ export type HostToWebviewMessage =
       type: 'models:catalog';
       models: CatalogModelInfo[];
       defaultModelId?: string;
-      thinkingEffort?: 'low' | 'medium' | 'high' | 'max';
+      thinkingEffort?: ThinkingEffort;
+      permissionPreset?: PermissionPreset;
     }
   | {
-      /** UI-only thread index (visible history). Native sessionId is best-effort on Auggie 1.x. */
       type: 'threads:list';
       activeThreadId?: string;
       threads: ThreadSummary[];
     }
   | {
-      /** Force the webview to show this thread (clears transcript if empty/new). */
       type: 'thread:show';
       thread: ThreadSummary;
       freshContext?: boolean;
     }
   | {
-      /** Inline transcript divider when agent context was reset. */
       type: 'feed:divider';
       text: string;
       reason?: string;
     };
 
-/** Any message crossing the Host ↔ Webview boundary. */
 export type ExtensionMessage = WebviewToHostMessage | HostToWebviewMessage;
