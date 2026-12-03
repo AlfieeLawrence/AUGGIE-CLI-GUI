@@ -1,0 +1,118 @@
+{
+  "name": "auggie-local-chat",
+  "displayName": "Auggie Local Chat",
+  "description": "Fast, credit-efficient Cursor/Copilot-style GUI wrapper for the Auggie CLI 1.x. The extension owns UI + warm ACP transport; Auggie owns sessions, history, indexing, rules, and MCP.",
+  "version": "2.0.0",
+  "publisher": "augment-local",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AlfieeLawrence/AUGGIE-CLI-GUI.git"
+  },
+  "engines": {
+    "vscode": "^1.100.0",
+    "node": ">=22"
+  },
+  "extensionKind": ["workspace"],
+  "categories": [
+    "AI",
+    "Chat",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "auggie-chat-container",
+          "title": "Auggie",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "auggie-chat-container": [
+        {
+          "type": "webview",
+          "id": "auggieChat.sidebarView",
+          "name": "Auggie",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "auggieChat.open",
+        "title": "Auggie Chat: Open",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "auggieChat.newTask",
+        "title": "Auggie Chat: New Task",
+        "icon": "$(add)"
+      },
+      {
+        "command": "auggieChat.reloadSession",
+        "title": "Auggie Chat: Reload Session",
+        "icon": "$(refresh)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "auggieChat.newTask",
+          "when": "view == auggieChat.sidebarView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "auggieChat.reloadSession",
+          "when": "view == auggieChat.sidebarView",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Auggie Local Chat",
+      "properties": {
+        "auggieChat.auggiePath": {
+          "type": "string",
+          "default": "auggie",
+          "description": "Path to the auggie executable (must be trusted / developer-controlled)."
+        },
+        "auggieChat.defaultModel": {
+          "type": "string",
+          "default": "auto",
+          "description": "Default model id when Manual mode has no explicit pick. Auto mode is resolved by modelRouter before each turn."
+        },
+        "auggieChat.thinkingEffort": {
+          "type": "string",
+          "default": "medium",
+          "enum": ["low", "medium", "high", "max"],
+          "description": "Default thinking effort passed to Auggie when the router does not override it."
+        },
+        "auggieChat.enableToolSearch": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pass --enable-tool-search so MCP tools are discovered on demand (saves context/credits). Keep on unless debugging tool schemas."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./ && node esbuild.webview.js",
+    "watch": "tsc -watch -p ./",
+    "watch:webview": "node esbuild.webview.js --watch",
+    "spike:session-resume": "node scripts/spike-session-resume.mjs",
+    "vscode:prepublish": "npm run compile",
+    "package": "npx --yes @vscode/vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "@augmentcode/auggie-sdk": "^0.2.0",
+    "marked": "^15.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/vscode": "^1.100.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

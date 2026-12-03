@@ -1,0 +1,24 @@
+.vscode/**
+.github/**
+.git/**
+.gitignore
+node_modules/**
+src/**
+webview/**
+scripts/**
+**/*.ts
+**/*.map
+tsconfig.json
+esbuild.webview.js
+package-lock.json
+V2_REBUILD_PLAN.md
+TRANSPORT.md
+ACCEPTANCE.md
+AGENTS.md
+**/*.vsix
+
+# Compiled extension + webview must ship in the VSIX (even though dist/ is gitignored).
+!dist/**
+!media/**
+!package.json
+!README.md

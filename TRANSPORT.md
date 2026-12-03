@@ -1,0 +1,25 @@
+# Transport decision (Augment 1.x)
+
+## Choice: `@augmentcode/auggie-sdk` Agent ACP interface
+
+We use **`Auggie.create()`** (local ACP agent over stdio), **not** the bare AI SDK provider (`AugmentLanguageModel` / `generateText` / `streamText`).
+
+| Capability | SDK ACP (`Auggie`) | Status in V2 |
+| --- | --- | --- |
+| Streaming | `onSessionUpdate` → `agent_message_chunk` / tool updates | ✅ `acpTransport.ts` |
+| Turn cancel | `client.cancel()` | ✅ + process-tree Stop watchdog |
+| Tool approvals | `requestPermission` via `sdkPermissionBridge` patch | ✅ Allow/Deny in UI |
+| Mid-session model switch | ACP `setSessionConfigOption` on live connection; else respawn with `--session` | ✅ before-turn only |
+| Workspace tools / indexing | `allowIndexing`, `--enable-tool-search`, `--no-cloud` | ✅ |
+
+### Why not raw `auggie --acp` JSON-RPC?
+
+The SDK already launches `auggie --acp`, speaks ACP, and exposes the surface we need. A custom stdio client would duplicate that without benefit.
+
+### Why not the AI SDK provider route?
+
+The provider talks to Augment’s HTTP chat API only — no local workspace tools, MCP, indexing, or ACP permissions. Wrong product for this extension.
+
+### Session recovery caveat (1.x prerelease)
+
+Native session IDs are still wired (`--session` / `--fork` + `auggie session list`). Because recovery is not guaranteed on Auggie 1.2.x, V2 also keeps a **UI-only thread index** in VS Code `workspaceState` (visible messages + metadata + native `sessionId`). That index is never reinjected into prompts.
