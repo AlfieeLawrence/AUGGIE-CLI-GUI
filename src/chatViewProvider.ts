@@ -27,8 +27,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private activeModel = '';
   private contextPct?: number;
   private cost?: string;
-  private starting = false;
   private ready = false;
+  private startPromise: Promise<void> | undefined;
   private currentAssistant = '';
   private currentTurnId = '';
 
@@ -73,6 +73,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.activeThreadId = thread.id;
     this.activeSessionId = undefined;
     this.pushThreads();
+    this.post({ type: 'thread:show', thread });
     this.postTurnState('idle');
 
     try {
@@ -90,7 +91,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const message = err instanceof Error ? err.message : String(err);
       this.post({
         type: 'error:banner',
-        message: `New Task created in the sidebar, but ACP did not restart: ${message}`,
+        message: `New Task is ready in the UI. ACP restart pending: ${message}`,
         recoverable: true,
       });
     }
@@ -121,7 +122,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async ensureStarted(): Promise<void> {
-    if (this.ready || this.starting) {
+    if (this.ready) {
+      return;
+    }
+    if (this.startPromise) {
+      await this.startPromise;
       return;
     }
     const root = this.workspaceRoot();
@@ -133,7 +138,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       });
       return;
     }
-    this.starting = true;
+    this.startPromise = this.startClient(root);
+    try {
+      await this.startPromise;
+    } finally {
+      this.startPromise = undefined;
+    }
+  }
+
+  private async startClient(root: string): Promise<void> {
     try {
       const cfg = vscode.workspace.getConfiguration('auggieChat');
       const auggiePath = cfg.get<string>('auggiePath') || 'auggie';
@@ -219,8 +232,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.ready = false;
       const message = err instanceof Error ? err.message : String(err);
       this.post({ type: 'error:banner', message, recoverable: true });
-    } finally {
-      this.starting = false;
     }
   }
 

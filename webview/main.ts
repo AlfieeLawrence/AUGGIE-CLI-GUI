@@ -111,16 +111,24 @@ btnMcp.addEventListener('click', () => {
     post({ type: 'mcp:action', op: 'refresh' });
   }
 });
-const btnNew = el('button', 'icon-btn', '+') as HTMLButtonElement;
+const btnNew = el('button', 'text-btn', 'New') as HTMLButtonElement;
+btnNew.type = 'button';
 btnNew.title = 'New Task';
-btnNew.addEventListener('click', () => {
-  // Optimistic UI clear — don't wait on ACP / host round-trip.
-  clearTranscript();
-  state.steps.clear();
-  renderSteps();
-  reviewDock.classList.add('hidden');
-  reviewDock.innerHTML = '';
-  state.review = [];
+btnNew.addEventListener('click', (event) => {
+  event.preventDefault();
+  event.stopPropagation();
+  try {
+    clearTranscript();
+    state.steps.clear();
+    renderSteps();
+    state.review = [];
+    if (reviewDock) {
+      reviewDock.classList.add('hidden');
+      reviewDock.innerHTML = '';
+    }
+  } catch {
+    // still post to host
+  }
   post({ type: 'session:action', op: 'new' });
 });
 header.append(btnHistory, btnMcp, btnNew);
@@ -583,7 +591,6 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       if (msg.activeThreadId) {
         const active = msg.threads.find((t) => t.id === msg.activeThreadId);
         if (active && !state.running) {
-          // Always repaint when switching tasks; also restore when transcript is empty.
           if (msg.activeThreadId !== previousThreadId || transcript.childElementCount === 0) {
             paintThread(active);
           }
@@ -593,6 +600,14 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       }
       break;
     }
+    case 'thread:show':
+      state.activeThreadId = msg.thread.id;
+      if (!state.threads.some((t) => t.id === msg.thread.id)) {
+        state.threads = [msg.thread, ...state.threads];
+      }
+      paintThread(msg.thread);
+      renderDrawers();
+      break;
     case 'models:catalog':
       state.models = msg.models;
       state.defaultModelId = msg.defaultModelId;

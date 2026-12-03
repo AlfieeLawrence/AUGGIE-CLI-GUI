@@ -156,6 +156,11 @@ export type HostToWebviewMessage =
       type: 'threads:list';
       activeThreadId?: string;
       threads: ThreadSummary[];
+    }
+  | {
+      /** Force the webview to show this thread (clears transcript if empty/new). */
+      type: 'thread:show';
+      thread: ThreadSummary;
     };
 
 /** Any message crossing the Host ↔ Webview boundary. */
