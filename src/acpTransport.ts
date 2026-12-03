@@ -5,7 +5,10 @@ import { escalateKillProcessTree, killProcessTree } from './cli';
 import {
   fallbackModelConfigIds,
   fallbackThoughtConfigIds,
+  flattenSelectValues,
   resolveConfigTargets,
+  resolveSelectValue,
+  selectValueMatches,
   type SessionConfigOption,
 } from './configOptions';
 import { createAuggieWithPermissionHandler, getLastSessionConfigOptions, type PermissionRequest } from './sdkPermissionBridge';
@@ -86,6 +89,8 @@ export class AcpTransport {
   private lifecycleQueue: Promise<void> = Promise.resolve();
   private configOptions: SessionConfigOption[] = [];
   private terminals: TaskTerminalService | undefined;
+  /** ACP runtime session UUID from session/new (distinct from pinned --session file). */
+  private runtimeAcpSessionId?: string;
 
   get isTurning(): boolean {
     return this.turning;
@@ -165,8 +170,9 @@ export class AcpTransport {
 
   /**
    * Switch model/effort on the live ACP session before a turn.
-   * Prefer session/set_config_option using advertised configIds.
-   * Respawn only as last resort, always keeping the pinned --session file.
+   * Prefer session/set_config_option using advertised configIds/values.
+   * Respawn only when the *model* cannot be switched live — then --fork the
+   * runtime session (or pinned file) so conversation history is preserved.
    */
   async setModelBeforeTurn(
     model: string,
@@ -185,6 +191,12 @@ export class AcpTransport {
         result = { switched: false, respawned: false, reason: 'turn in progress' };
         return;
       }
+      const prevModel = concreteModel(this.options?.model);
+      const prevThinking = (this.options?.thinking || '').trim();
+      const modelChanged = Boolean(concrete && concrete !== prevModel);
+      const thinkingChanged = Boolean(
+        (thinking || '').trim() && (thinking || '').trim() !== prevThinking,
+      );
       if (this.options) {
         this.options = { ...this.options, model: concrete, thinking };
       }
@@ -193,60 +205,104 @@ export class AcpTransport {
         return;
       }
 
-      const modelOk = await this.trySetLiveModel(concrete);
-      let effortOk = true;
-      if (thinking) {
+      // Already on the requested model/effort — nothing to do.
+      if (!modelChanged && !thinkingChanged) {
+        result = { switched: true, respawned: false, reason: 'already active' };
+        return;
+      }
+
+      let modelOk = !modelChanged;
+      if (modelChanged) {
+        modelOk = await this.trySetLiveModel(concrete);
+      }
+
+      let effortOk = !thinkingChanged;
+      if (thinkingChanged && thinking) {
         effortOk = await this.trySetLiveThought(thinking);
       }
 
-      if (modelOk && effortOk) {
-        acpLog.info('set_config_option live switch ok', { model: concrete, thinking });
-        result = { switched: true, respawned: false };
+      // Effort-only failure must NOT tear down a live session that already has context.
+      if (modelOk && (effortOk || !thinkingChanged)) {
+        acpLog.info('set_config_option live switch ok', {
+          model: concrete,
+          thinking,
+          modelChanged,
+          thinkingChanged,
+          effortOk,
+        });
+        result = {
+          switched: true,
+          respawned: false,
+          reason: effortOk ? undefined : 'model switched live; effort deferred',
+        };
+        return;
+      }
+
+      if (modelOk && !effortOk) {
+        acpLog.warn('effort live switch failed; keeping session (no respawn)', {
+          model: concrete,
+          thinking,
+        });
+        result = {
+          switched: true,
+          respawned: false,
+          reason: 'model ok; effort not applied live',
+        };
         return;
       }
 
       if (!allowRespawn) {
-        acpLog.warn('live switch incomplete; respawn disallowed', {
+        acpLog.warn('live model switch failed; respawn disallowed', {
           modelOk,
           effortOk,
           model: concrete,
           thinking,
         });
         result = {
-          switched: modelOk,
+          switched: false,
           respawned: false,
-          reason: 'live switch incomplete (Auto keeps live session)',
+          reason: 'live model switch failed (respawn disallowed)',
         };
         return;
       }
 
-      const sessionRef = this.pinnedSessionRef();
-      acpLog.warn('live switch failed; respawning ACP with pinned session', {
+      // Prefer forking the live ACP UUID (has history). Fall back to pinned file.
+      const forkSource =
+        this.runtimeAcpSessionId ||
+        this.pinnedSessionRef() ||
+        nativeSessionRef(this.options?.sessionId);
+      acpLog.warn('live model switch failed; forking session into new ACP process', {
         model: concrete,
         thinking,
-        sessionRef,
+        forkSource,
+        runtimeAcpSessionId: this.runtimeAcpSessionId,
+        pinned: this.pinnedSessionRef(),
         modelOk,
         effortOk,
       });
 
       if (this.options) {
+        const destSession = this.pinnedSessionRef() || this.options.sessionId;
         this.options = {
           ...this.options,
-          sessionId: sessionRef ?? this.options.sessionId,
-          forkFrom: undefined,
+          // Fork preserves history. Keep the durable pin file in options for binding;
+          // respawnUnlocked only adds --session when it differs from the fork source.
+          forkFrom: forkSource,
+          sessionId: destSession,
           model: concrete,
           thinking,
         };
         await this.respawnUnlocked({
-          reason: 'model-switch-fallback',
-          contextBreakReason: sessionRef
-            ? `Live model/effort switch unsupported; respawned with --session ${sessionRef}`
-            : 'Live model/effort switch unsupported; respawned without pinned session file',
+          reason: 'model-switch-fork',
+          // Soft notice only — fork is expected to keep agent memory.
+          contextBreakReason: forkSource
+            ? `Switched model via session fork (${forkSource})`
+            : 'Switched model via ACP respawn (no session to fork)',
         });
         result = {
           switched: true,
           respawned: true,
-          reason: 'respawned after live switch failure',
+          reason: 'forked after live model switch failure',
         };
       }
     });
@@ -293,8 +349,12 @@ export class AcpTransport {
 
     const forkFrom = nativeSessionRef(options.forkFrom);
     const sessionId = nativeSessionRef(options.sessionId);
+    // --fork copies history from source; optional --session pins where the fork is written.
     if (forkFrom) {
       cliArgs.push('--fork', forkFrom);
+      if (sessionId && sessionId !== forkFrom && isSessionFilePath(sessionId)) {
+        cliArgs.push('--session', sessionId);
+      }
     } else if (sessionId) {
       cliArgs.push('--session', sessionId);
     }
@@ -334,9 +394,25 @@ export class AcpTransport {
       });
 
       this.client = client;
+      const runtime = client as unknown as { sessionId?: string | null };
+      this.runtimeAcpSessionId = runtime.sessionId ? String(runtime.sessionId) : undefined;
+      // Clear one-shot fork source after successful spawn.
+      if (this.options?.forkFrom) {
+        this.options = { ...this.options, forkFrom: undefined };
+      }
       this.configOptions = getLastSessionConfigOptions();
       const targets = resolveConfigTargets(this.configOptions);
-      acpLog.info('config targets', targets);
+      acpLog.info('config targets', {
+        modelConfigId: targets.modelConfigId,
+        thoughtConfigId: targets.thoughtConfigId,
+        modelValues: targets.modelOption
+          ? flattenSelectValuesForLog(targets.modelOption)
+          : [],
+        thoughtValues: targets.thoughtOption
+          ? flattenSelectValuesForLog(targets.thoughtOption)
+          : [],
+        runtimeAcpSessionId: this.runtimeAcpSessionId,
+      });
 
       if (this.options && !nativeSessionRef(this.options.sessionId) && this.options.sessionId) {
         this.options = { ...this.options, sessionId: undefined };
@@ -531,6 +607,8 @@ export class AcpTransport {
   private async closeClient(): Promise<void> {
     const client = this.client;
     this.client = null;
+    // Keep runtimeAcpSessionId until a successful respawn replaces it — callers may
+    // have already copied it into forkFrom before close.
     for (const pending of this.pendingPermissions.values()) {
       pending.resolve(null);
     }
@@ -555,29 +633,49 @@ export class AcpTransport {
 
   private async trySetLiveModel(value: string): Promise<boolean> {
     const targets = resolveConfigTargets(this.configOptions);
+    const mapped = resolveSelectValue(targets.modelOption, value) ?? value;
+    if (selectValueMatches(targets.modelOption?.currentValue, mapped)) {
+      acpLog.info('model already active', { value, mapped });
+      return true;
+    }
     const ids = [
       targets.modelConfigId,
       ...fallbackModelConfigIds(),
     ].filter((v, i, arr): v is string => Boolean(v) && arr.indexOf(v) === i);
     for (const configId of ids) {
-      if (await this.trySetLiveSessionConfig(configId, value)) {
+      if (await this.trySetLiveSessionConfig(configId, mapped)) {
         return true;
       }
     }
+    acpLog.warn('trySetLiveModel exhausted', {
+      value,
+      mapped,
+      available: flattenSelectValuesForLog(targets.modelOption),
+    });
     return false;
   }
 
   private async trySetLiveThought(value: string): Promise<boolean> {
     const targets = resolveConfigTargets(this.configOptions);
+    const mapped = resolveSelectValue(targets.thoughtOption, value) ?? value;
+    if (selectValueMatches(targets.thoughtOption?.currentValue, mapped)) {
+      acpLog.info('thought already active', { value, mapped });
+      return true;
+    }
     const ids = [
       targets.thoughtConfigId,
       ...fallbackThoughtConfigIds(),
     ].filter((v, i, arr): v is string => Boolean(v) && arr.indexOf(v) === i);
     for (const configId of ids) {
-      if (await this.trySetLiveSessionConfig(configId, value)) {
+      if (await this.trySetLiveSessionConfig(configId, mapped)) {
         return true;
       }
     }
+    acpLog.warn('trySetLiveThought exhausted', {
+      value,
+      mapped,
+      available: flattenSelectValuesForLog(targets.thoughtOption),
+    });
     return false;
   }
 
@@ -605,6 +703,7 @@ export class AcpTransport {
     }
     try {
       acpLog.info('set_config_option →', { configId, value, sessionId: runtime.sessionId });
+      // ACP select values: { sessionId, configId, value } (type:"id" optional / default).
       const response = await runtime.connection.setSessionConfigOption({
         sessionId: runtime.sessionId,
         configId,
@@ -619,24 +718,16 @@ export class AcpTransport {
           entry.id === configId ||
           entry.category === configId,
       );
-      const ok = Boolean(option && String(option.currentValue) === value) || !option;
-      // Some agents omit the updated option list but still apply — treat no-throw as success
-      // only when the returned currentValue matches, OR when response has no options at all
-      // but we got a 2xx-style resolve (SDK resolved).
-      const applied =
-        (option && String(option.currentValue) === value) ||
-        (!option && Array.isArray(response.configOptions) === false);
+      const applied = option
+        ? selectValueMatches(option.currentValue, value)
+        : true; // resolved without options payload — treat as applied
       acpLog.info('set_config_option ←', {
         configId,
         value,
-        ok: applied || ok,
+        ok: applied,
         currentValue: option?.currentValue,
       });
-      if (option) {
-        return String(option.currentValue) === value;
-      }
-      // Empty/missing options array after a resolved call — assume applied.
-      return true;
+      return applied;
     } catch (err) {
       acpLog.warn('set_config_option failed', {
         configId,
@@ -801,6 +892,12 @@ export class AcpTransport {
         break;
     }
   }
+}
+
+function flattenSelectValuesForLog(option: SessionConfigOption | undefined): string[] {
+  return flattenSelectValues(option)
+    .map((v) => v.value)
+    .slice(0, 40);
 }
 
 function concreteModel(model: string | undefined): string | undefined {

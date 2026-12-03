@@ -603,7 +603,7 @@ button, select, textarea, input {
 }
 
 .pill-select {
-  /* Keep native appearance — custom appearance:none often breaks <select> in VS Code webviews. */
+  /* Keep native appearance — custom appearance:none / nested borderless selects break Win+Mac webviews. */
   border: 1px solid var(--border);
   background: var(--vscode-dropdown-background, var(--soft-2));
   color: var(--vscode-dropdown-foreground, inherit);
@@ -619,39 +619,28 @@ button, select, textarea, input {
   cursor: default;
 }
 .pill-select.model-select {
-  max-width: 148px;
-  min-width: 88px;
-  flex: 1 1 auto;
-  border: none;
-  background: transparent;
-  border-radius: 0;
-  padding-left: 6px;
-  padding-right: 2px;
+  max-width: 150px;
+  min-width: 96px;
+  flex: 1 1 110px;
 }
 .pill-select.effort-select {
-  max-width: 88px;
-  min-width: 64px;
-  border: none;
-  background: transparent;
-  border-radius: 0;
-  padding-left: 2px;
-  padding-right: 6px;
+  max-width: 92px;
+  min-width: 70px;
+  flex: 0 0 auto;
 }
 .pill-select.perm-select {
   max-width: 96px;
-  min-width: 72px;
+  min-width: 78px;
+  flex: 0 0 auto;
 }
 
 .model-effort {
   display: inline-flex;
   align-items: center;
-  gap: 0;
-  max-width: min(100%, 240px);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--vscode-dropdown-background, var(--soft-2));
-  overflow: hidden;
-  flex: 1 1 160px;
+  gap: 4px;
+  max-width: 100%;
+  flex: 1 1 180px;
+  min-width: 0;
 }
 .model-effort-dot {
   color: var(--vscode-descriptionForeground, #888);
@@ -660,6 +649,7 @@ button, select, textarea, input {
   opacity: 0.75;
   user-select: none;
   flex: 0 0 auto;
+  padding: 0 1px;
 }
 
 .composer-footer .spacer { flex: 1; }

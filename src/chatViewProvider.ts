@@ -830,11 +830,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private markFreshContext(reason: string): void {
-    this.freshContext = true;
-    acpLog.warn('context break', { reason });
+    const isForkSwitch = /session fork|switched model via/i.test(reason);
+    // Fork is expected to keep agent memory — soft divider, don't brand as "fresh".
+    this.freshContext = !isForkSwitch;
+    acpLog.warn('context break', { reason, freshContext: this.freshContext });
     this.post({
       type: 'feed:divider',
-      text: 'Fresh agent session',
+      text: isForkSwitch ? 'Model switched' : 'Fresh agent session',
       reason,
     });
     this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
