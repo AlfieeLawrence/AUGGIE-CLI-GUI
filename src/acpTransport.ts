@@ -182,29 +182,31 @@ export class AcpTransport {
     cliArgs.push('--permission', 'bash:ask-user');
     cliArgs.push('--permission', 'execute-tool:ask-user');
 
-    if (options.forkFrom?.trim()) {
-      cliArgs.push('--fork', options.forkFrom.trim());
-    } else if (options.sessionId?.trim()) {
-      cliArgs.push('--session', options.sessionId.trim());
+    // Never pass UI thread ids (ui-…) to --session / --fork.
+    const forkFrom = nativeSessionRef(options.forkFrom);
+    const sessionId = nativeSessionRef(options.sessionId);
+    if (forkFrom) {
+      cliArgs.push('--fork', forkFrom);
+    } else if (sessionId) {
+      cliArgs.push('--session', sessionId);
     }
 
     if (options.thinking?.trim()) {
       cliArgs.push('--thinking', options.thinking.trim());
     }
 
-    const startupModel = concreteModel(options.model);
+    // IMPORTANT: SDK defaults model to "haiku4.5" when the option is omitted/undefined.
+    // That alias closes ACP on many 1.x tenants. Pass "" so --model is not added.
+    const startupModel = concreteModel(options.model) ?? '';
 
     try {
-      const client = await createAuggieWithPermissionHandler(
-        {
-          auggiePath: resolveAuggiePath(options.auggiePath || 'auggie'),
-          workspaceRoot: options.workspaceRoot,
-          allowIndexing: true,
-          model: startupModel,
-          cliArgs,
-        },
-        (request) => this.handlePermissionRequest(request),
-      );
+      const client = await this.createClientWithOptionalSessionRetry({
+        auggiePath: resolveAuggiePath(options.auggiePath || 'auggie'),
+        workspaceRoot: options.workspaceRoot,
+        allowIndexing: true,
+        model: startupModel,
+        cliArgs,
+      }, Boolean(sessionId || forkFrom));
 
       if (generation !== this.startGeneration) {
         await client.close();
@@ -216,12 +218,66 @@ export class AcpTransport {
       });
 
       this.client = client;
+      // If we dropped a bad --session on retry, clear the stale binding.
+      if (this.options && !nativeSessionRef(this.options.sessionId) && this.options.sessionId) {
+        this.options = { ...this.options, sessionId: undefined };
+      }
       this.handlers?.onReady?.(this.nativeSessionId);
     } catch (err) {
       if (generation !== this.startGeneration) {
         return;
       }
-      throw new Error(formatAcpInitError(err));
+      throw new Error(
+        formatAcpInitError(err, {
+          model: startupModel || '(account default)',
+          sessionId: sessionId || forkFrom,
+        }),
+      );
+    }
+  }
+
+  private async createClientWithOptionalSessionRetry(
+    createOptions: {
+      auggiePath: string;
+      workspaceRoot: string;
+      allowIndexing: boolean;
+      model: string;
+      cliArgs: string[];
+    },
+    hadSessionBinding: boolean,
+  ): Promise<Auggie> {
+    try {
+      return await createAuggieWithPermissionHandler(
+        createOptions,
+        (request) => this.handlePermissionRequest(request),
+      );
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      if (!hadSessionBinding || !/ACP connection closed|connection closed/i.test(text)) {
+        throw err;
+      }
+      // Stale/foreign --session often kills ACP on 1.x — retry once with a fresh session.
+      if (this.options) {
+        this.options = { ...this.options, sessionId: undefined, forkFrom: undefined };
+      }
+      const cliArgs = createOptions.cliArgs.filter((arg, i, arr) => {
+        const prev = arr[i - 1];
+        if (arg === '--session' || arg === '--fork') {
+          return false;
+        }
+        if (prev === '--session' || prev === '--fork') {
+          return false;
+        }
+        return true;
+      });
+      this.handlers?.onError(
+        'Native session resume failed; started a fresh ACP session. UI history is unchanged.',
+        true,
+      );
+      return await createAuggieWithPermissionHandler(
+        { ...createOptions, cliArgs },
+        (request) => this.handlePermissionRequest(request),
+      );
     }
   }
 
@@ -548,7 +604,19 @@ function concreteModel(model: string | undefined): string | undefined {
   return trimmed;
 }
 
-function formatAcpInitError(err: unknown): string {
+/** Reject UI thread ids and empty values — only native Auggie session refs. */
+function nativeSessionRef(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed || trimmed.startsWith('ui-')) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function formatAcpInitError(
+  err: unknown,
+  detail?: { model?: string; sessionId?: string },
+): string {
   const text = err instanceof Error ? err.message : String(err);
   if (/ENOENT|not recognized|not found|spawn/i.test(text)) {
     return [
@@ -565,11 +633,14 @@ function formatAcpInitError(err: unknown): string {
     ].join('\n');
   }
   if (/ACP connection closed|connection closed/i.test(text)) {
-    return [
+    const bits = [
       'Failed to start Auggie: ACP connection closed.',
-      'Usually caused by passing a virtual Auto id as --model, or overlapping restarts.',
-      'Pick a concrete model and Reload Session.',
-    ].join('\n');
+      detail?.model ? `Model attempted: ${detail.model}` : undefined,
+      detail?.sessionId ? `Session attempted: ${detail.sessionId}` : undefined,
+      'Common causes: invalid/stale --session, unknown --model, or overlapping restarts.',
+      'Try Reload Session. If it keeps failing, run `auggie login` and pick a model from the live catalog.',
+    ];
+    return bits.filter(Boolean).join('\n');
   }
   return text;
 }

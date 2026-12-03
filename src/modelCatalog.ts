@@ -65,9 +65,20 @@ export class ModelCatalog {
     return this.snapshot.models.some((m) => m.id === id) ? id : undefined;
   }
 
-  /** Prefer validated id, else catalog default, else first model. */
+  /** Prefer validated id, else non-Prism catalog default, else first non-Prism model. */
   resolveOrDefault(modelId: string | undefined): string | undefined {
-    return this.validate(modelId) ?? this.snapshot.defaultModelId ?? this.snapshot.models[0]?.id;
+    const validated = this.validate(modelId);
+    if (validated) {
+      return validated;
+    }
+    const preferredDefault =
+      (this.snapshot.defaultModelId &&
+        !isPrismId(this.snapshot.defaultModelId) &&
+        this.validate(this.snapshot.defaultModelId)) ||
+      this.snapshot.models.find((m) => !isPrismId(m.id))?.id ||
+      this.snapshot.defaultModelId ||
+      this.snapshot.models[0]?.id;
+    return preferredDefault;
   }
 
   private async fetchFromCli(auggiePath: string, cwd?: string): Promise<ModelCatalogSnapshot> {
@@ -140,4 +151,8 @@ export class ModelCatalog {
 
 function stripBom(text: string): string {
   return text.replace(/^\uFEFF/, '');
+}
+
+function isPrismId(id: string): boolean {
+  return /prism|butler_/i.test(id);
 }

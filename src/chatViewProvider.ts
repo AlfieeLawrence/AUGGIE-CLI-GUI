@@ -1,7 +1,7 @@
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { AcpTransport } from './acpTransport';
+import { AcpTransport, isVirtualAutoModel } from './acpTransport';
 import { ModelCatalog } from './modelCatalog';
 import { PassthroughModelRouter, type ModelRouter } from './modelRouter';
 import { SessionService } from './sessionService';
@@ -36,7 +36,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.threads = new ThreadStore(context);
     this.router = new PassthroughModelRouter(this.catalog);
     const cfg = vscode.workspace.getConfiguration('auggieChat');
-    this.activeModel = cfg.get<string>('defaultModel') || '';
+    const saved = (cfg.get<string>('defaultModel') || '').trim();
+    // Virtual Auto ids must never seed ACP startup.
+    this.activeModel = isVirtualAutoModel(saved) ? '' : saved;
   }
 
   private get extensionUri(): vscode.Uri {
@@ -129,7 +131,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.refreshModels();
 
       const startupModel = this.catalog.resolveOrDefault(
-        this.activeModel === 'auto' ? undefined : this.activeModel,
+        isVirtualAutoModel(this.activeModel) ? undefined : this.activeModel,
       );
       this.activeModel = startupModel ?? '';
 
