@@ -616,7 +616,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     );
     const nonce = getNonce();
     // Cache-bust so VSIX updates don't keep a stale webview.js after install.
-    const scriptSrc = scriptUri.with({ query: `v=${encodeURIComponent(String(version)) })}`;
+    const scriptSrc = scriptUri.with({ query: `v=${encodeURIComponent(String(version))}` });
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
