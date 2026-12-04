@@ -1078,6 +1078,13 @@ function renderTabs(): void {
   addTab.disabled = turnLocked;
   addTab.addEventListener('click', () => {
     if (turnLocked) return;
+    // Optimistic reset so + feels instant even when reusing an empty draft.
+    state.historyOpen = false;
+    state.mcpOpen = false;
+    state.settingsOpen = false;
+    renderPanels();
+    textarea.value = '';
+    autosize();
     post({ type: 'session:action', op: 'new' });
   });
 
@@ -1636,6 +1643,11 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       } else {
         state.threads = state.threads.map((t) => (t.id === msg.thread.id ? msg.thread : t));
       }
+      // Keep the active tab visible even if threads:list races behind this paint.
+      if (!state.openThreadIds.includes(msg.thread.id)) {
+        state.openThreadIds = [...state.openThreadIds, msg.thread.id];
+      }
+      state.activeThreadId = msg.thread.id;
       paintThread(msg.thread, msg.freshContext);
       break;
     case 'models:catalog':

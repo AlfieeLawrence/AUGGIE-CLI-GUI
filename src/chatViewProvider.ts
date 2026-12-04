@@ -156,14 +156,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.activeEffort = resolveDefaultEffort(modelInfo, preferredEffort);
   }
 
+  /** In-memory open-tab ids — workspaceState.update is async and must not race pushThreads. */
+  private openTabIdsCache: string[] | undefined;
+
   private getOpenTabIds(): string[] {
-    const raw = this.context.workspaceState.get<string[]>(OPEN_TABS_KEY, []);
-    return Array.isArray(raw) ? raw.filter(Boolean) : [];
+    if (!this.openTabIdsCache) {
+      const raw = this.context.workspaceState.get<string[]>(OPEN_TABS_KEY, []);
+      this.openTabIdsCache = Array.isArray(raw) ? raw.filter(Boolean) : [];
+    }
+    return [...this.openTabIdsCache];
   }
 
   private setOpenTabIds(ids: string[]): void {
-    const unique = [...new Set(ids.filter(Boolean))];
-    void this.context.workspaceState.update(OPEN_TABS_KEY, unique);
+    this.openTabIdsCache = [...new Set(ids.filter(Boolean))];
+    void this.context.workspaceState.update(OPEN_TABS_KEY, this.openTabIdsCache);
   }
 
   private ensureTabOpen(threadId: string): void {
@@ -842,6 +848,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     op: 'list' | 'new' | 'resume' | 'fork' | 'compact',
     sessionId?: string,
   ): Promise<void> {
+    // Draft tabs must appear immediately — never block + on ACP startup.
+    if (op === 'new') {
+      await this.newTask();
+      return;
+    }
     await this.ensureStarted();
     switch (op) {
       case 'list':
@@ -849,9 +860,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         // Re-push catalog — startup models:catalog can race the webview listener.
         await this.refreshModels();
         await this.refreshSessions();
-        break;
-      case 'new':
-        await this.newTask();
         break;
       case 'resume':
         await this.resumeThreadOrSession(sessionId);
