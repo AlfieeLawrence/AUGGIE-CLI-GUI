@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { isSessionFilePath, sessionFileHasContent } from './sessionFiles';
+import { sanitizeSteps, type StepSummary } from './stepSummary';
 
 export interface ThreadMessage {
   role: 'user' | 'assistant';
@@ -9,6 +10,8 @@ export interface ThreadMessage {
   model?: string;
   effort?: string;
   routeReason?: string;
+  /** Display-only steps; never reinjected into prompts. */
+  steps?: StepSummary[];
 }
 
 export interface ThreadRecord {
@@ -93,7 +96,12 @@ export class ThreadStore {
     threadId: string,
     turnId: string,
     text: string,
-    meta?: { model?: string; effort?: string; routeReason?: string },
+    meta?: {
+      model?: string;
+      effort?: string;
+      routeReason?: string;
+      steps?: StepSummary[];
+    },
   ): void {
     this.update(threadId, (t) => {
       const existing = [...t.messages]
@@ -104,6 +112,7 @@ export class ThreadStore {
         if (meta?.model) existing.model = meta.model;
         if (meta?.effort != null) existing.effort = meta.effort;
         if (meta?.routeReason != null) existing.routeReason = meta.routeReason;
+        if (meta?.steps) existing.steps = sanitizeSteps(meta.steps);
       } else {
         t.messages.push({
           role: 'assistant',
@@ -113,6 +122,29 @@ export class ThreadStore {
           model: meta?.model,
           effort: meta?.effort,
           routeReason: meta?.routeReason,
+          steps: meta?.steps ? sanitizeSteps(meta.steps) : undefined,
+        });
+      }
+      t.updatedAt = new Date().toISOString();
+    });
+  }
+
+  /** Attach/replace display-only steps on an assistant turn (creates stub if needed). */
+  setTurnSteps(threadId: string, turnId: string, steps: StepSummary[]): void {
+    const light = sanitizeSteps(steps);
+    this.update(threadId, (t) => {
+      const existing = [...t.messages]
+        .reverse()
+        .find((m) => m.turnId === turnId && m.role === 'assistant');
+      if (existing) {
+        existing.steps = light;
+      } else {
+        t.messages.push({
+          role: 'assistant',
+          text: '',
+          turnId,
+          at: new Date().toISOString(),
+          steps: light,
         });
       }
       t.updatedAt = new Date().toISOString();

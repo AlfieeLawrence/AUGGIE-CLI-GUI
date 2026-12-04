@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  classifyStepKind,
+  sanitizeStepSummary,
+  summarizeSteps,
+  upsertStep,
+  type StepSummary,
+} from './stepSummary';
+
+test('classifyStepKind distinguishes command / read / edit', () => {
+  assert.equal(classifyStepKind({ command: 'ls -la' }), 'command');
+  assert.equal(
+    classifyStepKind({ kind: 'read', toolName: 'read_file', path: 'app.py' }),
+    'read',
+  );
+  assert.equal(
+    classifyStepKind({ kind: 'edit', toolName: 'str_replace', path: 'README.md' }),
+    'edit',
+  );
+  assert.equal(classifyStepKind({ path: 'src/a.ts' }), 'read');
+});
+
+test('sanitizeStepSummary keeps only lightweight fields and clips dumps', () => {
+  const hugeStdout = `echo hi\n${'x'.repeat(2000)}`;
+  const step = sanitizeStepSummary({
+    callId: 'c1',
+    status: 'done',
+    label: `Tool "bash" requires approval:\n${hugeStdout}`,
+    command: hugeStdout,
+    path: '/tmp/out.txt',
+    kind: 'command',
+    additions: 9,
+    ...({ output: hugeStdout } as object),
+  });
+  assert.equal(step.callId, 'c1');
+  assert.equal(step.kind, 'command');
+  assert.equal(step.status, 'done');
+  assert.ok(step.command && step.command.length <= 500);
+  assert.ok(!step.command.includes('\n'));
+  assert.equal((step as { output?: string }).output, undefined);
+  // Diff counts only attach to edit steps.
+  assert.equal(step.diffCounts, undefined);
+  assert.deepEqual(Object.keys(step).sort(), [
+    'callId',
+    'command',
+    'kind',
+    'label',
+    'path',
+    'status',
+  ]);
+});
+
+test('upsertStep dedupes stuck pending_approval cards by command', () => {
+  const steps = new Map<string, StepSummary>();
+  upsertStep(steps, {
+    callId: 'perm-1',
+    kind: 'command',
+    label: 'npm test',
+    status: 'pending_approval',
+    command: 'npm test',
+  });
+  upsertStep(steps, {
+    callId: 'tool-2',
+    kind: 'command',
+    label: 'npm test',
+    status: 'running',
+    command: 'npm test',
+  });
+  assert.equal(steps.size, 1);
+  assert.equal(steps.get('tool-2')?.status, 'running');
+  assert.equal(steps.has('perm-1'), false);
+});
+
+test('summarizeSteps dedupes repeated reads and formats Cursor-style text', () => {
+  const text = summarizeSteps([
+    {
+      callId: '1',
+      kind: 'command',
+      label: 'ls',
+      status: 'done',
+      command: 'ls',
+    },
+    {
+      callId: '2',
+      kind: 'command',
+      label: 'pwd',
+      status: 'done',
+      command: 'pwd',
+    },
+    {
+      callId: '3',
+      kind: 'read',
+      label: 'app.py',
+      status: 'done',
+      path: 'app.py',
+    },
+    {
+      callId: '4',
+      kind: 'read',
+      label: 'app.py',
+      status: 'done',
+      path: 'app.py',
+    },
+    {
+      callId: '5',
+      kind: 'edit',
+      label: 'README.md',
+      status: 'done',
+      path: 'README.md',
+      diffCounts: { additions: 1, deletions: 0 },
+    },
+  ]);
+  assert.equal(text, 'Ran 2 commands · Read 1 file · Edited 1 file');
+});

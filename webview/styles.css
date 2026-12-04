@@ -371,21 +371,64 @@ button, select, textarea, input {
   font-size: 14px;
 }
 
-/* ── Step / tool cards ──────────────────────────────────────────────────── */
+/* ── Step / tool cards (inline per turn) ─────────────────────────────────── */
 
-.steps {
+.turn-steps {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 0 12px 8px;
+  padding: 0 2px 6px;
   flex-shrink: 0;
 }
-.steps.collapsed .step-body { display: none; }
+.turn-steps.collapsed .step-body,
+.turn-steps.collapsed-history:not(.open) .step-body { display: none; }
 .steps-toggle {
   align-self: flex-start;
   font-size: 11px;
   opacity: 0.75;
 }
+.read-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+  overflow: hidden;
+  opacity: 0.85;
+}
+.read-card .read-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.read-card .read-icon {
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+.read-card .file {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--vscode-editor-font-family, monospace);
+}
+.read-card .preview {
+  display: none;
+  padding: 0 10px 8px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-top: 1px solid var(--border);
+}
+.read-card.open .preview { display: block; }
+.muted-dot { opacity: 0.45; }
 
 .step-card {
   border: 1px solid var(--border);

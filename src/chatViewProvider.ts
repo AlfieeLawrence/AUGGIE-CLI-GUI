@@ -12,6 +12,8 @@ import { ModelCatalog } from './modelCatalog';
 import { PassthroughModelRouter, type ModelRouter } from './modelRouter';
 import { resumeTargetForThread } from './sessionFiles';
 import { SessionService } from './sessionService';
+import type { TrackedChange } from './reviewTracker';
+import { sanitizeStepSummary, upsertStep, type StepSummary } from './stepSummary';
 import { TaskTerminalService } from './taskTerminal';
 import { ThreadStore } from './threadStore';
 import type {
@@ -29,8 +31,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readonly terminals = new TaskTerminalService();
   private sessions?: SessionService;
   private review?: WorkspaceReview;
-  /** Pending Keep/Undo files keyed by UI thread id. */
-  private readonly reviewByThread = new Map<string, import('./types').ReviewFile[]>();
+  /**
+   * In-memory pending Keep/Undo snapshots per UI thread.
+   * Never written to workspaceState/disk — closing VS Code auto-keeps edits.
+   */
+  private readonly reviewByThread = new Map<string, Map<string, TrackedChange>>();
   private readonly catalog = new ModelCatalog();
   private readonly threads: ThreadStore;
   private router: ModelRouter;
@@ -46,6 +51,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private startPromise: Promise<void> | undefined;
   private currentAssistant = '';
   private currentTurnId = '';
+  /** Live turn steps (display-only); flushed onto the assistant message on finalize. */
+  private readonly currentTurnSteps = new Map<string, StepSummary>();
   /** Native ACP resume fell back to a fresh session while UI history remains. */
   private freshContext = false;
 
@@ -146,7 +153,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.persistActiveReview();
     const thread = this.threads.create('New chat');
     this.activeThreadId = thread.id;
-    this.reviewByThread.set(thread.id, []);
+    this.reviewByThread.set(thread.id, new Map());
+    this.review?.importSnapshots(new Map());
+    this.currentTurnSteps.clear();
     this.post({ type: 'review:files', files: [] });
     this.activeSessionId = undefined;
     this.freshContext = false;
@@ -264,11 +273,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.review?.dispose();
       this.review = new WorkspaceReview(root);
       this.review.setOnChange((files) => {
-        if (this.activeThreadId) {
-          this.reviewByThread.set(this.activeThreadId, files);
+        if (this.activeThreadId && this.review) {
+          // Keep the in-memory full snapshot (with baselines) for this thread only.
+          this.reviewByThread.set(this.activeThreadId, this.review.exportSnapshots());
         }
         this.post({ type: 'review:files', files });
       });
+      // Reload only restores this VS Code session's in-memory map — never disk.
+      if (this.activeThreadId) {
+        this.review.importSnapshots(this.reviewByThread.get(this.activeThreadId));
+      }
 
       await this.refreshModels({ applyDefaults: true });
 
@@ -295,14 +309,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.currentAssistant += delta;
           this.post({ type: 'stream:chunk', turnId, delta });
         },
-        onStep: (event) => this.post({ type: 'step:update', ...event }),
-        onPermission: (callId, label) =>
-          this.post({
-            type: 'step:update',
-            callId,
-            status: 'pending_approval',
-            label,
-          }),
+        onStep: (event) => this.handleStepEvent(event),
+        // Permission UI is driven solely by onStep(pending_approval) — avoid duplicate cards.
+        onPermission: () => {
+          /* no-op: step card already posted */
+        },
         onUsage: (info) => {
           if (info.contextPct != null) {
             this.contextPct = info.contextPct;
@@ -497,10 +508,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const turnId = `turn-${Date.now()}`;
     this.currentTurnId = turnId;
     this.currentAssistant = '';
+    this.currentTurnSteps.clear();
     this.threads.appendMessage(this.activeThreadId, { role: 'user', text: msg.text, turnId });
     this.pushThreads();
 
-    this.review?.startTurn();
+    // Snapshot dirty/untracked working-tree files before Auggie runs so Undo
+    // restores pre-turn content (never HEAD) for already-dirty paths.
+    await this.review?.startTurn();
     this.postTurnState('running', decision.reason);
 
     // User text + @-file references only — never assemble system prompts.
@@ -551,14 +565,44 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private handleStepEvent(event: {
+    callId: string;
+    status: import('./types').StepStatus;
+    label: string;
+    command?: string;
+    path?: string;
+    kind?: import('./stepSummary').StepKind;
+  }): void {
+    // Persist/post only the lightweight StepSummary — never stdout or file bodies.
+    const step = sanitizeStepSummary(event);
+    upsertStep(this.currentTurnSteps, step);
+    if (this.activeThreadId && this.currentTurnId) {
+      this.threads.setTurnSteps(
+        this.activeThreadId,
+        this.currentTurnId,
+        [...this.currentTurnSteps.values()],
+      );
+    }
+    this.post({
+      type: 'step:update',
+      turnId: this.currentTurnId || undefined,
+      ...step,
+    });
+  }
+
   private finalizeAssistantTurn(): void {
-    if (!this.activeThreadId || !this.currentTurnId || !this.currentAssistant.trim()) {
+    if (!this.activeThreadId || !this.currentTurnId) {
+      return;
+    }
+    const steps = [...this.currentTurnSteps.values()];
+    if (!this.currentAssistant.trim() && steps.length === 0) {
       return;
     }
     this.threads.upsertAssistant(this.activeThreadId, this.currentTurnId, this.currentAssistant, {
       model: this.activeModel,
       effort: this.activeEffort || undefined,
       routeReason: this.lastRouteReason,
+      steps: steps.length ? steps : undefined,
     });
     this.pushThreads();
   }
@@ -587,10 +631,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         await this.transport.setSessionBinding({ forkFrom: sessionId });
         this.activeSessionId = this.transport.nativeSessionId;
+        this.persistActiveReview();
         const forked = this.threads.create('Fork');
         this.activeThreadId = forked.id;
+        this.reviewByThread.set(forked.id, new Map());
+        this.review?.importSnapshots(new Map());
         this.threads.bindNativeSession(forked.id, this.activeSessionId);
         this.pushThreads();
+        this.pushReviewForActiveThread();
         await this.refreshSessions();
         this.postTurnState('idle');
         break;
@@ -629,6 +677,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.freshContext = false;
     if (thread) {
       this.activeThreadId = thread.id;
+      this.currentTurnSteps.clear();
+      // Swap in this thread's in-memory review (or empty) so Session A never leaks into B.
+      this.review?.importSnapshots(this.reviewByThread.get(thread.id) ?? new Map());
       // Always paint UI history first — native ACP resume is best-effort on 1.x.
       this.post({ type: 'thread:show', thread, freshContext: false });
       this.pushThreads();
@@ -733,12 +784,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     this.threads.remove(threadId);
+    this.reviewByThread.delete(threadId);
     if (this.activeThreadId === threadId) {
       const next = this.threads.list()[0] ?? this.threads.create('New chat');
       this.activeThreadId = next.id;
       this.activeSessionId = next.nativeSessionId;
       this.freshContext = false;
+      this.currentTurnSteps.clear();
+      this.review?.importSnapshots(this.reviewByThread.get(next.id) ?? new Map());
       this.post({ type: 'thread:show', thread: next, freshContext: false });
+      this.pushReviewForActiveThread();
     }
     this.pushThreads();
   }
@@ -911,15 +966,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!this.activeThreadId || !this.review) {
       return;
     }
-    this.reviewByThread.set(this.activeThreadId, this.review.snapshot());
+    this.reviewByThread.set(this.activeThreadId, this.review.exportSnapshots());
   }
 
+  /** Always emit this thread's dock — including `[]` so Session A never sticks on B. */
   private pushReviewForActiveThread(): void {
     if (!this.activeThreadId) {
       this.post({ type: 'review:files', files: [] });
       return;
     }
-    const files = this.reviewByThread.get(this.activeThreadId) ?? [];
+    const files = this.review?.listPending() ?? [];
     this.post({ type: 'review:files', files });
   }
 

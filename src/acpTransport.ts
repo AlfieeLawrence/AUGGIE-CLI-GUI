@@ -20,6 +20,7 @@ import {
   type SessionBootstrap,
 } from './sdkPermissionBridge';
 import { isSessionFilePath, isSessionUuid, sessionFileHasContent } from './sessionFiles';
+import { classifyStepKind, type StepKind } from './stepSummary';
 import type { TaskTerminalService } from './taskTerminal';
 import type { StepStatus } from './types';
 
@@ -45,6 +46,7 @@ export interface AcpStepEvent {
   label: string;
   command?: string;
   path?: string;
+  kind?: StepKind;
 }
 
 export interface ModelSwitchResult {
@@ -73,6 +75,7 @@ interface PendingPermission {
   label?: string;
   command?: string;
   path?: string;
+  kind?: StepKind;
 }
 
 /** Virtual Auto picker ids — never pass these to ACP `--model` (closes the session). */
@@ -666,7 +669,34 @@ export class AcpTransport {
       label: decision === 'allow' ? detail : `Denied · ${detail}`,
       command: pending.command,
       path: pending.path,
+      kind: pending.kind,
     });
+  }
+
+  /**
+   * If a tool_call update arrives under a new id while a pending approval for the
+   * same command/path is waiting, reuse the approval callId so the UI card updates
+   * in place instead of leaving a stuck Allow? duplicate.
+   */
+  private resolveStepCallId(
+    callId: string,
+    command: string | undefined,
+    filePath: string | undefined,
+  ): string {
+    if (this.pendingPermissions.has(callId)) {
+      return callId;
+    }
+    for (const [pendingId, pending] of this.pendingPermissions) {
+      const sameCommand =
+        Boolean(command?.trim()) && pending.command?.trim() === command?.trim();
+      const samePath =
+        Boolean(filePath) &&
+        pending.path?.replace(/\\/g, '/') === filePath?.replace(/\\/g, '/');
+      if (sameCommand || samePath) {
+        return pendingId;
+      }
+    }
+    return callId;
   }
 
   async dispose(): Promise<void> {
@@ -843,17 +873,26 @@ export class AcpTransport {
       : filePath
         ? `Affects ${filePath}`
         : title;
+    const stepKind = classifyStepKind({
+      kind,
+      toolName,
+      title,
+      command: command || undefined,
+      path: filePath,
+    });
 
     if (command) {
       this.terminals?.ensureTask({ callId, command, status: 'pending_approval' });
     }
 
+    // Single step:update for approval — do not also fabricate a second card via onPermission.
     this.handlers?.onStep({
       callId,
       status: 'pending_approval',
       label,
       command: command || undefined,
       path: filePath,
+      kind: stepKind,
     });
     this.handlers?.onPermission(callId, label, detail);
 
@@ -865,6 +904,7 @@ export class AcpTransport {
         label,
         command: command || undefined,
         path: filePath,
+        kind: stepKind,
       });
     });
 
@@ -896,16 +936,26 @@ export class AcpTransport {
       }
       case 'tool_call':
       case 'tool_call_update': {
-        const callId = String(update.toolCallId ?? update.toolCallID ?? '');
-        if (!callId) {
+        const rawCallId = String(update.toolCallId ?? update.toolCallID ?? '');
+        if (!rawCallId) {
           break;
         }
         const title = String(update.title ?? update.name ?? 'Tool call');
+        const toolName = String(update.name ?? '');
+        const toolKind = String(update.kind ?? '');
         const statusRaw = String(update.status ?? '');
         const command = extractCommand(update.rawInput);
         const filePath = extractFilePath(update.rawInput, update.locations);
+        const callId = this.resolveStepCallId(rawCallId, command, filePath);
         const label = command || filePath || title;
         const output = extractToolOutput(update);
+        const stepKind = classifyStepKind({
+          kind: toolKind,
+          toolName,
+          title,
+          command: command || undefined,
+          path: filePath,
+        });
 
         const terminal =
           statusRaw === 'completed' ||
@@ -942,6 +992,7 @@ export class AcpTransport {
           label,
           command: command || undefined,
           path: filePath,
+          kind: stepKind,
         });
         break;
       }

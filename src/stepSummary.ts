@@ -1,0 +1,210 @@
+import type { StepStatus } from './types';
+
+export type StepKind = 'command' | 'read' | 'edit' | 'other';
+
+export interface StepDiffCounts {
+  additions?: number;
+  deletions?: number;
+}
+
+/**
+ * Lightweight display-only step snapshot (never sent to Auggie).
+ * Persist only these fields — never stdout/stderr or file payloads.
+ */
+export interface StepSummary {
+  callId: string;
+  kind: StepKind;
+  label: string;
+  status: StepStatus;
+  command?: string;
+  path?: string;
+  diffCounts?: StepDiffCounts;
+}
+
+const MAX_LABEL_CHARS = 240;
+const MAX_COMMAND_CHARS = 500;
+const MAX_PATH_CHARS = 500;
+
+function clip(value: string | undefined, max: number): string | undefined {
+  if (value == null) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  // Prefer first line for commands/labels so multiline dumps never land in storage.
+  const firstLine = trimmed.split(/\r?\n/, 1)[0] ?? trimmed;
+  return firstLine.length > max ? `${firstLine.slice(0, max - 1)}…` : firstLine;
+}
+
+/** Strip anything beyond the lightweight contract before threadStore / workspaceState. */
+export function sanitizeStepSummary(input: {
+  callId: string;
+  status: StepStatus;
+  label?: string;
+  command?: string;
+  path?: string;
+  kind?: StepKind;
+  diffCounts?: StepDiffCounts;
+  additions?: number;
+  deletions?: number;
+}): StepSummary {
+  const command = clip(input.command, MAX_COMMAND_CHARS);
+  const path = clip(input.path, MAX_PATH_CHARS);
+  const kind =
+    input.kind ??
+    classifyStepKind({
+      command,
+      path,
+      title: input.label,
+    });
+  const additions = input.diffCounts?.additions ?? input.additions;
+  const deletions = input.diffCounts?.deletions ?? input.deletions;
+  const diffCounts =
+    kind === 'edit' &&
+    ((typeof additions === 'number' && Number.isFinite(additions)) ||
+      (typeof deletions === 'number' && Number.isFinite(deletions)))
+      ? {
+          ...(typeof additions === 'number' && Number.isFinite(additions)
+            ? { additions }
+            : {}),
+          ...(typeof deletions === 'number' && Number.isFinite(deletions)
+            ? { deletions }
+            : {}),
+        }
+      : undefined;
+
+  return {
+    callId: String(input.callId),
+    kind,
+    label: clip(input.label, MAX_LABEL_CHARS) || command || path || 'Tool',
+    status: input.status,
+    ...(command ? { command } : {}),
+    ...(path ? { path } : {}),
+    ...(diffCounts && Object.keys(diffCounts).length ? { diffCounts } : {}),
+  };
+}
+
+export function sanitizeSteps(steps: Iterable<StepSummary>): StepSummary[] {
+  return [...steps].map((s) => sanitizeStepSummary(s));
+}
+
+/**
+ * Classify a tool call for the Steps feed.
+ * Reads/searches are not edit cards; bash/commands are command cards.
+ */
+export function classifyStepKind(input: {
+  kind?: string;
+  toolName?: string;
+  title?: string;
+  command?: string;
+  path?: string;
+}): StepKind {
+  if (input.command?.trim()) {
+    return 'command';
+  }
+  const blob = `${input.kind ?? ''} ${input.toolName ?? ''} ${input.title ?? ''}`.toLowerCase();
+  if (
+    /^(edit|write|delete|create|move|rename)$/i.test(input.kind ?? '') ||
+    /\b(edit|write|create[_-]?file|delete[_-]?file|apply[_-]?patch|str[_-]?replace)\b/i.test(
+      input.toolName ?? '',
+    ) ||
+    /\b(edit|write|create|delete|remove|rename|move|patch|update)\b.*\b(file|folder|directory)\b/i.test(
+      blob,
+    )
+  ) {
+    return 'edit';
+  }
+  if (
+    /^(read|search|view|grep|glob|list|browse)$/i.test(input.kind ?? '') ||
+    /\b(read|search|view|grep|glob|list[_-]?dir|cat|open|inspect|find)\b/i.test(blob)
+  ) {
+    return 'read';
+  }
+  // Path-only with no mutation signal → treat as read (never +? -? edit card).
+  if (input.path && !input.command) {
+    return 'read';
+  }
+  return 'other';
+}
+
+/** Cursor-style collapsed summary, e.g. `Ran 4 commands · Read 2 files`. */
+export function summarizeSteps(steps: StepSummary[]): string {
+  let commands = 0;
+  let edits = 0;
+  const readPaths = new Set<string>();
+  let other = 0;
+
+  for (const step of steps) {
+    const kind = step.kind ?? classifyStepKind(step);
+    if (kind === 'command') {
+      commands += 1;
+    } else if (kind === 'edit') {
+      edits += 1;
+    } else if (kind === 'read') {
+      const key = (step.path || step.label || step.callId).replace(/\\/g, '/');
+      readPaths.add(key);
+    } else {
+      other += 1;
+    }
+  }
+
+  const parts: string[] = [];
+  if (commands) {
+    parts.push(commands === 1 ? 'Ran 1 command' : `Ran ${commands} commands`);
+  }
+  if (readPaths.size) {
+    parts.push(readPaths.size === 1 ? 'Read 1 file' : `Read ${readPaths.size} files`);
+  }
+  if (edits) {
+    parts.push(edits === 1 ? 'Edited 1 file' : `Edited ${edits} files`);
+  }
+  if (other) {
+    parts.push(other === 1 ? '1 tool' : `${other} tools`);
+  }
+  return parts.join(' · ');
+}
+
+/**
+ * Upsert by callId. If a pending_approval card exists for the same command/path
+ * under a different callId, drop it so Allow/Deny never leaves a stuck duplicate.
+ */
+export function upsertStep(
+  steps: Map<string, StepSummary>,
+  next: StepSummary,
+): Map<string, StepSummary> {
+  const sanitized = sanitizeStepSummary(next);
+  const commandKey = sanitized.command?.trim();
+  const pathKey = sanitized.path?.replace(/\\/g, '/');
+  for (const [id, existing] of [...steps.entries()]) {
+    if (id === sanitized.callId) {
+      continue;
+    }
+    if (existing.status !== 'pending_approval') {
+      continue;
+    }
+    const sameCommand =
+      Boolean(commandKey) && existing.command?.trim() === commandKey;
+    const samePath =
+      Boolean(pathKey) && existing.path?.replace(/\\/g, '/') === pathKey;
+    if (sameCommand || samePath) {
+      steps.delete(id);
+    }
+  }
+
+  const prev = steps.get(sanitized.callId);
+  steps.set(
+    sanitized.callId,
+    sanitizeStepSummary({
+      callId: sanitized.callId,
+      status: sanitized.status,
+      label: sanitized.label || prev?.label || 'Tool',
+      command: sanitized.command ?? prev?.command,
+      path: sanitized.path ?? prev?.path,
+      kind: sanitized.kind ?? prev?.kind,
+      diffCounts: sanitized.diffCounts ?? prev?.diffCounts,
+    }),
+  );
+  return steps;
+}

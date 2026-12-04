@@ -4,8 +4,9 @@
  */
 
 import type { ThinkingEffort } from './defaults';
+import type { StepKind, StepSummary } from './stepSummary';
 
-export type { ThinkingEffort };
+export type { ThinkingEffort, StepKind, StepSummary };
 
 // ─── Shared primitives ───────────────────────────────────────────────────────
 
@@ -62,6 +63,8 @@ export interface ThreadMessageView {
   /** Assistant-turn effort (persisted for badges). */
   effort?: string;
   routeReason?: string;
+  /** Display-only tool/command steps for this assistant turn (never sent to Auggie). */
+  steps?: StepSummary[];
 }
 
 export interface ThreadSummary {
@@ -136,11 +139,14 @@ export type HostToWebviewMessage =
     }
   | {
       type: 'step:update';
+      turnId?: string;
       callId: string;
       status: StepStatus;
       label: string;
       command?: string;
       path?: string;
+      kind?: StepKind;
+      diffCounts?: { additions?: number; deletions?: number };
     }
   | {
       type: 'turn:state';

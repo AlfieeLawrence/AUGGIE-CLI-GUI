@@ -56,6 +56,37 @@ export class ReviewTracker {
     return this.changes.get(normalizeRel(path));
   }
 
+  /** Full in-memory snapshots (path → change), for per-thread Keep/Undo isolation. */
+  exportSnapshots(): Map<string, TrackedChange> {
+    const out = new Map<string, TrackedChange>();
+    for (const [key, change] of this.changes) {
+      out.set(key, { ...change });
+    }
+    return out;
+  }
+
+  /** Replace pending set from an in-memory snapshot map (does not touch disk). */
+  importSnapshots(snapshots: Map<string, TrackedChange> | undefined): void {
+    this.changes.clear();
+    if (!snapshots) {
+      return;
+    }
+    for (const [key, change] of snapshots) {
+      const rel = normalizeRel(key);
+      if (!rel || shouldIgnore(rel)) {
+        continue;
+      }
+      this.changes.set(rel, {
+        path: rel,
+        status: change.status,
+        before: change.before,
+        after: change.after,
+        createdThisTurn: change.createdThisTurn,
+        deletedThisTurn: change.deletedThisTurn,
+      });
+    }
+  }
+
   /**
    * Apply a filesystem event. `beforeHint` is used when the caller already has a
    * pre-edit snapshot (e.g. git HEAD). `afterContent` is the post-event file body.
@@ -72,6 +103,19 @@ export class ReviewTracker {
     const existing = this.changes.get(key);
 
     if (status === 'added') {
+      // If caller already has a pre-turn baseline, this is a replace/modify — not a create.
+      if (opts?.beforeHint != null && !existing?.createdThisTurn) {
+        this.changes.set(key, {
+          path: key,
+          status: 'modified',
+          before: existing?.before ?? opts.beforeHint,
+          after: opts.afterContent ?? existing?.after ?? null,
+          createdThisTurn: false,
+          deletedThisTurn: false,
+        });
+        this.dropIfNetZero(key);
+        return;
+      }
       this.changes.set(key, {
         path: key,
         status: 'added',
@@ -80,6 +124,7 @@ export class ReviewTracker {
         createdThisTurn: true,
         deletedThisTurn: existing?.deletedThisTurn ?? false,
       });
+      this.dropIfNetZero(key);
       return;
     }
 
@@ -99,9 +144,9 @@ export class ReviewTracker {
       return;
     }
 
-    // modified
+    // modified — never overwrite an existing baseline until Keep/Undo
     const before =
-      existing?.before !== undefined && existing.before !== null
+      existing?.before != null
         ? existing.before
         : existing?.createdThisTurn
           ? null
@@ -114,6 +159,18 @@ export class ReviewTracker {
       createdThisTurn: existing?.createdThisTurn ?? false,
       deletedThisTurn: false,
     });
+    this.dropIfNetZero(key);
+  }
+
+  /** Drop pending entry when working tree matches the recorded baseline again. */
+  private dropIfNetZero(key: string): void {
+    const change = this.changes.get(key);
+    if (!change || change.deletedThisTurn) {
+      return;
+    }
+    if (change.before != null && change.after != null && change.before === change.after) {
+      this.changes.delete(key);
+    }
   }
 
   keep(paths?: string[]): void {

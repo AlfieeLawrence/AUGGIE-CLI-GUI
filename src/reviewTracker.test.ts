@@ -115,3 +115,64 @@ test('lineDiffStats basic counts', () => {
   assert.equal(stats.additions, 1);
   assert.equal(stats.deletions, 1);
 });
+
+test('dirty pre-turn baseline: diffs agent edits only; undo restores dirty content not HEAD', () => {
+  // User already had a large uncommitted README; HEAD is a tiny different blob.
+  const head = '# Title\n';
+  const dirtyPreTurn = [
+    '# Title',
+    '',
+    '## Overview',
+    'Lots of local notes the user already wrote.',
+    'More uncommitted paragraphs.',
+    'Even more lines that must survive Undo.',
+    'line-to-edit',
+    'tail',
+    '',
+  ].join('\n');
+  const agentAfter = dirtyPreTurn.replace('line-to-edit', 'line-edited-by-agent');
+  const fs = memoryFs({ '/ws/README.md': agentAfter });
+  const tracker = new ReviewTracker('/ws', fs, join);
+
+  // beforeHint must be pre-turn working tree — never HEAD — for dirty files.
+  tracker.applyEvent('README.md', 'modified', {
+    beforeHint: dirtyPreTurn,
+    afterContent: agentAfter,
+  });
+
+  const pending = tracker.listPending();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].status, 'modified');
+  // Against dirty baseline: one line swap. Against HEAD this would be ~+105.
+  assert.equal(pending[0].additions, 1);
+  assert.equal(pending[0].deletions, 1);
+  assert.notEqual(dirtyPreTurn, head);
+
+  tracker.undo(['README.md']);
+  assert.equal(fs.read('/ws/README.md'), dirtyPreTurn);
+  assert.notEqual(fs.read('/ws/README.md'), head);
+  assert.equal(tracker.listPending().length, 0);
+});
+
+test('net-zero edit (remove then restore same line) clears Change Tracker entry', () => {
+  const before = 'a\nb\nc\n';
+  const removed = 'a\nc\n';
+  const fs = memoryFs({ '/ws/src/f.ts': removed });
+  const tracker = new ReviewTracker('/ws', fs, join);
+
+  tracker.applyEvent('src/f.ts', 'modified', {
+    beforeHint: before,
+    afterContent: removed,
+  });
+  assert.equal(tracker.listPending().length, 1);
+  assert.equal(tracker.listPending()[0].deletions, 1);
+
+  // Agent puts the exact line back — content equals baseline ⇒ auto-clear.
+  fs.write('/ws/src/f.ts', before);
+  tracker.applyEvent('src/f.ts', 'modified', {
+    beforeHint: before,
+    afterContent: before,
+  });
+  assert.equal(tracker.listPending().length, 0);
+  assert.equal(fs.read('/ws/src/f.ts'), before);
+});

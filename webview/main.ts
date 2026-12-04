@@ -4,11 +4,14 @@ import type {
   HostToWebviewMessage,
   PermissionPreset,
   ReviewFile,
+  StepKind,
+  StepSummary,
   ThinkingEffort,
   ThreadSummary,
   WebviewToHostMessage,
 } from '../src/types';
 import { formatModelEffortBadge } from '../src/defaults';
+import { classifyStepKind, summarizeSteps, upsertStep } from '../src/stepSummary';
 
 declare function acquireVsCodeApi(): {
   postMessage(msg: WebviewToHostMessage): void;
@@ -27,12 +30,7 @@ try {
   // ignore
 }
 
-interface StepState {
-  callId: string;
-  status: string;
-  label: string;
-  command?: string;
-  path?: string;
+interface StepState extends StepSummary {
   open?: boolean;
 }
 
@@ -69,8 +67,10 @@ const state = {
   contextPct: undefined as number | undefined,
   cost: undefined as string | undefined,
   freshContext: false,
-  steps: new Map<string, StepState>(),
-  stepsOpen: true,
+  /** Live steps for the in-flight turn only (keyed by callId). */
+  liveSteps: new Map<string, StepSummary>() as Map<string, StepState>,
+  liveStepsOpen: true,
+  liveTurnId: '' as string,
   review: [] as ReviewFile[],
   reviewOpen: false,
   threads: [] as ThreadSummary[],
@@ -195,7 +195,6 @@ const mcpPanel = el('div', 'panel');
 mcpPanel.id = 'mcp-panel';
 const bannerHost = el('div');
 const transcript = el('div', 'transcript');
-const stepsHost = el('div', 'steps');
 const reviewDock = el('div', 'review-dock hidden');
 const emptyState = el('div', 'empty-state');
 emptyState.innerHTML = `<strong>How can I help?</strong>Plan, build, or ask about your code. Use @ to attach files.`;
@@ -286,7 +285,7 @@ const suggest = el('div', 'suggest');
 composerCard.append(textarea, footer, ctxPopover, suggest);
 composerWrap.appendChild(composerCard);
 
-app.append(historyPanel, mcpPanel, bannerHost, transcript, stepsHost, reviewDock, composerWrap);
+app.append(historyPanel, mcpPanel, bannerHost, transcript, reviewDock, composerWrap);
 showEmptyState();
 renderModelOptions();
 renderChrome();
@@ -294,6 +293,8 @@ renderCtxRing();
 renderReview();
 
 let assistantEl: HTMLDivElement | null = null;
+/** Live steps host mounted above the in-flight assistant message. */
+let liveStepsHost: HTMLDivElement | null = null;
 let mdTimer: number | undefined;
 
 document.addEventListener('click', () => {
@@ -324,8 +325,7 @@ function onSendOrStop(): void {
   state.streamPlain = '';
   state.streamTurnId = '';
   assistantEl = null;
-  state.steps.clear();
-  renderSteps();
+  beginLiveTurn();
   state.streamModel = modelSelect.value || state.manualModel || state.activeModel;
   state.streamEffort = state.thinkingEffort;
   state.streamRouteReason = undefined;
@@ -367,8 +367,7 @@ function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
   state.activeThreadId = thread.id;
   if (freshContext != null) state.freshContext = freshContext;
   clearTranscript();
-  state.steps.clear();
-  renderSteps();
+  clearLiveTurn();
   if (!thread.messages.length) {
     showEmptyState();
   } else {
@@ -380,6 +379,7 @@ function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
           model: message.model,
           effort: message.effort,
           routeReason: message.routeReason,
+          steps: message.steps,
         });
       }
     }
@@ -441,9 +441,17 @@ function setAssistantBadge(
 
 function appendAssistantMessage(
   text: string,
-  meta?: { model?: string; effort?: string; routeReason?: string },
+  meta?: {
+    model?: string;
+    effort?: string;
+    routeReason?: string;
+    steps?: StepSummary[];
+  },
 ): HTMLDivElement {
   hideEmptyState();
+  if (meta?.steps?.length) {
+    transcript.appendChild(buildCollapsedSteps(meta.steps));
+  }
   const node = el('div', 'msg assistant') as HTMLDivElement;
   const md = el('div', 'md');
   try {
@@ -460,12 +468,57 @@ function appendAssistantMessage(
 
 function ensureAssistant(): HTMLDivElement {
   if (!assistantEl) {
+    ensureLiveStepsHost();
     assistantEl = el('div', 'msg assistant') as HTMLDivElement;
     assistantEl.appendChild(el('div', 'md'));
     hideEmptyState();
     transcript.appendChild(assistantEl);
   }
   return assistantEl;
+}
+
+function beginLiveTurn(): void {
+  state.liveSteps.clear();
+  state.liveStepsOpen = true;
+  state.liveTurnId = '';
+  liveStepsHost?.remove();
+  liveStepsHost = null;
+}
+
+function clearLiveTurn(): void {
+  state.liveSteps.clear();
+  state.liveTurnId = '';
+  liveStepsHost?.remove();
+  liveStepsHost = null;
+}
+
+function ensureLiveStepsHost(): HTMLDivElement {
+  if (liveStepsHost && transcript.contains(liveStepsHost)) {
+    return liveStepsHost;
+  }
+  liveStepsHost = el('div', 'turn-steps live') as HTMLDivElement;
+  hideEmptyState();
+  // Insert above the in-flight assistant bubble when present.
+  if (assistantEl && transcript.contains(assistantEl)) {
+    transcript.insertBefore(liveStepsHost, assistantEl);
+  } else {
+    transcript.appendChild(liveStepsHost);
+  }
+  return liveStepsHost;
+}
+
+function collapseLiveStepsIntoHistory(): void {
+  if (!liveStepsHost || state.liveSteps.size === 0) {
+    liveStepsHost?.remove();
+    liveStepsHost = null;
+    state.liveSteps.clear();
+    return;
+  }
+  const steps = [...state.liveSteps.values()];
+  const collapsed = buildCollapsedSteps(steps);
+  liveStepsHost.replaceWith(collapsed);
+  liveStepsHost = null;
+  state.liveSteps.clear();
 }
 
 function finalizeStreamBadge(): void {
@@ -604,33 +657,70 @@ function renderCtxPopover(): void {
   ctxPopover.append(pctRow, costRow, compact);
 }
 
-function renderSteps(): void {
-  stepsHost.innerHTML = '';
-  if (state.steps.size === 0) return;
+function renderLiveSteps(): void {
+  if (state.liveSteps.size === 0) {
+    liveStepsHost?.remove();
+    liveStepsHost = null;
+    return;
+  }
+  const host = ensureLiveStepsHost();
+  host.innerHTML = '';
+  host.classList.toggle('collapsed', !state.liveStepsOpen);
 
   const toggle = el(
     'button',
     'steps-toggle text-btn muted',
-    state.stepsOpen ? 'Hide steps' : 'Show steps',
+    state.liveStepsOpen
+      ? summarizeSteps([...state.liveSteps.values()]) || 'Hide steps'
+      : summarizeSteps([...state.liveSteps.values()]) || 'Show steps',
   ) as HTMLButtonElement;
   toggle.type = 'button';
   toggle.addEventListener('click', () => {
-    state.stepsOpen = !state.stepsOpen;
-    stepsHost.classList.toggle('collapsed', !state.stepsOpen);
-    toggle.textContent = state.stepsOpen ? 'Hide steps' : 'Show steps';
+    state.liveStepsOpen = !state.liveStepsOpen;
+    renderLiveSteps();
   });
-  stepsHost.classList.toggle('collapsed', !state.stepsOpen);
-  stepsHost.appendChild(toggle);
+  host.appendChild(toggle);
+
+  if (!state.liveStepsOpen) {
+    return;
+  }
 
   const body = el('div', 'step-body');
-  for (const step of state.steps.values()) {
-    if (step.path && !step.command) {
-      body.appendChild(renderEditCard(step));
-    } else {
-      body.appendChild(renderToolCard(step));
-    }
+  for (const step of state.liveSteps.values()) {
+    body.appendChild(renderStepCard(step));
   }
-  stepsHost.appendChild(body);
+  host.appendChild(body);
+}
+
+function buildCollapsedSteps(steps: StepSummary[]): HTMLDivElement {
+  const host = el('div', 'turn-steps collapsed-history') as HTMLDivElement;
+  let open = false;
+  const summaryText = summarizeSteps(steps) || `${steps.length} steps`;
+  const toggle = el('button', 'steps-toggle text-btn muted', summaryText) as HTMLButtonElement;
+  toggle.type = 'button';
+  const body = el('div', 'step-body');
+  body.hidden = true;
+  for (const step of steps) {
+    body.appendChild(renderStepCard({ ...step, open: false }));
+  }
+  toggle.addEventListener('click', () => {
+    open = !open;
+    body.hidden = !open;
+    host.classList.toggle('open', open);
+  });
+  host.append(toggle, body);
+  return host;
+}
+
+function renderStepCard(step: StepState): HTMLElement {
+  const kind: StepKind = step.kind ?? classifyStepKind(step);
+  if (kind === 'edit') {
+    return renderEditCard(step);
+  }
+  if (kind === 'read') {
+    return renderReadCard(step);
+  }
+  return renderToolCard(step);
 }
 
 function renderToolCard(step: StepState): HTMLElement {
@@ -653,10 +743,18 @@ function renderToolCard(step: StepState): HTMLElement {
     deny.type = 'button';
     allow.addEventListener('click', (e) => {
       e.stopPropagation();
+      // Optimistic in-place update — remove Allow? immediately.
+      step.status = 'running';
+      upsertStep(state.liveSteps, step);
+      renderLiveSteps();
       post({ type: 'tool:approve', callId: step.callId, decision: 'allow' });
     });
     deny.addEventListener('click', (e) => {
       e.stopPropagation();
+      step.status = 'done';
+      step.label = `Denied · ${step.command || step.path || step.label}`;
+      upsertStep(state.liveSteps, step);
+      renderLiveSteps();
       post({ type: 'tool:approve', callId: step.callId, decision: 'deny' });
     });
     actionsRow.append(allow, deny);
@@ -680,15 +778,45 @@ function renderToolCard(step: StepState): HTMLElement {
   return card;
 }
 
+function renderReadCard(step: StepState): HTMLElement {
+  const card = el('div', `read-card ${step.status}`);
+  const summary = el('button', 'read-summary') as HTMLButtonElement;
+  summary.type = 'button';
+  summary.appendChild(el('span', 'status-dot muted-dot'));
+  summary.appendChild(el('span', 'read-icon', '◎'));
+  summary.appendChild(
+    el('span', 'file', `Read ${basename(step.path || step.label)}`),
+  );
+  summary.addEventListener('click', () => {
+    step.open = !step.open;
+    card.classList.toggle('open', !!step.open);
+  });
+  const preview = el('div', 'preview', step.path || step.label);
+  card.append(summary, preview);
+  if (step.open) card.classList.add('open');
+  return card;
+}
+
 function renderEditCard(step: StepState): HTMLElement {
   const card = el('div', `edit-card ${step.status}`);
   const summary = el('button', 'edit-summary') as HTMLButtonElement;
   summary.type = 'button';
   summary.appendChild(el('span', 'status-dot'));
-  summary.appendChild(el('span', 'file', basename(step.path || step.label)));
-  const stats = el('span', 'stats');
-  stats.innerHTML = `<span class="add">+?</span> <span class="del">-?</span>`;
-  summary.appendChild(stats);
+  summary.appendChild(el('span', 'file', `Edit ${basename(step.path || step.label)}`));
+  const add = step.diffCounts?.additions;
+  const del = step.diffCounts?.deletions;
+  // Never render +? / -? placeholders — omit counters unless known.
+  if (typeof add === 'number' || typeof del === 'number') {
+    const stats = el('span', 'stats');
+    if (typeof add === 'number') {
+      stats.appendChild(el('span', 'add', `+${add}`));
+    }
+    if (typeof del === 'number') {
+      if (stats.childElementCount) stats.appendChild(document.createTextNode(' '));
+      stats.appendChild(el('span', 'del', `-${del}`));
+    }
+    summary.appendChild(stats);
+  }
   summary.addEventListener('click', () => {
     step.open = !step.open;
     card.classList.toggle('open', !!step.open);
@@ -946,16 +1074,22 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       scheduleMarkdown();
       break;
     case 'step:update': {
-      const prev = state.steps.get(msg.callId);
-      state.steps.set(msg.callId, {
+      if (msg.turnId && msg.turnId !== state.liveTurnId) {
+        state.liveTurnId = msg.turnId;
+      }
+      const prev = state.liveSteps.get(msg.callId);
+      upsertStep(state.liveSteps, {
         callId: msg.callId,
         status: msg.status,
         label: msg.label || prev?.label || 'Tool',
-        command: msg.command || prev?.command,
-        path: msg.path || prev?.path,
-        open: prev?.open,
+        command: msg.command ?? prev?.command,
+        path: msg.path ?? prev?.path,
+        kind: msg.kind ?? prev?.kind,
+        diffCounts: msg.diffCounts ?? prev?.diffCounts,
       });
-      renderSteps();
+      const updated = state.liveSteps.get(msg.callId);
+      if (updated && prev?.open) updated.open = prev.open;
+      renderLiveSteps();
       break;
     }
     case 'turn:state':
@@ -972,9 +1106,12 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       }
       renderChrome();
       renderCtxRing();
-      if (msg.status === 'idle' && state.streamPlain) {
-        paintStream(false);
-        finalizeStreamBadge();
+      if (msg.status === 'idle') {
+        if (state.streamPlain) {
+          paintStream(false);
+          finalizeStreamBadge();
+        }
+        collapseLiveStepsIntoHistory();
       }
       break;
     case 'review:files':

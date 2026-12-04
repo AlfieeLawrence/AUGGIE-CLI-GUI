@@ -6,6 +6,7 @@ import {
   normalizeRel,
   shouldIgnore,
   type ReviewTrackerFs,
+  type TrackedChange,
 } from './reviewTracker';
 import type { ReviewFile, ReviewFileStatus } from './types';
 
@@ -27,6 +28,8 @@ const IGNORE_GLOBS = [
   '**/dist/**',
   '**/.git/**',
 ];
+
+const MAX_BASELINE_BYTES = 2 * 1024 * 1024;
 
 const nodeFs: ReviewTrackerFs = {
   exists: (abs) => fs.existsSync(abs),
@@ -57,6 +60,13 @@ export class WorkspaceReview {
   private tracking = false;
   private readonly tracker: ReviewTracker;
   private onChange: ((files: ReviewFile[]) => void) | undefined;
+  /**
+   * Working-tree content for paths that were dirty/untracked at turn start.
+   * Missing key + present in preTurnDirty ⇒ unreadable (binary/too large/deleted).
+   */
+  private readonly preTurnBaseline = new Map<string, string>();
+  /** Paths dirty/untracked at turn start — never fall back to `git show HEAD:` for these. */
+  private readonly preTurnDirty = new Set<string>();
 
   constructor(workspaceRoot: string, fsImpl: ReviewTrackerFs = nodeFs) {
     this.workspaceRoot = workspaceRoot;
@@ -67,9 +77,16 @@ export class WorkspaceReview {
     this.onChange = handler;
   }
 
-  startTurn(): void {
+  /**
+   * Begin tracking for a turn. Captures an in-memory baseline of already-dirty
+   * working-tree files so Undo restores pre-turn content, not HEAD.
+   */
+  async startTurn(): Promise<void> {
     // Keep pending Keep/Undo items across turns — only clear via keep()/undo().
     this.tracking = true;
+    this.preTurnBaseline.clear();
+    this.preTurnDirty.clear();
+    await this.capturePreTurnBaseline();
     this.ensureWatcher();
     this.emit();
   }
@@ -80,29 +97,28 @@ export class WorkspaceReview {
     this.emit();
   }
 
-  /** Snapshot current pending files (for per-thread restore). */
+  /** UI dock list (path + status + line counts). */
   snapshot(): ReviewFile[] {
     return this.listPending();
   }
 
-  /** Replace pending set from a prior thread snapshot (best-effort restore). */
-  restoreSnapshot(files: ReviewFile[]): void {
+  /**
+   * Full in-memory pending map for the active thread.
+   * Never written to workspaceState/disk — VS Code reload auto-keeps edits.
+   */
+  exportSnapshots(): Map<string, TrackedChange> {
+    return this.tracker.exportSnapshots();
+  }
+
+  /** Swap tracker to another thread's in-memory snapshots (or empty). */
+  importSnapshots(snapshots: Map<string, TrackedChange> | undefined): void {
+    this.tracker.importSnapshots(snapshots);
+    this.emit();
+  }
+
+  /** Drop all pending (Keep-all) without touching files — used on host dispose. */
+  clearPending(): void {
     this.tracker.clear();
-    for (const file of files) {
-      const abs = path.join(this.workspaceRoot, file.path);
-      let after: string | null = null;
-      if (file.status !== 'deleted') {
-        try {
-          after = fs.readFileSync(abs, 'utf8');
-        } catch {
-          after = null;
-        }
-      }
-      this.tracker.applyEvent(file.path, file.status, {
-        beforeHint: null,
-        afterContent: after,
-      });
-    }
     this.emit();
   }
 
@@ -176,6 +192,59 @@ export class WorkspaceReview {
     this.watcher?.dispose();
     this.watcher = undefined;
     this.tracker.clear();
+    this.preTurnBaseline.clear();
+    this.preTurnDirty.clear();
+  }
+
+  private async capturePreTurnBaseline(): Promise<void> {
+    const dirtyPaths = await gitPorcelainDirtyPaths(this.workspaceRoot);
+    for (const raw of dirtyPaths) {
+      const key = normalizeRel(raw);
+      if (!key || key.startsWith('..') || shouldIgnore(key)) {
+        continue;
+      }
+      this.preTurnDirty.add(key);
+      const abs = path.join(this.workspaceRoot, key);
+      const content = this.readWorkingTreeText(abs);
+      if (content != null) {
+        this.preTurnBaseline.set(key, content);
+      }
+    }
+  }
+
+  /**
+   * Prefer unsaved editor buffers; otherwise disk. Skip binaries and files > 2 MB.
+   */
+  private readWorkingTreeText(abs: string): string | null {
+    try {
+      const resolved = path.resolve(abs);
+      for (const doc of vscode.workspace.textDocuments) {
+        if (doc.uri.scheme !== 'file') {
+          continue;
+        }
+        if (path.resolve(doc.uri.fsPath) !== resolved) {
+          continue;
+        }
+        if (doc.isDirty) {
+          return doc.getText();
+        }
+        break;
+      }
+      if (!fs.existsSync(abs)) {
+        return null;
+      }
+      const st = fs.statSync(abs);
+      if (!st.isFile() || st.size > MAX_BASELINE_BYTES) {
+        return null;
+      }
+      const buf = fs.readFileSync(abs);
+      if (buf.indexOf(0) !== -1) {
+        return null;
+      }
+      return buf.toString('utf8');
+    } catch {
+      return null;
+    }
   }
 
   private ensureWatcher(): void {
@@ -201,22 +270,14 @@ export class WorkspaceReview {
     const abs = path.join(this.workspaceRoot, key);
     const existing = this.tracker.get(key);
 
-    // Always try git HEAD for a real before-image so edits don't show as +N / -0 rewrites.
-    let beforeHint: string | null | undefined;
-    if (existing?.before == null && !existing?.createdThisTurn) {
-      beforeHint = await gitShow(this.workspaceRoot, key);
-    }
+    const beforeHint = await this.resolveBeforeHint(key, existing);
 
     let afterContent: string | null = null;
     if (status !== 'deleted') {
-      try {
-        afterContent = fs.readFileSync(abs, 'utf8');
-      } catch {
-        afterContent = null;
-      }
+      afterContent = this.readWorkingTreeText(abs);
     }
 
-    // If git knew the file, an "added" watcher event is really a modify/replace.
+    // If we already have a baseline, an "added" watcher event is really a modify/replace.
     let effectiveStatus = status;
     if (status === 'added' && beforeHint != null) {
       effectiveStatus = 'modified';
@@ -224,6 +285,31 @@ export class WorkspaceReview {
 
     this.tracker.applyEvent(key, effectiveStatus, { beforeHint, afterContent });
     this.emit();
+  }
+
+  /**
+   * Baseline priority:
+   * 1) existing pending before (until Keep/Undo)
+   * 2) pre-turn dirty working-tree snapshot
+   * 3) git HEAD — only when the file was clean at turn start
+   * 4) null — agent-created file
+   */
+  private async resolveBeforeHint(
+    key: string,
+    existing: ReturnType<ReviewTracker['get']>,
+  ): Promise<string | null | undefined> {
+    if (existing?.before != null) {
+      // Keep existing baseline — applyEvent will reuse it; no hint needed.
+      return undefined;
+    }
+    if (existing?.createdThisTurn) {
+      return null;
+    }
+    if (this.preTurnDirty.has(key)) {
+      // Dirty/untracked at turn start — never fall back to HEAD.
+      return this.preTurnBaseline.has(key) ? this.preTurnBaseline.get(key)! : null;
+    }
+    return await gitShow(this.workspaceRoot, key);
   }
 
   private emit(): void {
@@ -241,6 +327,81 @@ export class ReviewContentProvider implements vscode.TextDocumentContentProvider
 
 function escapeGlob(value: string): string {
   return value.replace(/[\\*{}\[\]?]/g, '\\$&');
+}
+
+/** Paths that are modified, staged, or untracked (respects .gitignore via porcelain). */
+async function gitPorcelainDirtyPaths(cwd: string): Promise<string[]> {
+  const { spawn } = await import('child_process');
+  return await new Promise<string[]>((resolve) => {
+    const child = spawn('git', ['status', '--porcelain', '-z'], {
+      cwd,
+      windowsHide: true,
+    });
+    const chunks: Buffer[] = [];
+    child.stdout?.on('data', (d: Buffer) => chunks.push(d));
+    child.on('close', (code) => {
+      if (code !== 0) {
+        resolve([]);
+        return;
+      }
+      resolve(parsePorcelainZ(Buffer.concat(chunks)));
+    });
+    child.on('error', () => resolve([]));
+  });
+}
+
+/**
+ * Parse `git status --porcelain -z` into current working-tree paths.
+ * Rename/copy entries yield the destination path (and the source as dirty too).
+ */
+export function parsePorcelainZ(buf: Buffer): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < buf.length) {
+    if (i + 2 > buf.length) {
+      break;
+    }
+    const x = String.fromCharCode(buf[i]);
+    const y = String.fromCharCode(buf[i + 1]);
+    i += 2;
+    // Optional rename/copy score digits (e.g. R100)
+    while (i < buf.length && buf[i] >= 0x30 && buf[i] <= 0x39) {
+      i++;
+    }
+    if (i < buf.length && buf[i] === 0x20) {
+      i++;
+    }
+    const path1Start = i;
+    while (i < buf.length && buf[i] !== 0) {
+      i++;
+    }
+    const path1 = buf.slice(path1Start, i).toString('utf8');
+    if (i < buf.length && buf[i] === 0) {
+      i++;
+    }
+    const isRenameOrCopy = x === 'R' || x === 'C' || y === 'R' || y === 'C';
+    let path2: string | undefined;
+    if (isRenameOrCopy) {
+      const path2Start = i;
+      while (i < buf.length && buf[i] !== 0) {
+        i++;
+      }
+      path2 = buf.slice(path2Start, i).toString('utf8');
+      if (i < buf.length && buf[i] === 0) {
+        i++;
+      }
+    }
+    if (x === '!' && y === '!') {
+      continue; // ignored
+    }
+    if (path1) {
+      out.push(path1.replace(/\\/g, '/'));
+    }
+    if (path2) {
+      out.push(path2.replace(/\\/g, '/'));
+    }
+  }
+  return out;
 }
 
 async function gitShow(cwd: string, relPath: string): Promise<string | null> {

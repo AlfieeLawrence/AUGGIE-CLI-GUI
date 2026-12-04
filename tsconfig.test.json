@@ -3,6 +3,9 @@
   "include": [
     "src/reviewTracker.ts",
     "src/reviewTracker.test.ts",
+    "src/reviewIsolation.test.ts",
+    "src/stepSummary.ts",
+    "src/stepSummary.test.ts",
     "src/configOptions.ts",
     "src/configOptions.test.ts",
     "src/sessionFiles.ts",
