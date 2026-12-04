@@ -265,18 +265,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       thread: this.toThreadSummary(draft),
       freshContext: false,
     });
-    this.postTurnState('idle');
     void vscode.window.setStatusBarMessage(
       created ? 'Auggie: New chat' : 'Auggie: Draft tab',
       2500,
     );
 
-    // Warm ACP / catalog without creating a new session for an unused blank tab.
+    // New / focused draft tab always adopts Settings default model + effort.
     try {
       await this.ensureStarted();
-      if (this.ready) {
-        await this.refreshModels({ applyDefaults: true });
-      }
+      await this.refreshModels({ applyDefaults: true });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.post({
@@ -285,6 +282,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         recoverable: true,
       });
     }
+    this.postTurnState('idle');
   }
 
   async reloadSession(): Promise<void> {
@@ -1198,6 +1196,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         defaultModelId: this.activeModel || this.catalog.defaultModelId,
         thinkingEffort: this.activeEffort,
         permissionPreset: this.permissionPreset,
+        applyDefaults: Boolean(opts?.applyDefaults),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1211,6 +1210,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         models: [],
         defaultModelId: undefined,
         permissionPreset: this.permissionPreset,
+        applyDefaults: Boolean(opts?.applyDefaults),
       });
     }
   }

@@ -600,7 +600,8 @@ function scheduleMarkdown(): void {
 }
 
 function renderModelOptions(): void {
-  const previous = modelSelect.value || state.manualModel || state.activeModel;
+  // Prefer explicit state (defaults / user pick) — never the stale DOM value from a prior tab.
+  const previous = state.manualModel || state.activeModel || state.defaultModelId || '';
   modelSelect.innerHTML = '';
   if (!state.models.length) {
     const opt = el('option', '', 'Loading models…') as HTMLOptionElement;
@@ -619,8 +620,10 @@ function renderModelOptions(): void {
   }
   const preferred =
     (previous && state.models.some((m) => m.id === previous) && previous) ||
+    (state.defaultModelId &&
+      state.models.some((m) => m.id === state.defaultModelId) &&
+      state.defaultModelId) ||
     (state.activeModel && state.models.some((m) => m.id === state.activeModel) && state.activeModel) ||
-    state.defaultModelId ||
     state.models[0]?.id ||
     '';
   modelSelect.value = preferred;
@@ -1653,14 +1656,22 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     case 'models:catalog':
       state.models = msg.models;
       state.defaultModelId = msg.defaultModelId;
-      if (msg.thinkingEffort != null) state.thinkingEffort = msg.thinkingEffort;
-      if (msg.defaultModelId) {
-        state.activeModel = msg.defaultModelId;
-        state.manualModel = msg.defaultModelId;
-      }
       if (msg.permissionPreset) {
         state.permissionPreset = msg.permissionPreset;
         permSelect.value = msg.permissionPreset;
+      }
+      if (msg.applyDefaults) {
+        // New tab / Settings default change — shift composer picks to saved defaults.
+        if (msg.defaultModelId) {
+          state.activeModel = msg.defaultModelId;
+          state.manualModel = msg.defaultModelId;
+        }
+        if (msg.thinkingEffort != null) {
+          state.thinkingEffort = msg.thinkingEffort;
+          state.activeEffort = msg.thinkingEffort;
+        }
+      } else if (msg.defaultModelId) {
+        state.activeModel = msg.defaultModelId;
       }
       renderModelOptions();
       if (state.settingsOpen) renderSettingsPanel();

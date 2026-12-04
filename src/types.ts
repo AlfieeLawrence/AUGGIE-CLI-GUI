@@ -281,6 +281,8 @@ export type HostToWebviewMessage =
       defaultModelId?: string;
       thinkingEffort?: ThinkingEffort;
       permissionPreset?: PermissionPreset;
+      /** When true, webview model/effort picks reset to these defaults (new tab / settings). */
+      applyDefaults?: boolean;
     }
   | {
       type: 'threads:list';
