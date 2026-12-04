@@ -9,7 +9,8 @@ We use **`Auggie.create()`** (local ACP agent over stdio), **not** the bare AI S
 | Streaming | `onSessionUpdate` → `agent_message_chunk` / tool updates | ✅ `acpTransport.ts` |
 | Turn cancel | `client.cancel()` | ✅ + process-tree Stop watchdog |
 | Tool approvals | `requestPermission` via `sdkPermissionBridge` patch | ✅ Allow/Deny in UI |
-| Mid-session model switch | Live `session/set_config_option` using advertised `model` / `thought_level` configIds; else respawn with pinned `--session <file>` under extension storage (never silent) | ✅ before-turn only |
+| Mid-session model switch | Live `session/set_config_option` using advertised `model` / `thought_level` configIds; else `--fork` the live ACP UUID (never silent) | ✅ before-turn only |
+| New Chat isolation | Spawn with **no** `--session`/`--fork`/`--continue`; bind the new ACP UUID to the UI thread. Never pass empty pin files (they made Auggie continue the workspace's last session) | ✅ |
 | Shell task terminals | Prefer ACP client `terminal/*` when advertised; else buffer `tool_call_update` output into a clickable Pseudoterminal | ✅ |
 | ACP diagnostics | VS Code Output Channel `Auggie ACP` (initialize / session/new / set_config_option / respawn) | ✅ |
 | Workspace tools / indexing | `allowIndexing`, `--enable-tool-search`, `--no-cloud` | ✅ |

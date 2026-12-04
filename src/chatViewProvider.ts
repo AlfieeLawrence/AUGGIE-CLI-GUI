@@ -10,7 +10,12 @@ import {
 } from './defaults';
 import { ModelCatalog } from './modelCatalog';
 import { PassthroughModelRouter, type ModelRouter } from './modelRouter';
-import { ensureSessionFile, sessionFileForThread } from './sessionFiles';
+import {
+  clearSessionFile,
+  ensureSessionDir,
+  resumeTargetForThread,
+  sessionFileForThread,
+} from './sessionFiles';
 import { SessionService } from './sessionService';
 import { TaskTerminalService } from './taskTerminal';
 import { ThreadStore } from './threadStore';
@@ -91,11 +96,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.activeEffort = resolveDefaultEffort(modelInfo, this.readConfiguredEffort());
   }
 
-  /** Durable `--session` file for a UI thread (created under storageUri). */
-  private pinSessionFile(threadId: string): string {
-    const file = ensureSessionFile(sessionFileForThread(this.context, threadId));
-    this.threads.bindNativeSession(threadId, file);
-    return file;
+  /**
+   * Optional file pin path for a UI thread (dir only — never create empty session files).
+   * Native resume uses the Auggie session UUID stored on the thread after the first turn.
+   */
+  private sessionPinPath(threadId: string): string {
+    return ensureSessionDir(sessionFileForThread(this.context, threadId));
   }
 
   private get extensionUri(): vscode.Uri {
@@ -132,8 +138,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   async newTask(): Promise<void> {
     const thread = this.threads.create('New chat');
     this.activeThreadId = thread.id;
-    const sessionFile = this.pinSessionFile(thread.id);
-    this.activeSessionId = sessionFile;
+    // Drop any stale pin file so we never hand Auggie an empty --session path.
+    clearSessionFile(this.sessionPinPath(thread.id));
+    this.activeSessionId = undefined;
     this.freshContext = false;
     this.lastRouteReason = undefined;
     this.pushThreads();
@@ -148,15 +155,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
       // Re-apply settings defaults on every New Chat.
       await this.refreshModels({ applyDefaults: true });
-      await this.transport.newSession(sessionFile);
-      // Prefer live config switch so New Chat keeps the chosen defaults without a full respawn.
+      // Truly new ACP conversation — no --session/--fork (prevents workspace history bleed).
+      await this.transport.newSession();
       if (this.activeModel) {
         await this.transport.setModelBeforeTurn(this.activeModel, this.activeEffort || undefined, {
           allowRespawn: false,
         });
       }
-      this.activeSessionId = this.transport.nativeSessionId ?? sessionFile;
-      this.threads.bindNativeSession(thread.id, this.activeSessionId);
+      this.activeSessionId = this.transport.nativeSessionId;
+      if (this.activeSessionId) {
+        this.threads.bindNativeSession(thread.id, this.activeSessionId);
+      }
       this.pushThreads();
       await this.refreshSessions();
       this.postTurnState('idle');
@@ -257,8 +266,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         const existing = this.threads.list()[0];
         this.activeThreadId = existing?.id ?? this.threads.create('New chat').id;
       }
-      // Always pin a durable session file for the active thread.
-      this.activeSessionId = this.pinSessionFile(this.activeThreadId);
+      const activeThread = this.threads.get(this.activeThreadId);
+      // Only resume a real native target (UUID or non-empty session file).
+      // Empty pin files caused Auggie to continue the workspace's last session.
+      const resumeTarget = resumeTargetForThread(activeThread?.nativeSessionId);
+      this.activeSessionId = resumeTarget;
 
       this.transport.setTerminalService(this.terminals);
       this.transport.setHandlers({
@@ -302,7 +314,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         },
         onReady: (sessionId) => {
           this.activeSessionId = sessionId ?? this.activeSessionId;
-          if (this.activeThreadId) {
+          if (this.activeThreadId && this.activeSessionId) {
             this.threads.bindNativeSession(this.activeThreadId, this.activeSessionId);
             this.pushThreads();
           }
@@ -318,11 +330,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         enableToolSearch,
         model: startupModel,
         thinking,
-        sessionId: this.activeSessionId,
+        sessionId: resumeTarget,
         permissionPreset: this.permissionPreset,
       });
       this.activeSessionId = this.transport.nativeSessionId ?? this.activeSessionId;
-      if (this.activeThreadId) {
+      if (this.activeThreadId && this.activeSessionId) {
         this.threads.bindNativeSession(this.activeThreadId, this.activeSessionId);
       }
       this.ready = true;
@@ -603,20 +615,31 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.pushThreads();
     }
 
-    const sessionFile = thread ? this.pinSessionFile(thread.id) : undefined;
-    const nativeId = sessionFile ?? thread?.nativeSessionId ?? (thread ? undefined : sessionId);
+    const nativeId =
+      resumeTargetForThread(thread?.nativeSessionId) ??
+      (thread ? undefined : resumeTargetForThread(sessionId) ?? (isLikelyNativeSession(sessionId) ? sessionId : undefined));
     if (nativeId) {
       try {
         await this.transport.setSessionBinding({ sessionId: nativeId });
         this.activeSessionId = this.transport.nativeSessionId ?? nativeId;
-        if (thread) {
+        if (thread && this.activeSessionId) {
           this.threads.bindNativeSession(thread.id, this.activeSessionId);
         }
       } catch {
         this.markFreshContext('Native session resume failed; started a fresh ACP session');
       }
     } else if (thread) {
-      this.markFreshContext('No pinned session file for this chat');
+      // UI-only history with no resumable native session — start a fresh ACP agent.
+      try {
+        await this.transport.newSession();
+        this.activeSessionId = this.transport.nativeSessionId;
+        if (this.activeSessionId) {
+          this.threads.bindNativeSession(thread.id, this.activeSessionId);
+        }
+        this.markFreshContext('No native session to resume; started a fresh ACP session');
+      } catch {
+        this.markFreshContext('No native session to resume for this chat');
+      }
     }
 
     if (thread) {
@@ -910,4 +933,15 @@ async function focusAuggieTerminal(): Promise<void> {
   const existing = vscode.window.terminals.find((t) => t.name === 'Auggie');
   const terminal = existing ?? vscode.window.createTerminal({ name: 'Auggie' });
   terminal.show(true);
+}
+
+function isLikelyNativeSession(value: string | undefined): boolean {
+  if (!value?.trim()) {
+    return false;
+  }
+  const v = value.trim();
+  if (v.startsWith('ui-')) {
+    return false;
+  }
+  return /[\\/]/.test(v) || /\.jsonl?$/i.test(v) || /^[0-9a-f-]{8,}$/i.test(v);
 }

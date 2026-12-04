@@ -125,7 +125,7 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
         protocolVersion: base.protocolVersion ?? PROTOCOL_VERSION,
         clientInfo: {
           name: 'auggie-local-chat',
-          version: '2.1.5',
+          version: '2.1.6',
         },
         clientCapabilities: caps,
       };

@@ -12,7 +12,7 @@ import {
   type SessionConfigOption,
 } from './configOptions';
 import { createAuggieWithPermissionHandler, getLastSessionConfigOptions, type PermissionRequest } from './sdkPermissionBridge';
-import { isSessionFilePath } from './sessionFiles';
+import { isSessionFilePath, isSessionUuid, sessionFileHasContent } from './sessionFiles';
 import type { TaskTerminalService } from './taskTerminal';
 import type { StepStatus } from './types';
 
@@ -97,13 +97,23 @@ export class AcpTransport {
   }
 
   get nativeSessionId(): string | undefined {
-    // Prefer the pinned session file path when set — durable across respawns.
-    if (isSessionFilePath(this.options?.sessionId)) {
-      return this.options?.sessionId;
+    // Prefer the live ACP UUID — empty pin files must never masquerade as a session.
+    if (this.runtimeAcpSessionId) {
+      return this.runtimeAcpSessionId;
     }
     const runtime = this.client as unknown as { sessionId?: string | null } | null;
     const id = runtime?.sessionId;
-    return id ? String(id) : this.options?.sessionId;
+    if (id) {
+      return String(id);
+    }
+    const pinned = this.options?.sessionId?.trim();
+    if (pinned && isSessionUuid(pinned)) {
+      return pinned;
+    }
+    if (pinned && isSessionFilePath(pinned) && sessionFileHasContent(pinned)) {
+      return pinned;
+    }
+    return undefined;
   }
 
   setHandlers(handlers: AcpTransportHandlers): void {
@@ -140,14 +150,20 @@ export class AcpTransport {
     });
   }
 
-  async newSession(sessionFile?: string): Promise<void> {
+  /**
+   * Start a brand-new Auggie conversation.
+   * Critical: do NOT pass --session / --fork / --continue. Empty pin files previously
+   * caused Auggie to fall back to the workspace's last session (history bleed).
+   */
+  async newSession(_sessionFile?: string): Promise<void> {
     await this.enqueueLifecycle(async () => {
       if (!this.options) {
         throw new Error('ACP transport has not been started.');
       }
+      this.runtimeAcpSessionId = undefined;
       this.options = {
         ...this.options,
-        sessionId: sessionFile,
+        sessionId: undefined,
         forkFrom: undefined,
       };
       await this.respawnUnlocked({ reason: 'newSession' });
@@ -320,7 +336,18 @@ export class AcpTransport {
   }
 
   private pinnedSessionRef(): string | undefined {
-    return nativeSessionRef(this.options?.sessionId) ?? nativeSessionRef(this.nativeSessionId);
+    // Resume/fork targets: runtime UUID first, then a non-empty session file / uuid pin.
+    if (this.runtimeAcpSessionId) {
+      return this.runtimeAcpSessionId;
+    }
+    const pinned = nativeSessionRef(this.options?.sessionId);
+    if (pinned && isSessionUuid(pinned)) {
+      return pinned;
+    }
+    if (pinned && isSessionFilePath(pinned) && sessionFileHasContent(pinned)) {
+      return pinned;
+    }
+    return nativeSessionRef(this.nativeSessionId);
   }
 
   private async respawnUnlocked(meta: {
