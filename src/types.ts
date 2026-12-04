@@ -115,6 +115,9 @@ export type WebviewToHostMessage =
       query: string;
     }
   | {
+      type: 'files:pick';
+    }
+  | {
       type: 'terminal:focus';
       callId?: string;
     }
@@ -164,6 +167,10 @@ export type HostToWebviewMessage =
     }
   | {
       type: 'files:results';
+      files: string[];
+    }
+  | {
+      type: 'files:picked';
       files: string[];
     }
   | {

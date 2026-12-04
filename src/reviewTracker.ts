@@ -159,6 +159,9 @@ export function normalizeRel(p: string): string {
 
 export function shouldIgnore(rel: string): boolean {
   const n = rel.replace(/\\/g, '/');
+  const base = n.includes('/') ? n.slice(n.lastIndexOf('/') + 1) : n;
+  // Office / Windows lock & owner files (e.g. .!96300!README.md, ~$doc.xlsx)
+  if (/^\.!.*!/.test(base) || /^~\$./.test(base) || base.startsWith('.~')) return true;
   if (n.includes('/.venv/') || n.startsWith('.venv/')) return true;
   if (n.includes('/site-packages/')) return true;
   if (n.includes('/__pycache__/')) return true;

@@ -68,14 +68,41 @@ export class WorkspaceReview {
   }
 
   startTurn(): void {
+    // Keep pending Keep/Undo items across turns — only clear via keep()/undo().
     this.tracking = true;
-    this.tracker.clear();
     this.ensureWatcher();
     this.emit();
   }
 
   endTurn(): void {
-    this.tracking = false;
+    // Stay tracking between turns so mid-chat file events still accumulate,
+    // but emit so the dock stays in sync after the agent finishes.
+    this.emit();
+  }
+
+  /** Snapshot current pending files (for per-thread restore). */
+  snapshot(): ReviewFile[] {
+    return this.listPending();
+  }
+
+  /** Replace pending set from a prior thread snapshot (best-effort restore). */
+  restoreSnapshot(files: ReviewFile[]): void {
+    this.tracker.clear();
+    for (const file of files) {
+      const abs = path.join(this.workspaceRoot, file.path);
+      let after: string | null = null;
+      if (file.status !== 'deleted') {
+        try {
+          after = fs.readFileSync(abs, 'utf8');
+        } catch {
+          after = null;
+        }
+      }
+      this.tracker.applyEvent(file.path, file.status, {
+        beforeHint: null,
+        afterContent: after,
+      });
+    }
     this.emit();
   }
 
@@ -174,8 +201,9 @@ export class WorkspaceReview {
     const abs = path.join(this.workspaceRoot, key);
     const existing = this.tracker.get(key);
 
+    // Always try git HEAD for a real before-image so edits don't show as +N / -0 rewrites.
     let beforeHint: string | null | undefined;
-    if (status !== 'added' && existing?.before == null && !existing?.createdThisTurn) {
+    if (existing?.before == null && !existing?.createdThisTurn) {
       beforeHint = await gitShow(this.workspaceRoot, key);
     }
 
@@ -188,7 +216,13 @@ export class WorkspaceReview {
       }
     }
 
-    this.tracker.applyEvent(key, status, { beforeHint, afterContent });
+    // If git knew the file, an "added" watcher event is really a modify/replace.
+    let effectiveStatus = status;
+    if (status === 'added' && beforeHint != null) {
+      effectiveStatus = 'modified';
+    }
+
+    this.tracker.applyEvent(key, effectiveStatus, { beforeHint, afterContent });
     this.emit();
   }
 

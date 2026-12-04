@@ -1,190 +1,86 @@
-# Auggie Local Chat V2 — Gemini Handoff
+# Auggie Local Chat V2 — Gemini Handoff (post v2.1.7+)
 
-**Audience:** Gemini (review + next-steps discussion with Alfie)  
-**Date:** 2026-12-03  
-**Current release:** [v2.1.1](https://github.com/AlfieeLawrence/AUGGIE-CLI-GUI/releases/tag/v2.1.1)  
-**Repo:** https://github.com/AlfieeLawrence/AUGGIE-CLI-GUI  
-**Local path:** `C:\Users\alfie\Local Documents\auggie-local-chat-v2`  
-*(Sibling of legacy `augment-codevscode extension` / v0.7.x — do not confuse the two.)*
-
-Earlier status doc: `GEMINI_REVIEW.md` (written at v2.0.6). This handoff supersedes it for current product state.
+**Repo:** [AlfieeLawrence/AUGGIE-CLI-GUI](https://github.com/AlfieeLawrence/AUGGIE-CLI-GUI)  
+**Package:** `auggie-local-chat` (VS Code extension)  
+**Latest intent:** keep V2 hard boundaries while polishing Cursor/Copilot-like UX and fixing session/resume + Change Tracker accuracy.
 
 ---
 
-## 1. Pitch
+## V2 hard boundaries (do not break)
 
-A **Cursor/Copilot-style VS Code sidebar** wrapping **Auggie CLI 1.x** via warm ACP (`@augmentcode/auggie-sdk`, `--no-cloud`). Extension owns UI + transport + Keep/Undo Change Tracker. Auggie owns sessions, indexing, rules/skills, MCP.
+1. Warm ACP via `@augmentcode/auggie-sdk` with CLI `--no-cloud`
+2. **No Cosmos**
+3. **No prompt assembly** (user text + `@file` refs only)
+4. **No history reinjection** into prompts (UI `threadStore` is display-only)
+5. **No `transcript.md`**
+6. **No MCP secret merging** / bespoke tool schemas
+
+Auggie owns sessions, indexing, rules, MCP. The extension owns UI + transport + Keep/Undo review.
 
 ---
 
-## 2. Hard boundaries (unchanged — non-negotiable)
+## Architecture map
 
-| Forbidden | Instead |
+| Area | Files |
 | --- | --- |
-| Cosmos / `--cloud-agent` | `--no-cloud` only |
-| Custom prompt assembly | User text + `@file` only |
-| History reinjection into prompts | UI thread store for *display*; native `--session` for agent memory (best-effort) |
-| Local `transcript.md` | Auggie native session storage |
-| MCP secret merging into VS Code storage | `~/.augment/settings.json` + Reload |
-| Bespoke DB/browser/PDF tools | Standard MCP servers |
+| Activate / status bar toggle | `src/extension.ts` |
+| Host ↔ webview | `src/chatViewProvider.ts`, `src/types.ts`, `webview/main.ts` |
+| ACP transport | `src/acpTransport.ts`, `src/sdkPermissionBridge.ts` |
+| Session isolation | `src/sessionFiles.ts`, resume via ACP `session/resume` / `session/load` |
+| Model/effort defaults | `src/defaults.ts`, `src/modelCatalog.ts`, `src/modelRouter.ts` |
+| Change Tracker | `src/workspaceReview.ts`, `src/reviewTracker.ts` |
+| Build | `esbuild.js`, `package.json` scripts `test` / `package` |
 
 ---
 
-## 3. Release trail (compressed)
+## Recent fixes (read before changing)
 
-| Version | What landed |
-| --- | --- |
-| 2.0.0–2.0.5 | Scaffold, SDK bundle, ACP closed fixes, New/Reload races |
-| **2.0.6** | Copilot chrome pass; UI history restore; soft resume no red banner |
-| **2.1.0** | Cursor-style feed + unified composer + Change Tracker dock + LICENSE + slim VSIX (~827 KB) |
-| **2.1.1** | History rename/delete via host dialogs; full-size resizable history/MCP panels; **effort** pill; clearer Manual/Auto labels |
+### Sessions (v2.1.6 → v2.1.7)
 
-Install latest VSIX → **Developer: Reload Window**.
+- **Bleed:** empty `--session *.jsonl` pins made Auggie continue the workspace’s last session while UI looked new.  
+  **Fix:** New Chat = no `--session`/`--fork`/`--continue`; bind real ACP UUID to the UI thread.
+- **Switch-back blank agent:** resume used process respawn + `session/new`, wiping agent memory (UI still showed history).  
+  **Fix:** in-process ACP `session/resume` (then `load`); never overwrite stored UUID on failed resume.
+- Model switch: prefer live `session/set_config_option` with value mapping; else `--fork` live UUID.
 
----
+### Change Tracker / UI polish (in flight for next ship)
 
-## 4. What the UI is now (v2.1.1)
-
-### Header
-- Truncated active chat title + optional muted **Fresh context** pill (soft native resume)
-- Icons: History, MCP, New, Reload
-- VS Code view-title New/Reload duplicates removed (single chrome)
-
-### History / MCP
-- Full-sidebar overlay panels that resize with the view
-- History: rename + delete (host `showInputBox` / modal confirm — webview `prompt`/`confirm` **do not work**)
-- Selecting a chat paints UI transcript immediately, then best-effort `--session` resume
-
-### Feed
-- Assistant: unboxed markdown on canvas
-- User: 1px-bordered card with copy / revert-to-input
-- Tools: collapsible `>_ command` cards; file edits as compact path cards
-- Long URLs / banners: `overflow-wrap: anywhere`
-
-### Composer (one card)
-- Auto-growing input: `Plan, Build, @ for context`
-- Pills:
-  - **Manual model** — user picks model (may ACP-respawn if live switch fails)
-  - **Auto (keep live)** — stay on current live session model; **no ACP respawn**
-  - **Effort** — `low | medium | high | max` (from model catalog `effortLevels` when present)
-- Context ring (hover/click → % / cost / Compact), `@` attach, circular Send/Stop
-
-### Change Tracker
-- Dock flush above composer when tracked files exist
-- Collapsed: `N Files (+X −Y)` + Undo All / Keep All
-- Expanded (~40vh): per-file Keep / Undo / open `vscode.diff`
-- Core logic in `src/reviewTracker.ts`; VS Code watcher wrapper in `src/workspaceReview.ts`
-- Unit tests: `npm test` (6/6) — create/edit/delete, undo, same-turn create→delete suppress, ignore rules
-
-### Packaging
-- `LICENSE` (MIT)
-- VSIX excludes `.ts` / `.map`; ships `dist/extension.js`, `dist/webview.js`, `webview/styles.css`, icon
+- Status bar **toggles** open/close (not open-only).
+- Review pending files **per UI thread** (don’t vanish on chat switch).
+- Don’t clear Keep/Undo set every turn; ignore Office lock files (`.!…!README.md`); prefer `git show HEAD:` before-image so edits don’t show as `+179 −0` rewrites.
+- After tool approve, keep **command/path** in the step row (not bare “Approved”).
+- Paperclip → native file picker; `@` keeps typeahead + context menu (Files / Terminals / Past Chats).
 
 ---
 
-## 5. Critical mental model (still true)
+## Known sharp edges for Gemini
 
-| Layer | Role |
-| --- | --- |
-| **UI thread store** (`threadStore` / `workspaceState`) | What History *shows* (messages + optional `nativeSessionId`) |
-| **Native Auggie session** (`--session`) | What the *agent* remembers — flaky on 1.x |
-| **Never** | Reinject UI history into the next prompt |
-
-**Fresh context** pill = UI history visible, agent ACP session started fresh.
-
----
-
-## 6. Live QA still owed (Alfie’s testing machine)
-
-From `ACCEPTANCE.md` — do **not** add offline mocks:
-
-- [ ] `npm run spike:session-resume` with quota  
-- [ ] Soft resume → Fresh context pill + UI history intact  
-- [ ] History rename / delete end-to-end  
-- [ ] Hard Stop during hung bash → idle ≤ ~3s  
-- [ ] Mid-session manual model switch  
-- [ ] Live ctx % / cost after turns  
-- [ ] Change Tracker Keep / Undo / Keep All / Undo All / diff  
-- [ ] Effort actually applied on turn (live config or respawn path)  
-- [ ] Remote-SSH / Dev Containers (`extensionKind: ["workspace"]`)
+1. **Native resume is still best-effort** on Auggie 1.x — UI history ≠ guaranteed agent memory if `session/resume`/`load` unsupported or UUID lost.
+2. **Asking the model to recite history** can paraphrase (“scan” vs “can”); chat panel is source of truth for exact text.
+3. **Change Tracker** is FS-watcher based; wholesale rewrites still look large; Office/temp noise must stay ignored.
+4. **Secondary Side Bar** docking: open/hide uses auxiliary bar + sidebar toggles — location-specific hide is imperfect in VS Code.
+5. Auto routing UI was removed until real Phase 2 lands in `modelRouter.ts` — don’t reintroduce prompt-stuffed Ask/Plan/Debug/Autopilot modes.
+6. Permissions = CLI `--permission` presets only (`assisted` / `strict`).
 
 ---
 
-## 7. Known product tensions (please advise)
+## Verify before release
 
-### A. Manual vs Auto is still thin
-Today Auto ≈ “keep current live model.” It is **not** a sophisticated cross-vendor router yet (`PassthroughModelRouter`).  
-**Question:** Keep this naming, rename further, or collapse to Model + Effort only until real Auto rules exist?
+```bash
+npm test
+npm run package   # vsce package --no-dependencies
+```
 
-### B. Soft resume honesty
-We show **Fresh context** but the chat transcript still looks continuous.  
-**Question:** Is that enough, or should sending the next message after soft resume require an explicit “Continue with fresh agent” affordance?
+Manual:
 
-### C. Effort UX
-Effort is a pill next to Mode/Model. Crowded on narrow sidebars.  
-**Question:** Prefer chips, a single “Model · effort” control, or settings-only default + per-turn override?
-
-### D. Change Tracker fidelity
-Pre-edit snapshots use git `HEAD` when the watcher fires after the write. Untracked new files / binary / ignored paths are handled, but line counts are best-effort LCS.  
-**Question:** Good enough for v2.1 daily use, or invest in stronger before-snapshots?
-
-### E. Scope creep risk
-1.x resume pain tempts rebuilding v0.7 harness pieces. Boundaries above must hold unless we write an explicit exception.
+1. New Chat → few turns → switch away → switch back → agent still knows first message.
+2. Status bar Auggie toggles panel closed when already open.
+3. Edit a tracked file mid-chat → switch chats → pending Change Tracker restores for that chat.
+4. Approve a bash tool → step row still shows the command.
+5. Paperclip opens file picker; `@` shows file search + context sections.
 
 ---
 
-## 8. Suggested next steps (discussion menu)
+## Product north star
 
-### P0 — Trust after install
-1. Alfie runs live `ACCEPTANCE.md` on quota machine; file concrete failures  
-2. Confirm rename/delete/effort/panel resize feel correct in 2.1.1  
-3. Re-run session-resume spike; document real 1.x behavior
-
-### P1 — Product clarity
-1. Decide Auto destiny (real router vs remove)  
-2. Soft-resume messaging / continue affordance  
-3. History polish (pin, search, export via `auggie --export`)
-
-### P2 — Depth
-1. Auto routing rules (still isolated in `modelRouter.ts` only)  
-2. Stronger Change Tracker snapshots  
-3. Slimmer composer density / keyboard parity with Cursor
-
-### Explicitly defer
-Cosmos, prompt assembly, history reinject, MCP secret vault, custom postgres/browser tools inside the extension.
-
----
-
-## 9. Code map for review
-
-| Concern | Files |
-| --- | --- |
-| Scope contract | `AGENTS.md`, `V2_REBUILD_PLAN.md` |
-| ACP / soft resume / live model | `src/acpTransport.ts` |
-| Host orchestration | `src/chatViewProvider.ts` |
-| UI history | `src/threadStore.ts` |
-| Router + Auto constraint | `src/modelRouter.ts` |
-| Change Tracker | `src/reviewTracker.ts`, `src/workspaceReview.ts`, `src/reviewTracker.test.ts` |
-| Webview UI | `webview/main.ts`, `webview/styles.css` |
-| Message contract | `src/types.ts` |
-| Manual QA | `ACCEPTANCE.md` |
-
----
-
-## 10. Prompts for Gemini
-
-1. Given Auto is still passthrough, should we simplify the composer to **Model + Effort** only until real Auto exists?  
-2. What’s the smallest honest UX for soft resume so users don’t think the agent still has the old context?  
-3. Which acceptance items are blockers before daily-driver use vs nice-to-have?  
-4. Any Change Tracker design you’d change before more UI polish?  
-5. Where is the line between “thin GUI wrapper” and “we’re rebuilding the agent again” for this repo?
-
----
-
-## 11. Bottom line
-
-**Shipped through 2.1.1:** Cursor-ish chrome, unified composer with Mode/Model/Effort, full history panel with working rename/delete, Change Tracker + tests, slim licensed VSIX, soft-resume honesty pill.  
-
-**Not done:** Proven native session restore, full live acceptance pass, real Auto routing, deeper history product.  
-
-**Ask of Gemini:** Critique 2.1.1 UX decisions (especially Manual/Auto/Effort and Fresh context), prioritize the P0–P2 menu, and flag any boundary violations or missing acceptance risks before the next increment.
+Cursor/Copilot-feel sidebar: honest composer (model · effort · Assisted/Strict), durable per-chat review, readable tool steps, one-click access (status bar / keybinding / editor title), without violating V2 boundaries.

@@ -713,9 +713,16 @@ button, select, textarea, input {
 }
 .ctx-popover .row strong { color: var(--vscode-foreground); font-weight: 600; }
 
+.composer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
 .send-btn {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   border: none;
   border-radius: 50%;
   background: var(--accent);
@@ -724,17 +731,33 @@ button, select, textarea, input {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  box-shadow: 0 1px 2px color-mix(in srgb, #000 18%, transparent);
 }
 .send-btn.stop { background: var(--danger); color: #fff; }
 .send-btn:disabled { opacity: 0.45; cursor: default; }
-.send-btn svg { width: 14px; height: 14px; fill: currentColor; }
+.send-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+
+#attach-btn svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.step-badge {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--muted);
+  text-transform: lowercase;
+}
 
 .suggest {
   position: absolute;
   left: 8px;
   right: 8px;
   bottom: calc(100% - 4px);
-  max-height: 160px;
+  max-height: 220px;
   overflow: auto;
   background: var(--vscode-editorSuggestWidget-background, var(--vscode-sideBar-background));
   border: 1px solid var(--border);
@@ -743,10 +766,41 @@ button, select, textarea, input {
   display: none;
 }
 .suggest.open { display: block; }
+.suggest-section + .suggest-section {
+  border-top: 1px solid var(--border);
+  margin-top: 2px;
+  padding-top: 2px;
+}
+.suggest-label {
+  padding: 6px 10px 2px;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.suggest-empty {
+  padding: 6px 10px 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
 .suggest-item {
-  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  padding: 7px 10px;
   font-size: 12px;
   cursor: pointer;
   overflow-wrap: anywhere;
 }
 .suggest-item:hover { background: var(--soft-2); }
+.suggest-text { flex: 1 1 auto; min-width: 0; }
+.suggest-hint {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 11px;
+}

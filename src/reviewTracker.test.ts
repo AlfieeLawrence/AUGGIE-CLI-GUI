@@ -39,6 +39,8 @@ test('shouldIgnore covers venv, caches, data files, and tmp', () => {
   assert.equal(shouldIgnore('db.duckdb'), true);
   assert.equal(shouldIgnore('notes.sqlite'), true);
   assert.equal(shouldIgnore('src/app.ts'), false);
+  assert.equal(shouldIgnore('.!96300!README.md'), true);
+  assert.equal(shouldIgnore('docs/.$foo.docx'), false);
 });
 
 test('create + edit + delete tracking with undo rollback', () => {

@@ -48,6 +48,8 @@ const ICONS = {
   plus: '<svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg>',
   reload: '<svg viewBox="0 0 16 16"><path d="M3 8a5 5 0 0 1 8.5-3.5M13 8a5 5 0 0 1-8.5 3.5"/><path d="M11.5 2.5V4.5H9.5M4.5 13.5V11.5H6.5"/></svg>',
   at: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M10.2 8v1.1a1.6 1.6 0 0 0 3.1-.6A5.3 5.3 0 1 1 8 2.7"/></svg>',
+  paperclip:
+    '<svg viewBox="0 0 16 16"><path d="M6.2 9.8 9.5 6.5a1.8 1.8 0 0 1 2.5 2.5l-4.2 4.2a3 3 0 0 1-4.2-4.2l5-5a2.2 2.2 0 0 1 3.1 3.1L7.2 11.6"/></svg>',
   send: '<svg viewBox="0 0 16 16"><path d="M3 8h9M8 3.5 12.5 8 8 12.5"/></svg>',
   stop: '<svg viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1.2"/></svg>',
   copy: '<svg viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="7" height="7" rx="1"/><path d="M3.5 10.5V3.5h7"/></svg>',
@@ -262,13 +264,10 @@ ctxBtn.addEventListener('click', (e) => {
   state.ctxOpen = !state.ctxOpen;
   renderCtxPopover();
 });
-const attachBtn = iconBtn('Attach file (@)', ICONS.at);
+const attachBtn = iconBtn('Attach files', ICONS.paperclip);
+attachBtn.id = 'attach-btn';
 attachBtn.addEventListener('click', () => {
-  const v = textarea.value;
-  textarea.value = v && !v.endsWith(' ') && !v.endsWith('\n') ? `${v} @` : `${v}@`;
-  textarea.focus();
-  autosize();
-  post({ type: 'files:search', query: '' });
+  post({ type: 'files:pick' });
 });
 const sendBtn = el('button', 'send-btn') as HTMLButtonElement;
 sendBtn.type = 'button';
@@ -276,7 +275,9 @@ sendBtn.title = 'Send';
 sendBtn.innerHTML = ICONS.send;
 sendBtn.addEventListener('click', onSendOrStop);
 
-footer.append(modelEffort, permSelect, spacer, ctxBtn, attachBtn, sendBtn);
+const actionCluster = el('div', 'composer-actions');
+actionCluster.append(ctxBtn, attachBtn, sendBtn);
+footer.append(modelEffort, permSelect, spacer, actionCluster);
 
 const ctxPopover = el('div', 'ctx-popover');
 ctxPopover.id = 'ctx-popover';
@@ -638,7 +639,12 @@ function renderToolCard(step: StepState): HTMLElement {
   summary.type = 'button';
   summary.appendChild(el('span', 'status-dot'));
   summary.appendChild(el('span', 'prompt', '>_'));
-  summary.appendChild(el('span', 'cmd', step.command || step.label));
+  const headline =
+    step.command ||
+    (step.path ? basename(step.path) : '') ||
+    step.label ||
+    'Tool';
+  summary.appendChild(el('span', 'cmd', headline));
   if (step.status === 'pending_approval') {
     const actionsRow = el('div', 'step-actions');
     const allow = el('button', 'text-btn', 'Allow') as HTMLButtonElement;
@@ -655,6 +661,8 @@ function renderToolCard(step: StepState): HTMLElement {
     });
     actionsRow.append(allow, deny);
     summary.appendChild(actionsRow);
+  } else if (step.status === 'running' || step.status === 'done') {
+    summary.appendChild(el('span', 'step-badge', step.status === 'done' ? 'done' : 'running'));
   }
   summary.addEventListener('click', () => {
     step.open = !step.open;
@@ -663,7 +671,10 @@ function renderToolCard(step: StepState): HTMLElement {
       post({ type: 'terminal:focus', callId: step.callId });
     }
   });
-  const preview = el('div', 'preview', step.label !== step.command ? step.label : step.command || '');
+  const previewBits = [step.command, step.path, step.label].filter(
+    (v, i, arr) => Boolean(v) && arr.indexOf(v) === i,
+  );
+  const preview = el('div', 'preview', previewBits.join('\n') || headline);
   card.append(summary, preview);
   if (step.open) card.classList.add('open');
   return card;
@@ -876,25 +887,90 @@ function closeSuggest(): void {
   suggest.innerHTML = '';
 }
 
+function insertAtMention(token: string): void {
+  const value = textarea.value;
+  const at = value.lastIndexOf('@');
+  const prefix = at >= 0 ? value.slice(0, at) : value.endsWith(' ') || !value ? value : `${value} `;
+  textarea.value = `${prefix}@${token} `;
+  autosize();
+  closeSuggest();
+  textarea.focus();
+}
+
+function insertPickedFiles(files: string[]): void {
+  if (!files.length) return;
+  const chunk = files.map((f) => `@${f}`).join(' ');
+  const v = textarea.value;
+  textarea.value = v && !/\s$/.test(v) ? `${v} ${chunk} ` : `${v}${chunk} `;
+  autosize();
+  closeSuggest();
+  textarea.focus();
+}
+
 function renderSuggest(files: string[]): void {
   suggest.innerHTML = '';
-  if (!files.length) {
-    closeSuggest();
-    return;
-  }
   suggest.classList.add('open');
-  for (const file of files.slice(0, 20)) {
-    const item = el('div', 'suggest-item', file);
-    item.addEventListener('click', () => {
-      const value = textarea.value;
-      const at = value.lastIndexOf('@');
-      if (at >= 0) textarea.value = `${value.slice(0, at)}@${file} `;
-      closeSuggest();
-      autosize();
-      textarea.focus();
-    });
-    suggest.appendChild(item);
+
+  const recent = el('div', 'suggest-section');
+  recent.appendChild(el('div', 'suggest-label', 'Files'));
+  if (!files.length) {
+    recent.appendChild(el('div', 'suggest-empty', 'Type to search workspace files'));
   }
+  for (const file of files.slice(0, 12)) {
+    const item = el('button', 'suggest-item') as HTMLButtonElement;
+    item.type = 'button';
+    item.appendChild(el('span', 'suggest-text', file));
+    item.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      insertAtMention(file);
+    });
+    recent.appendChild(item);
+  }
+  suggest.appendChild(recent);
+
+  const cats = el('div', 'suggest-section');
+  cats.appendChild(el('div', 'suggest-label', 'Add context'));
+  const options: Array<{ label: string; action: () => void; hint?: string }> = [
+    {
+      label: 'Files & Folders',
+      hint: 'Open file picker',
+      action: () => {
+        closeSuggest();
+        post({ type: 'files:pick' });
+      },
+    },
+    {
+      label: 'Terminals',
+      hint: 'Focus Auggie terminal',
+      action: () => {
+        closeSuggest();
+        post({ type: 'terminal:focus' });
+      },
+    },
+    {
+      label: 'Past Chats',
+      hint: 'Open chat history',
+      action: () => {
+        closeSuggest();
+        state.historyOpen = true;
+        state.mcpOpen = false;
+        renderPanels();
+        post({ type: 'session:action', op: 'list' });
+      },
+    },
+  ];
+  for (const opt of options) {
+    const item = el('button', 'suggest-item') as HTMLButtonElement;
+    item.type = 'button';
+    item.appendChild(el('span', 'suggest-text', opt.label));
+    if (opt.hint) item.appendChild(el('span', 'suggest-hint', opt.hint));
+    item.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      opt.action();
+    });
+    cats.appendChild(item);
+  }
+  suggest.appendChild(cats);
 }
 
 window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) => {
@@ -911,17 +987,19 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       paintStream(true);
       scheduleMarkdown();
       break;
-    case 'step:update':
+    case 'step:update': {
+      const prev = state.steps.get(msg.callId);
       state.steps.set(msg.callId, {
         callId: msg.callId,
         status: msg.status,
-        label: msg.label,
-        command: msg.command,
-        path: msg.path,
-        open: state.steps.get(msg.callId)?.open,
+        label: msg.label || prev?.label || 'Tool',
+        command: msg.command || prev?.command,
+        path: msg.path || prev?.path,
+        open: prev?.open,
       });
       renderSteps();
       break;
+    }
     case 'turn:state':
       state.running = msg.status === 'running';
       state.activeModel = msg.activeModel;
@@ -996,6 +1074,9 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     case 'files:results':
       renderSuggest(msg.files);
+      break;
+    case 'files:picked':
+      insertPickedFiles(msg.files);
       break;
     case 'error:banner':
       showBanner(msg.message);

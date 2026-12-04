@@ -70,6 +70,9 @@ interface PendingPermission {
   resolve: (optionId: string | null) => void;
   allowId?: string;
   denyId?: string;
+  label?: string;
+  command?: string;
+  path?: string;
 }
 
 /** Virtual Auto picker ids — never pass these to ACP `--model` (closes the session). */
@@ -655,10 +658,14 @@ export class AcpTransport {
     this.pendingPermissions.delete(callId);
     const optionId = decision === 'allow' ? pending.allowId : pending.denyId;
     pending.resolve(optionId ?? null);
+    const detail = pending.command || pending.path || pending.label || 'Tool';
     this.handlers?.onStep({
       callId,
       status: decision === 'allow' ? 'running' : 'done',
-      label: decision === 'allow' ? 'Approved' : 'Denied',
+      // Keep the real command/path visible — "Approved" alone is useless in the step list.
+      label: decision === 'allow' ? detail : `Denied · ${detail}`,
+      command: pending.command,
+      path: pending.path,
     });
   }
 
@@ -855,6 +862,9 @@ export class AcpTransport {
         resolve,
         allowId: allow?.optionId,
         denyId: deny?.optionId,
+        label,
+        command: command || undefined,
+        path: filePath,
       });
     });
 

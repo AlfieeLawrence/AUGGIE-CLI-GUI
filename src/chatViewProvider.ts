@@ -29,10 +29,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = 'auggieChat.sidebarView';
 
   private view?: vscode.WebviewView;
+  private viewVisible = false;
   private transport = new AcpTransport();
   private readonly terminals = new TaskTerminalService();
   private sessions?: SessionService;
   private review?: WorkspaceReview;
+  /** Pending Keep/Undo files keyed by UI thread id. */
+  private readonly reviewByThread = new Map<string, import('./types').ReviewFile[]>();
   private readonly catalog = new ModelCatalog();
   private readonly threads: ThreadStore;
   private router: ModelRouter;
@@ -108,12 +111,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return this.context.extensionUri;
   }
 
+  isViewVisible(): boolean {
+    return this.viewVisible;
+  }
+
+  async hideView(): Promise<void> {
+    // Custom webview views have no hide API — toggle the side bar that hosts them.
+    await vscode.commands.executeCommand('workbench.action.closeAuxiliaryBar');
+    if (this.viewVisible) {
+      await vscode.commands.executeCommand('workbench.action.toggleSidebarVisibility');
+    }
+  }
+
   resolveWebviewView(
     webviewView: vscode.WebviewView,
     _context: vscode.WebviewViewResolveContext,
     _token: vscode.CancellationToken,
   ): void {
     this.view = webviewView;
+    this.viewVisible = webviewView.visible;
+    webviewView.onDidChangeVisibility(() => {
+      this.viewVisible = webviewView.visible;
+    });
     webviewView.webview.options = {
       enableScripts: true,
       localResourceRoots: [
@@ -132,12 +151,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     webviewView.webview.html = this.getHtml(webviewView.webview);
     this.pushThreads();
+    this.pushReviewForActiveThread();
     void this.ensureStarted();
   }
 
   async newTask(): Promise<void> {
+    this.persistActiveReview();
     const thread = this.threads.create('New chat');
     this.activeThreadId = thread.id;
+    this.reviewByThread.set(thread.id, []);
+    this.post({ type: 'review:files', files: [] });
     // Drop any stale pin file so we never hand Auggie an empty --session path.
     clearSessionFile(this.sessionPinPath(thread.id));
     this.activeSessionId = undefined;
@@ -255,7 +278,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.sessions = new SessionService(root, auggiePath);
       this.review?.dispose();
       this.review = new WorkspaceReview(root);
-      this.review.setOnChange((files) => this.post({ type: 'review:files', files }));
+      this.review.setOnChange((files) => {
+        if (this.activeThreadId) {
+          this.reviewByThread.set(this.activeThreadId, files);
+        }
+        this.post({ type: 'review:files', files });
+      });
 
       await this.refreshModels({ applyDefaults: true });
 
@@ -390,6 +418,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             type: 'files:results',
             files: (await this.review?.searchFiles(msg.query)) ?? [],
           });
+          break;
+        case 'files:pick':
+          await this.handleFilesPick();
           break;
         case 'terminal:focus':
           if (msg.callId) {
@@ -603,6 +634,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       throw new Error('resume requires sessionId');
     }
 
+    // Snapshot current thread's review before switching away.
+    this.persistActiveReview();
+
     const thread =
       this.threads.get(sessionId) ??
       this.threads.list().find((t) => t.nativeSessionId === sessionId);
@@ -613,6 +647,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // Always paint UI history first — native ACP resume is best-effort on 1.x.
       this.post({ type: 'thread:show', thread, freshContext: false });
       this.pushThreads();
+      this.pushReviewForActiveThread();
     }
 
     const priorNative = thread?.nativeSessionId;
@@ -885,6 +920,44 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       cost: this.cost,
       freshContext: this.freshContext,
     });
+  }
+
+  private persistActiveReview(): void {
+    if (!this.activeThreadId || !this.review) {
+      return;
+    }
+    this.reviewByThread.set(this.activeThreadId, this.review.snapshot());
+  }
+
+  private pushReviewForActiveThread(): void {
+    if (!this.activeThreadId) {
+      this.post({ type: 'review:files', files: [] });
+      return;
+    }
+    const files = this.reviewByThread.get(this.activeThreadId) ?? [];
+    this.post({ type: 'review:files', files });
+  }
+
+  private async handleFilesPick(): Promise<void> {
+    const root = this.workspaceRoot();
+    const picked = await vscode.window.showOpenDialog({
+      canSelectMany: true,
+      canSelectFiles: true,
+      canSelectFolders: false,
+      openLabel: 'Attach',
+      defaultUri: root ? vscode.Uri.file(root) : undefined,
+    });
+    if (!picked?.length) {
+      return;
+    }
+    const rels = picked.map((uri) => {
+      if (!root) {
+        return uri.fsPath;
+      }
+      const rel = path.relative(root, uri.fsPath).replace(/\\/g, '/');
+      return rel && !rel.startsWith('..') ? rel : uri.fsPath;
+    });
+    this.post({ type: 'files:picked', files: rels });
   }
 
   private post(msg: HostToWebviewMessage): void {
