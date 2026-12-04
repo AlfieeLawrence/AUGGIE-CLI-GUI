@@ -615,21 +615,30 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.pushThreads();
     }
 
+    const priorNative = thread?.nativeSessionId;
     const nativeId =
-      resumeTargetForThread(thread?.nativeSessionId) ??
-      (thread ? undefined : resumeTargetForThread(sessionId) ?? (isLikelyNativeSession(sessionId) ? sessionId : undefined));
+      resumeTargetForThread(priorNative) ??
+      (thread
+        ? undefined
+        : resumeTargetForThread(sessionId) ??
+          (isLikelyNativeSession(sessionId) ? sessionId : undefined));
     if (nativeId) {
       try {
         await this.transport.setSessionBinding({ sessionId: nativeId });
-        this.activeSessionId = this.transport.nativeSessionId ?? nativeId;
-        if (thread && this.activeSessionId) {
-          this.threads.bindNativeSession(thread.id, this.activeSessionId);
+        // Keep the resumed UUID — do not replace with a different runtime id from a failed fallback.
+        this.activeSessionId = nativeId;
+        if (thread) {
+          this.threads.bindNativeSession(thread.id, nativeId);
         }
+        this.freshContext = false;
       } catch {
-        this.markFreshContext('Native session resume failed; started a fresh ACP session');
+        // Preserve priorNative on the thread so a later retry can still resume.
+        this.activeSessionId = priorNative;
+        this.markFreshContext('Native session resume failed; agent context may be empty until retry');
       }
     } else if (thread) {
-      // UI-only history with no resumable native session — start a fresh ACP agent.
+      // UI-only history with no resumable native UUID — agent starts fresh under this UI thread.
+      // Do NOT overwrite a future-bound id; there isn't one yet.
       try {
         await this.transport.newSession();
         this.activeSessionId = this.transport.nativeSessionId;

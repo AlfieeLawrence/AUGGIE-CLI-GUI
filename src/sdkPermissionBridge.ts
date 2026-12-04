@@ -27,6 +27,12 @@ export type PermissionHandler = (
   request: PermissionRequest,
 ) => Promise<{ outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } }>;
 
+/** How the next Auggie.create()/createSession should bootstrap the ACP session. */
+export type SessionBootstrap =
+  | { mode: 'new' }
+  | { mode: 'resume'; sessionId: string }
+  | { mode: 'load'; sessionId: string };
+
 type RuntimeClient = {
   requestPermission?: PermissionHandler;
   sessionUpdate?: (params: unknown) => Promise<void>;
@@ -47,19 +53,33 @@ type RuntimeClient = {
   [key: string]: unknown;
 };
 
+type SessionBootstrapResponse = {
+  sessionId?: string;
+  configOptions?: SessionConfigOption[] | null;
+  modes?: unknown;
+};
+
+type RuntimeConnection = {
+  initialize: (params: unknown) => Promise<unknown>;
+  newSession: (params: unknown) => Promise<SessionBootstrapResponse & { sessionId: string }>;
+  resumeSession?: (params: {
+    sessionId: string;
+    cwd: string;
+    mcpServers?: unknown[];
+  }) => Promise<SessionBootstrapResponse>;
+  loadSession?: (params: {
+    sessionId: string;
+    cwd: string;
+    mcpServers: unknown[];
+  }) => Promise<SessionBootstrapResponse & { sessionId?: string }>;
+};
+
 type RuntimePrototype = {
   createClient(agent: unknown): RuntimeClient;
   initializeConnection(): Promise<void>;
   createSession(tools?: unknown): Promise<string>;
   __auggieLocalChatPatched?: boolean;
-  connection?: {
-    initialize: (params: unknown) => Promise<unknown>;
-    newSession: (params: unknown) => Promise<{
-      sessionId: string;
-      configOptions?: SessionConfigOption[];
-      modes?: unknown;
-    }>;
-  };
+  connection?: RuntimeConnection;
   workspaceRoot?: string;
   sessionId?: string | null;
   initializeResponse?: unknown;
@@ -68,10 +88,21 @@ type RuntimePrototype = {
 
 let handlerForNextClient: PermissionHandler | undefined;
 let terminalServiceForNextClient: TaskTerminalService | undefined;
+let pendingBootstrap: SessionBootstrap = { mode: 'new' };
 let lastConfigOptions: SessionConfigOption[] = [];
+let lastBootstrapMode: SessionBootstrap['mode'] = 'new';
 
 export function getLastSessionConfigOptions(): SessionConfigOption[] {
   return lastConfigOptions.slice();
+}
+
+export function getLastBootstrapMode(): SessionBootstrap['mode'] {
+  return lastBootstrapMode;
+}
+
+/** Set before Auggie.create() so patched createSession resumes/loads instead of always session/new. */
+export function setPendingSessionBootstrap(bootstrap: SessionBootstrap): void {
+  pendingBootstrap = bootstrap;
 }
 
 /**
@@ -81,6 +112,7 @@ export function getLastSessionConfigOptions(): SessionConfigOption[] {
  * - surface Allow/Deny
  * - advertise + handle terminal/*
  * - capture configOptions for live model/thought_level switches
+ * - bootstrap via session/resume or session/load when switching chats
  */
 function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Auggie): void {
   const proto = AuggieClass.prototype as unknown as RuntimePrototype;
@@ -125,7 +157,7 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
         protocolVersion: base.protocolVersion ?? PROTOCOL_VERSION,
         clientInfo: {
           name: 'auggie-local-chat',
-          version: '2.1.6',
+          version: '2.1.7',
         },
         clientCapabilities: caps,
       };
@@ -150,20 +182,31 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
     if (!self.connection) {
       throw new Error('Not connected. Call connect() first.');
     }
+
+    const bootstrap = pendingBootstrap;
+    pendingBootstrap = { mode: 'new' };
+
+    // Prefer ACP resume/load when switching back to an existing chat.
+    if (bootstrap.mode === 'resume' || bootstrap.mode === 'load') {
+      const cwd = self.workspaceRoot ? self.workspaceRoot : process.cwd();
+      const mcpServers: unknown[] = [];
+      const tried = await tryResumeOrLoad(self, bootstrap, cwd, mcpServers);
+      if (tried) {
+        return tried;
+      }
+      acpLog.warn('ACP resume/load failed; falling through to session/new', {
+        wanted: bootstrap,
+      });
+    }
+
     const originalNewSession = self.connection.newSession.bind(self.connection);
     self.connection.newSession = async (params: unknown) => {
       const response = await originalNewSession(params);
-      const options = Array.isArray(response.configOptions) ? response.configOptions : [];
-      self.__configOptions = options;
-      lastConfigOptions = options;
+      captureConfigOptions(self, response.configOptions);
+      lastBootstrapMode = 'new';
       acpLog.info('session/new ←', {
         sessionId: response.sessionId,
-        configOptions: options.map((o) => ({
-          id: o.configId ?? o.id,
-          category: o.category,
-          currentValue: o.currentValue,
-          name: o.name,
-        })),
+        configOptions: summarizeOptions(response.configOptions),
       });
       return response;
     };
@@ -177,21 +220,166 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
   proto.__auggieLocalChatPatched = true;
 }
 
+async function tryResumeOrLoad(
+  self: RuntimePrototype,
+  bootstrap: Extract<SessionBootstrap, { mode: 'resume' | 'load' }>,
+  cwd: string,
+  mcpServers: unknown[],
+): Promise<string | undefined> {
+  const conn = self.connection;
+  if (!conn) {
+    return undefined;
+  }
+
+  const caps = readAgentSessionCaps(self.initializeResponse);
+  const order: Array<'resume' | 'load'> =
+    bootstrap.mode === 'load' ? ['load', 'resume'] : ['resume', 'load'];
+
+  for (const mode of order) {
+    if (mode === 'resume') {
+      if (caps.resume === false) {
+        continue;
+      }
+      if (typeof conn.resumeSession !== 'function') {
+        continue;
+      }
+      try {
+        acpLog.info('session/resume →', { sessionId: bootstrap.sessionId });
+        const response = await conn.resumeSession({
+          sessionId: bootstrap.sessionId,
+          cwd,
+          mcpServers,
+        });
+        captureConfigOptions(self, response.configOptions);
+        self.sessionId = bootstrap.sessionId;
+        lastBootstrapMode = 'resume';
+        acpLog.info('session/resume ←', {
+          sessionId: bootstrap.sessionId,
+          configOptions: summarizeOptions(response.configOptions),
+        });
+        return bootstrap.sessionId;
+      } catch (err) {
+        acpLog.warn('session/resume failed', {
+          sessionId: bootstrap.sessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      continue;
+    }
+
+    if (caps.loadSession === false) {
+      continue;
+    }
+    if (typeof conn.loadSession !== 'function') {
+      continue;
+    }
+    try {
+      acpLog.info('session/load →', { sessionId: bootstrap.sessionId });
+      const response = await conn.loadSession({
+        sessionId: bootstrap.sessionId,
+        cwd,
+        mcpServers,
+      });
+      captureConfigOptions(self, response.configOptions);
+      const id = response.sessionId || bootstrap.sessionId;
+      self.sessionId = id;
+      lastBootstrapMode = 'load';
+      acpLog.info('session/load ←', {
+        sessionId: id,
+        configOptions: summarizeOptions(response.configOptions),
+      });
+      return id;
+    } catch (err) {
+      acpLog.warn('session/load failed', {
+        sessionId: bootstrap.sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return undefined;
+}
+
+function readAgentSessionCaps(initializeResponse: unknown): {
+  loadSession?: boolean;
+  resume?: boolean;
+} {
+  if (!initializeResponse || typeof initializeResponse !== 'object') {
+    return {};
+  }
+  const caps = (initializeResponse as { agentCapabilities?: Record<string, unknown> })
+    .agentCapabilities;
+  if (!caps || typeof caps !== 'object') {
+    return {};
+  }
+  const session = caps.session;
+  const resume =
+    typeof session === 'object' && session
+      ? Boolean((session as { resume?: unknown }).resume)
+      : undefined;
+  return {
+    loadSession: typeof caps.loadSession === 'boolean' ? caps.loadSession : undefined,
+    resume,
+  };
+}
+
+function captureConfigOptions(
+  self: RuntimePrototype,
+  options: SessionConfigOption[] | null | undefined,
+): void {
+  const list = Array.isArray(options) ? options : [];
+  self.__configOptions = list;
+  lastConfigOptions = list;
+}
+
+function summarizeOptions(options: SessionConfigOption[] | null | undefined) {
+  return (Array.isArray(options) ? options : []).map((o) => ({
+    id: o.configId ?? o.id,
+    category: o.category,
+    currentValue: o.currentValue,
+    name: o.name,
+  }));
+}
+
 export async function createAuggieWithPermissionHandler(
   options: Parameters<typeof import('@augmentcode/auggie-sdk').Auggie.create>[0],
   handler: PermissionHandler,
   terminalService?: TaskTerminalService,
+  bootstrap: SessionBootstrap = { mode: 'new' },
 ): Promise<Auggie> {
   const { Auggie: AuggieClass } = await import('@augmentcode/auggie-sdk');
   installBridge(AuggieClass);
   handlerForNextClient = handler;
   terminalServiceForNextClient = terminalService;
+  setPendingSessionBootstrap(bootstrap);
   try {
     return await AuggieClass.create(options);
   } finally {
     handlerForNextClient = undefined;
     terminalServiceForNextClient = undefined;
+    pendingBootstrap = { mode: 'new' };
   }
+}
+
+/**
+ * Resume an existing ACP session on a live client connection (no process respawn).
+ * Returns true when the runtime sessionId is bound to the requested id.
+ */
+export async function resumeSessionOnClient(
+  client: Auggie,
+  sessionId: string,
+  cwd: string,
+): Promise<boolean> {
+  const runtime = client as unknown as RuntimePrototype;
+  if (!runtime.connection) {
+    return false;
+  }
+  const id = await tryResumeOrLoad(
+    runtime,
+    { mode: 'resume', sessionId },
+    cwd,
+    [],
+  );
+  return Boolean(id);
 }
 
 function redactInit(response: unknown): unknown {

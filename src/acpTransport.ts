@@ -11,7 +11,14 @@ import {
   selectValueMatches,
   type SessionConfigOption,
 } from './configOptions';
-import { createAuggieWithPermissionHandler, getLastSessionConfigOptions, type PermissionRequest } from './sdkPermissionBridge';
+import {
+  createAuggieWithPermissionHandler,
+  getLastBootstrapMode,
+  getLastSessionConfigOptions,
+  resumeSessionOnClient,
+  type PermissionRequest,
+  type SessionBootstrap,
+} from './sdkPermissionBridge';
 import { isSessionFilePath, isSessionUuid, sessionFileHasContent } from './sessionFiles';
 import type { TaskTerminalService } from './taskTerminal';
 import type { StepStatus } from './types';
@@ -141,6 +148,38 @@ export class AcpTransport {
       if (!this.options) {
         throw new Error('ACP transport has not been started.');
       }
+
+      // Prefer in-process ACP resume when switching back to an existing chat UUID.
+      // Avoids killing the CLI and starting a blank session/new by mistake.
+      if (
+        binding.sessionId &&
+        !binding.forkFrom &&
+        isSessionUuid(binding.sessionId) &&
+        this.client &&
+        this.options.workspaceRoot
+      ) {
+        const ok = await resumeSessionOnClient(
+          this.client,
+          binding.sessionId,
+          this.options.workspaceRoot,
+        );
+        if (ok) {
+          this.runtimeAcpSessionId = binding.sessionId;
+          this.options = {
+            ...this.options,
+            sessionId: binding.sessionId,
+            forkFrom: undefined,
+          };
+          this.configOptions = getLastSessionConfigOptions();
+          acpLog.info('setSessionBinding live resume ok', { sessionId: binding.sessionId });
+          this.handlers?.onReady?.(binding.sessionId);
+          return;
+        }
+        acpLog.warn('setSessionBinding live resume failed; respawning', {
+          sessionId: binding.sessionId,
+        });
+      }
+
       this.options = {
         ...this.options,
         sessionId: binding.sessionId,
@@ -377,12 +416,15 @@ export class AcpTransport {
     const forkFrom = nativeSessionRef(options.forkFrom);
     const sessionId = nativeSessionRef(options.sessionId);
     // --fork copies history from source; optional --session pins where the fork is written.
+    // For UUID resumes we prefer ACP session/resume (see bootstrap below) over CLI --session,
+    // which paired with session/new was starting blank conversations.
+    const resumeUuid = !forkFrom && sessionId && isSessionUuid(sessionId) ? sessionId : undefined;
     if (forkFrom) {
       cliArgs.push('--fork', forkFrom);
       if (sessionId && sessionId !== forkFrom && isSessionFilePath(sessionId)) {
         cliArgs.push('--session', sessionId);
       }
-    } else if (sessionId) {
+    } else if (sessionId && isSessionFilePath(sessionId) && sessionFileHasContent(sessionId)) {
       cliArgs.push('--session', sessionId);
     }
 
@@ -399,6 +441,10 @@ export class AcpTransport {
       session: sessionId || forkFrom || '(new)',
     });
 
+    const bootstrap: SessionBootstrap = resumeUuid
+      ? { mode: 'resume', sessionId: resumeUuid }
+      : { mode: 'new' };
+
     try {
       const client = await this.createClientWithOptionalSessionRetry(
         {
@@ -409,6 +455,7 @@ export class AcpTransport {
           cliArgs,
         },
         Boolean(sessionId || forkFrom),
+        bootstrap,
       );
 
       if (generation !== this.startGeneration) {
@@ -422,7 +469,11 @@ export class AcpTransport {
 
       this.client = client;
       const runtime = client as unknown as { sessionId?: string | null };
-      this.runtimeAcpSessionId = runtime.sessionId ? String(runtime.sessionId) : undefined;
+      // If we resumed a UUID, keep that id even if the runtime field is briefly unset.
+      this.runtimeAcpSessionId =
+        (runtime.sessionId ? String(runtime.sessionId) : undefined) ||
+        resumeUuid ||
+        undefined;
       // Clear one-shot fork source after successful spawn.
       if (this.options?.forkFrom) {
         this.options = { ...this.options, forkFrom: undefined };
@@ -439,6 +490,7 @@ export class AcpTransport {
           ? flattenSelectValuesForLog(targets.thoughtOption)
           : [],
         runtimeAcpSessionId: this.runtimeAcpSessionId,
+        bootstrapMode: getLastBootstrapMode(),
       });
 
       if (this.options && !nativeSessionRef(this.options.sessionId) && this.options.sessionId) {
@@ -472,12 +524,14 @@ export class AcpTransport {
       cliArgs: string[];
     },
     hadSessionBinding: boolean,
+    bootstrap: SessionBootstrap = { mode: 'new' },
   ): Promise<Auggie> {
     try {
       return await createAuggieWithPermissionHandler(
         createOptions,
         (request) => this.handlePermissionRequest(request),
         this.terminals,
+        bootstrap,
       );
     } catch (err) {
       const text = err instanceof Error ? err.message : String(err);
@@ -485,13 +539,8 @@ export class AcpTransport {
         throw err;
       }
       acpLog.warn('session resume failed; starting fresh ACP session', { error: text });
-      if (this.options) {
-        // Keep pinned session *file* if present — only drop ephemeral ids.
-        const keepFile = isSessionFilePath(this.options.sessionId)
-          ? this.options.sessionId
-          : undefined;
-        this.options = { ...this.options, sessionId: keepFile, forkFrom: undefined };
-      }
+      // Do NOT clear options.sessionId UUID here — caller may retry later.
+      // Soft-resume only drops CLI --session/--fork for this process spawn.
       const cliArgs = createOptions.cliArgs.filter((arg, i, arr) => {
         const prev = arr[i - 1];
         if (arg === '--session' || arg === '--fork') {
@@ -502,14 +551,6 @@ export class AcpTransport {
         }
         return true;
       });
-      // If we still have a session file, re-add it for one more attempt; else fresh.
-      const keepFile = isSessionFilePath(this.options?.sessionId)
-        ? this.options?.sessionId
-        : undefined;
-      if (keepFile) {
-        // Soft resume already failed with this file once — start truly fresh but warn.
-        acpLog.warn('pinned session file also failed; fresh ACP', { keepFile });
-      }
       this.handlers?.onSoftResume?.();
       this.handlers?.onContextBreak?.(
         'Native session resume failed; started a fresh ACP session',
@@ -518,6 +559,7 @@ export class AcpTransport {
         { ...createOptions, cliArgs },
         (request) => this.handlePermissionRequest(request),
         this.terminals,
+        { mode: 'new' },
       );
     }
   }

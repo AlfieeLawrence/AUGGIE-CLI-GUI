@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { isSessionFilePath, sessionFileHasContent } from './sessionFiles';
 
 export interface ThreadMessage {
   role: 'user' | 'assistant';
@@ -54,6 +55,10 @@ export class ThreadStore {
 
   bindNativeSession(threadId: string, nativeSessionId: string | undefined): void {
     if (!nativeSessionId) {
+      return;
+    }
+    // Never persist empty session file pins — they break resume and cause workspace bleed.
+    if (isSessionFilePath(nativeSessionId) && !sessionFileHasContent(nativeSessionId)) {
       return;
     }
     this.update(threadId, (t) => {
