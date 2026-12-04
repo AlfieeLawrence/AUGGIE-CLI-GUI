@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   classifyStepKind,
+  isSyntheticApprovalEcho,
   sanitizeStepSummary,
   summarizeSteps,
   upsertStep,
@@ -19,6 +20,54 @@ test('classifyStepKind distinguishes command / read / edit', () => {
     'edit',
   );
   assert.equal(classifyStepKind({ path: 'src/a.ts' }), 'read');
+});
+
+test('never classifies "requires approval" echoes as Read (even when title embeds find)', () => {
+  const title = '⚠️ Tool "bash" requires approval:\nls -la && find . -name "*.ts"';
+  assert.equal(isSyntheticApprovalEcho(title), true);
+  assert.notEqual(
+    classifyStepKind({
+      title,
+      toolName: 'bash',
+      label: title,
+    }),
+    'read',
+  );
+  assert.equal(
+    classifyStepKind({
+      title,
+      toolName: 'bash',
+      command: 'ls -la && find . -name "*.ts"',
+    }),
+    'command',
+  );
+});
+
+test('summarizeSteps ignores synthetic requires-approval rows so Read counts stay honest', () => {
+  const text = summarizeSteps([
+    {
+      callId: 'echo',
+      kind: 'read',
+      label: '⚠️ Tool "bash" requires approval:',
+      status: 'pending_approval',
+    },
+    {
+      callId: 'cmd',
+      kind: 'command',
+      label: 'ls -la',
+      status: 'running',
+      command: 'ls -la',
+    },
+    {
+      callId: 'read',
+      kind: 'read',
+      label: 'src/main.ts',
+      status: 'done',
+      path: 'src/main.ts',
+    },
+  ]);
+  assert.equal(text, 'Ran 1 command · Read 1 file');
+  assert.ok(!/Read 2/.test(text));
 });
 
 test('sanitizeStepSummary keeps only lightweight fields and clips dumps', () => {

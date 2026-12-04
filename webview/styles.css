@@ -241,6 +241,219 @@ button, select, textarea, input {
   font-size: 12px;
 }
 
+/* ── Open session tabs ──────────────────────────────────────────────────── */
+
+.tab-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px 0;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  min-height: 30px;
+  background: color-mix(in srgb, var(--vscode-sideBar-background) 92%, #000);
+}
+
+.tab-bar-scroll {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 140px;
+  min-width: 64px;
+  height: 26px;
+  padding: 0 4px 0 8px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+.tab:hover:not(.muted) {
+  background: var(--soft-2);
+  color: var(--vscode-foreground);
+}
+.tab.active {
+  background: var(--vscode-sideBar-background);
+  border-color: var(--border);
+  color: var(--vscode-foreground);
+  font-weight: 600;
+}
+.tab.muted {
+  opacity: 0.45;
+}
+.tab-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: inherit;
+  padding: 0;
+  cursor: pointer;
+}
+.tab-label:disabled {
+  cursor: default;
+}
+.tab-close {
+  width: 16px;
+  height: 16px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.45;
+  font-size: 12px;
+  line-height: 1;
+  padding: 0;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.tab:hover .tab-close,
+.tab.active .tab-close { opacity: 0.8; }
+.tab-close:hover { opacity: 1; background: var(--soft-2); }
+
+.tab-spinner {
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid color-mix(in srgb, var(--vscode-progressBar-background, #3794ff) 35%, transparent);
+  border-top-color: var(--vscode-progressBar-background, #3794ff);
+  border-radius: 50%;
+  flex-shrink: 0;
+  animation: tab-spin 0.7s linear infinite;
+}
+@keyframes tab-spin {
+  to { transform: rotate(360deg); }
+}
+
+.tab-add {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.75;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-left: 2px;
+}
+.tab-add:hover:not(:disabled) { background: var(--soft-2); opacity: 1; }
+.tab-add:disabled { opacity: 0.35; cursor: default; }
+.tab-add svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.75; }
+
+/* ── Settings form ──────────────────────────────────────────────────────── */
+
+.settings-form {
+  gap: 8px;
+  padding: 10px 12px 16px;
+}
+.settings-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.settings-row-toggle {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.settings-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+.settings-select {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--vscode-dropdown-background, var(--soft-2));
+  color: var(--vscode-dropdown-foreground, inherit);
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.settings-note {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+  margin-top: -2px;
+}
+.settings-section-title {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.85;
+}
+.settings-perm-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--soft);
+}
+.settings-perm-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.settings-perm-name {
+  font-size: 12px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.settings-perm-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+.settings-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  margin-top: 4px;
+}
+.settings-dirs {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.settings-dirs li { margin: 2px 0; }
+
 /* ── Banner ─────────────────────────────────────────────────────────────── */
 
 .banner {
@@ -429,6 +642,16 @@ button, select, textarea, input {
 }
 .read-card.open .preview { display: block; }
 .muted-dot { opacity: 0.45; }
+.panel-warn {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  opacity: 0.85;
+}
+.mcp-row .muted { opacity: 0.7; font-size: 11px; }
 
 .step-card {
   border: 1px solid var(--border);
@@ -494,7 +717,19 @@ button, select, textarea, input {
 .done .status-dot { background: var(--ok); }
 .error .status-dot { background: var(--danger); }
 .pending_approval .status-dot { background: var(--vscode-editorWarning-foreground, #cca700); }
-.step-actions { margin-left: auto; display: flex; gap: 4px; }
+.step-actions {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 2px 4px;
+  max-width: 55%;
+}
+.step-actions .text-btn {
+  font-size: 11px;
+  padding: 1px 4px;
+  white-space: nowrap;
+}
 
 .edit-card {
   border: 1px solid var(--border);
@@ -605,6 +840,58 @@ button, select, textarea, input {
 .review-row .stats .del { color: var(--danger); }
 .review-row .row-actions { display: inline-flex; gap: 2px; }
 
+/* ── Pending approvals dock (independent of step cards) ─────────────────── */
+
+.approval-dock {
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+  background: var(--vscode-sideBar-background);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 42vh;
+  overflow: auto;
+}
+.approval-dock.hidden { display: none; }
+.approval-dock-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  opacity: 0.8;
+}
+.approval-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--soft);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.approval-title {
+  font-size: 12px;
+  font-weight: 600;
+  word-break: break-word;
+}
+.approval-detail {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  max-height: 12em;
+  overflow: auto;
+  opacity: 0.9;
+}
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
 /* ── Unified composer card ──────────────────────────────────────────────── */
 
 .composer-wrap {
@@ -672,8 +959,8 @@ button, select, textarea, input {
   flex: 0 0 auto;
 }
 .pill-select.perm-select {
-  max-width: 96px;
-  min-width: 78px;
+  max-width: 110px;
+  min-width: 84px;
   flex: 0 0 auto;
 }
 

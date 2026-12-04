@@ -1,7 +1,8 @@
 import * as vscode from 'vscode';
+import { redactSecrets } from './mcpGuardrails';
 
 /**
- * Diagnostic Output Channel for ACP lifecycle (never logs auth tokens).
+ * Diagnostic Output Channel for ACP lifecycle (never logs auth tokens / MCP secrets).
  */
 class AcpLog {
   private channel: vscode.OutputChannel | undefined;
@@ -45,8 +46,8 @@ export const acpLog = new AcpLog();
 
 function safeJson(value: unknown): string {
   try {
-    return JSON.stringify(value, (_key, v) => {
-      if (typeof v === 'string' && looksSecret(v)) {
+    return JSON.stringify(redactSecrets(value), (_key, v) => {
+      if (typeof v === 'string' && looksSecretLiteral(v)) {
         return '[redacted]';
       }
       return v;
@@ -56,6 +57,8 @@ function safeJson(value: unknown): string {
   }
 }
 
-function looksSecret(value: string): boolean {
-  return /api[_-]?key|token|authorization|password|secret|AUGMENT_API/i.test(value);
+function looksSecretLiteral(value: string): boolean {
+  return /api[_-]?key|token|authorization|password|secret|bearer\s+[a-z0-9._-]+|AUGMENT_API/i.test(
+    value,
+  );
 }

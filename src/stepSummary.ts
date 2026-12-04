@@ -90,6 +90,14 @@ export function sanitizeSteps(steps: Iterable<StepSummary>): StepSummary[] {
   return [...steps].map((s) => sanitizeStepSummary(s));
 }
 
+/** Synthetic ACP/UI echoes like `⚠️ Tool "bash" requires approval:` — not real file reads. */
+export function isSyntheticApprovalEcho(text: string | undefined): boolean {
+  if (!text?.trim()) {
+    return false;
+  }
+  return /requires\s+approval/i.test(text) || /⚠️\s*tool\s+"/i.test(text);
+}
+
 /**
  * Classify a tool call for the Steps feed.
  * Reads/searches are not edit cards; bash/commands are command cards.
@@ -100,15 +108,31 @@ export function classifyStepKind(input: {
   title?: string;
   command?: string;
   path?: string;
+  label?: string;
 }): StepKind {
+  // Never classify approval prompts/echoes as Read (titles may embed shell like `find`).
+  if (
+    isSyntheticApprovalEcho(input.title) ||
+    isSyntheticApprovalEcho(input.label) ||
+    isSyntheticApprovalEcho(input.toolName)
+  ) {
+    return input.command?.trim() ? 'command' : 'other';
+  }
   if (input.command?.trim()) {
     return 'command';
   }
-  const blob = `${input.kind ?? ''} ${input.toolName ?? ''} ${input.title ?? ''}`.toLowerCase();
+  const kind = (input.kind ?? '').trim().toLowerCase();
+  const toolName = (input.toolName ?? '').trim().toLowerCase();
+  const title = (input.title ?? '').trim().toLowerCase();
+  const blob = `${kind} ${toolName} ${title}`;
+
+  if (/bash|terminal|shell|launch-process|launch_process/.test(blob) || toolName === 'bash') {
+    return 'command';
+  }
   if (
-    /^(edit|write|delete|create|move|rename)$/i.test(input.kind ?? '') ||
+    /^(edit|write|delete|create|move|rename)$/i.test(kind) ||
     /\b(edit|write|create[_-]?file|delete[_-]?file|apply[_-]?patch|str[_-]?replace)\b/i.test(
-      input.toolName ?? '',
+      toolName,
     ) ||
     /\b(edit|write|create|delete|remove|rename|move|patch|update)\b.*\b(file|folder|directory)\b/i.test(
       blob,
@@ -116,9 +140,10 @@ export function classifyStepKind(input: {
   ) {
     return 'edit';
   }
+  // Match read tools on kind/toolName only — not free-form titles that embed shell (`find`).
   if (
-    /^(read|search|view|grep|glob|list|browse)$/i.test(input.kind ?? '') ||
-    /\b(read|search|view|grep|glob|list[_-]?dir|cat|open|inspect|find)\b/i.test(blob)
+    /^(read|search|view|grep|glob|list|browse)$/i.test(kind) ||
+    /^(read|read_file|view|search|grep|glob|list_dir|list-dir|cat|inspect)$/i.test(toolName)
   ) {
     return 'read';
   }
@@ -137,6 +162,13 @@ export function summarizeSteps(steps: StepSummary[]): string {
   let other = 0;
 
   for (const step of steps) {
+    if (
+      isSyntheticApprovalEcho(step.label) ||
+      isSyntheticApprovalEcho(step.command) ||
+      step.status === 'pending_approval'
+    ) {
+      continue;
+    }
     const kind = step.kind ?? classifyStepKind(step);
     if (kind === 'command') {
       commands += 1;

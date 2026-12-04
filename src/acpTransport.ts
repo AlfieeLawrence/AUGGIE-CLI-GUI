@@ -20,11 +20,21 @@ import {
   type SessionBootstrap,
 } from './sdkPermissionBridge';
 import { isSessionFilePath, isSessionUuid, sessionFileHasContent } from './sessionFiles';
-import { classifyStepKind, type StepKind } from './stepSummary';
+import { formatToolArgsPreview, isExecuteToolMeta } from './mcpGuardrails';
+import {
+  permissionCliArgs,
+  shouldAutoAllowPermission,
+  type PermissionPreset,
+  type ToolDecision,
+} from './permissions';
+import { rejectAllPendingPermissionWaiters } from './pendingApprovals';
+import { classifyStepKind, isSyntheticApprovalEcho, type StepKind } from './stepSummary';
 import type { TaskTerminalService } from './taskTerminal';
-import type { StepStatus } from './types';
+import type { PendingApproval, StepStatus } from './types';
 
-export type PermissionPreset = 'assisted' | 'strict';
+export { rejectAllPendingPermissionWaiters };
+
+export type { PermissionPreset, ToolDecision };
 
 export interface AcpTransportOptions {
   workspaceRoot: string;
@@ -47,6 +57,9 @@ export interface AcpStepEvent {
   command?: string;
   path?: string;
   kind?: StepKind;
+  toolName?: string;
+  /** Redacted args for live approval UI only — never write to threadStore. */
+  argsPreview?: string;
 }
 
 export interface ModelSwitchResult {
@@ -58,7 +71,10 @@ export interface ModelSwitchResult {
 export interface AcpTransportHandlers {
   onChunk: (turnId: string, delta: string) => void;
   onStep: (event: AcpStepEvent) => void;
-  onPermission: (callId: string, label: string, detail: string) => void;
+  /** Dedicated approval UI — never rely on step-card classification for Allow/Deny. */
+  onPermission: (approval: PendingApproval) => void;
+  onPermissionResolved?: (requestId: string) => void;
+  onPermissionsCleared?: () => void;
   onUsage?: (info: { contextPct?: number; cost?: string }) => void;
   onError: (message: string, recoverable: boolean) => void;
   onReady?: (sessionId: string | undefined) => void;
@@ -71,11 +87,13 @@ export interface AcpTransportHandlers {
 interface PendingPermission {
   resolve: (optionId: string | null) => void;
   allowId?: string;
+  allowAlwaysId?: string;
   denyId?: string;
   label?: string;
   command?: string;
   path?: string;
   kind?: StepKind;
+  toolName?: string;
 }
 
 /** Virtual Auto picker ids — never pass these to ACP `--model` (closes the session). */
@@ -97,6 +115,8 @@ export class AcpTransport {
   private turning = false;
   private cancelRequested = false;
   private readonly pendingPermissions = new Map<string, PendingPermission>();
+  /** In-memory "Allow for session" tool names — cleared on New Chat / dispose. */
+  private readonly sessionAllowedTools = new Set<string>();
   private readonly seenToolCalls = new Set<string>();
   private startGeneration = 0;
   private lifecycleQueue: Promise<void> = Promise.resolve();
@@ -206,6 +226,7 @@ export class AcpTransport {
         throw new Error('ACP transport has not been started.');
       }
       this.runtimeAcpSessionId = undefined;
+      this.sessionAllowedTools.clear();
       this.options = {
         ...this.options,
         sessionId: undefined,
@@ -213,6 +234,18 @@ export class AcpTransport {
       };
       await this.respawnUnlocked({ reason: 'newSession' });
     });
+  }
+
+  /** Remember a tool as allowed for the remainder of this ACP session. */
+  allowToolForSession(toolName: string): void {
+    const key = toolName.trim();
+    if (key) {
+      this.sessionAllowedTools.add(key);
+    }
+  }
+
+  clearSessionAllowances(): void {
+    this.sessionAllowedTools.clear();
   }
 
   /** Apply CLI-native --permission preset and respawn ACP so argv takes effect. */
@@ -411,13 +444,13 @@ export class AcpTransport {
       cliArgs.push('--enable-tool-search');
     }
     // Native Auggie --permission flags only (no prompt-stuffed modes).
-    const preset = options.permissionPreset === 'strict' ? 'strict' : 'assisted';
-    cliArgs.push('--permission', 'bash:ask-user');
-    cliArgs.push('--permission', 'execute-tool:ask-user');
-    if (preset === 'strict') {
-      cliArgs.push('--permission', 'edit:ask-user');
-      cliArgs.push('--permission', 'write:ask-user');
-    }
+    const preset: PermissionPreset =
+      options.permissionPreset === 'strict'
+        ? 'strict'
+        : options.permissionPreset === 'autopilot'
+          ? 'autopilot'
+          : 'assisted';
+    cliArgs.push(...permissionCliArgs(preset));
 
     const forkFrom = nativeSessionRef(options.forkFrom);
     const sessionId = nativeSessionRef(options.sessionId);
@@ -442,6 +475,7 @@ export class AcpTransport {
 
     acpLog.info('acp respawn', {
       reason: meta.reason,
+      cwd: options.workspaceRoot,
       model: startupModel || '(account default)',
       thinking: options.thinking,
       session: sessionId || forkFrom || '(new)',
@@ -599,12 +633,20 @@ export class AcpTransport {
     }
   }
 
+  /**
+   * Resolve/reject every in-flight requestPermission promise so Stop/Reload/dispose
+   * can never leave ACP wedged waiting on a hidden approval card.
+   */
+  cancelAllPendingPermissions(): void {
+    rejectAllPendingPermissionWaiters(this.pendingPermissions, (requestId) => {
+      this.handlers?.onPermissionResolved?.(requestId);
+    });
+    this.handlers?.onPermissionsCleared?.();
+  }
+
   async stop(): Promise<void> {
     this.cancelRequested = true;
-    for (const pending of this.pendingPermissions.values()) {
-      pending.resolve(null);
-    }
-    this.pendingPermissions.clear();
+    this.cancelAllPendingPermissions();
 
     const pid = this.readChildPid();
     let cancelDone = false;
@@ -653,23 +695,38 @@ export class AcpTransport {
     this.cancelRequested = false;
   }
 
-  resolvePermission(callId: string, decision: 'allow' | 'deny'): void {
+  resolvePermission(callId: string, decision: ToolDecision): void {
     const pending = this.pendingPermissions.get(callId);
     if (!pending) {
       return;
     }
     this.pendingPermissions.delete(callId);
-    const optionId = decision === 'allow' ? pending.allowId : pending.denyId;
+    this.handlers?.onPermissionResolved?.(callId);
+    const allow =
+      decision === 'allow' ||
+      decision === 'allow_session' ||
+      decision === 'allow_workspace';
+    if (allow && pending.toolName) {
+      if (decision === 'allow_session' || decision === 'allow_workspace') {
+        this.sessionAllowedTools.add(pending.toolName);
+      }
+    }
+    const optionId = allow
+      ? decision === 'allow_session' || decision === 'allow_workspace'
+        ? pending.allowAlwaysId ?? pending.allowId
+        : pending.allowId
+      : pending.denyId;
     pending.resolve(optionId ?? null);
     const detail = pending.command || pending.path || pending.label || 'Tool';
     this.handlers?.onStep({
       callId,
-      status: decision === 'allow' ? 'running' : 'done',
+      status: allow ? 'running' : 'done',
       // Keep the real command/path visible — "Approved" alone is useless in the step list.
-      label: decision === 'allow' ? detail : `Denied · ${detail}`,
+      label: allow ? detail : `Denied · ${detail}`,
       command: pending.command,
       path: pending.path,
-      kind: pending.kind,
+      kind: pending.kind ?? 'command',
+      toolName: pending.toolName,
     });
   }
 
@@ -701,6 +758,7 @@ export class AcpTransport {
 
   async dispose(): Promise<void> {
     this.startGeneration += 1;
+    this.sessionAllowedTools.clear();
     try {
       await this.stop();
     } catch {
@@ -715,10 +773,7 @@ export class AcpTransport {
     this.client = null;
     // Keep runtimeAcpSessionId until a successful respawn replaces it — callers may
     // have already copied it into forkFrom before close.
-    for (const pending of this.pendingPermissions.values()) {
-      pending.resolve(null);
-    }
-    this.pendingPermissions.clear();
+    this.cancelAllPendingPermissions();
     if (!client) {
       return;
     }
@@ -848,9 +903,9 @@ export class AcpTransport {
     request: PermissionRequest,
   ): Promise<{ outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } }> {
     const options = request.options ?? [];
-    const allow =
-      options.find((o) => o.kind === 'allow_once') ??
-      options.find((o) => o.kind === 'allow_always');
+    const allowOnce = options.find((o) => o.kind === 'allow_once');
+    const allowAlways = options.find((o) => o.kind === 'allow_always');
+    const allow = allowOnce ?? allowAlways;
     const deny =
       options.find((o) => o.kind === 'reject_once') ??
       options.find((o) => o.kind === 'reject_always');
@@ -861,18 +916,16 @@ export class AcpTransport {
     const title = String(tool.title ?? tool.name ?? 'Tool request');
     const command = extractCommand(tool.rawInput);
     const filePath = extractFilePath(tool.rawInput, tool.locations);
-
-    if (allow && isWorkspaceFileMutation(kind, toolName, title)) {
-      return { outcome: { outcome: 'selected', optionId: allow.optionId } };
-    }
+    const preset: PermissionPreset =
+      this.options?.permissionPreset === 'strict'
+        ? 'strict'
+        : this.options?.permissionPreset === 'autopilot'
+          ? 'autopilot'
+          : 'assisted';
 
     const callId = String(tool.toolCallId ?? `perm-${Date.now()}`);
     const label = command || filePath || title;
-    const detail = command
-      ? `Run:\n${command}`
-      : filePath
-        ? `Affects ${filePath}`
-        : title;
+    const argsPreview = formatToolArgsPreview(tool.rawInput);
     const stepKind = classifyStepKind({
       kind,
       toolName,
@@ -881,30 +934,83 @@ export class AcpTransport {
       path: filePath,
     });
 
-    if (command) {
-      this.terminals?.ensureTask({ callId, command, status: 'pending_approval' });
-    }
+    // Path-gated Assisted policy lives here (handler installed via sdkPermissionBridge).
+    const auto = allow
+      ? shouldAutoAllowPermission({
+          preset,
+          kind,
+          toolName,
+          title,
+          filePath,
+          workspaceRoot: this.options?.workspaceRoot,
+          sessionAllowed: this.sessionAllowedTools,
+        })
+      : undefined;
 
-    // Single step:update for approval — do not also fabricate a second card via onPermission.
-    this.handlers?.onStep({
-      callId,
-      status: 'pending_approval',
-      label,
-      command: command || undefined,
-      path: filePath,
-      kind: stepKind,
-    });
-    this.handlers?.onPermission(callId, label, detail);
-
-    const selected = await new Promise<string | null>((resolve) => {
-      this.pendingPermissions.set(callId, {
-        resolve,
-        allowId: allow?.optionId,
-        denyId: deny?.optionId,
+    if (auto && allow) {
+      // Still render a live step card (running) — Autopilot/Assisted file ops skip the Allow UI.
+      if (command) {
+        this.terminals?.ensureTask({ callId, command, status: 'running' });
+      }
+      this.handlers?.onStep({
+        callId,
+        status: 'running',
         label,
         command: command || undefined,
         path: filePath,
         kind: stepKind,
+        toolName: toolName || undefined,
+        argsPreview,
+      });
+      return { outcome: { outcome: 'selected', optionId: allow.optionId } };
+    }
+
+    const detail = command
+      ? `Run:\n${command}`
+      : filePath
+        ? `Affects ${filePath}`
+        : title;
+
+    if (command) {
+      this.terminals?.ensureTask({ callId, command, status: 'pending_approval' });
+    }
+
+    // Step feed shows the real command as running — approval buttons live in pendingApprovals UI.
+    this.handlers?.onStep({
+      callId,
+      status: 'running',
+      label,
+      command: command || undefined,
+      path: filePath,
+      kind: command ? 'command' : stepKind === 'read' ? 'other' : stepKind,
+      toolName: toolName || undefined,
+      argsPreview,
+    });
+
+    const approval: PendingApproval = {
+      requestId: callId,
+      callId,
+      label,
+      detail,
+      command: command || undefined,
+      path: filePath,
+      toolName: toolName || undefined,
+      argsPreview,
+      allowBroad: !isExecuteToolMeta(toolName, kind, title),
+    };
+    this.handlers?.onPermission(approval);
+
+    const selected = await new Promise<string | null>((resolve) => {
+      this.pendingPermissions.set(callId, {
+        resolve,
+        allowId: allowOnce?.optionId ?? allow?.optionId,
+        allowAlwaysId: allowAlways?.optionId,
+        denyId: deny?.optionId,
+        label,
+        command: command || undefined,
+        path: filePath,
+        kind: command ? 'command' : stepKind,
+        toolName: toolName || title,
       });
     });
 
@@ -943,6 +1049,10 @@ export class AcpTransport {
         const title = String(update.title ?? update.name ?? 'Tool call');
         const toolName = String(update.name ?? '');
         const toolKind = String(update.kind ?? '');
+        // Suppress synthetic "Tool … requires approval" echoes — they are not Read steps.
+        if (isSyntheticApprovalEcho(title) || isSyntheticApprovalEcho(toolName)) {
+          break;
+        }
         const statusRaw = String(update.status ?? '');
         const command = extractCommand(update.rawInput);
         const filePath = extractFilePath(update.rawInput, update.locations);
@@ -1174,16 +1284,4 @@ function extractFilePath(rawInput: unknown, locations: unknown): string | undefi
     }
   }
   return undefined;
-}
-
-function isWorkspaceFileMutation(kind: string, toolName: string, title: string): boolean {
-  const blob = `${kind} ${toolName} ${title}`.toLowerCase();
-  if (/mcp|execute[-_ ]?tool|bash|terminal|shell|\bcommand\b|launch-process|launch_process/.test(blob)) {
-    return false;
-  }
-  return (
-    /^(edit|write|delete|create|move|rename)$/i.test(kind) ||
-    /\b(edit|write|create[_-]?file|delete[_-]?file|apply[_-]?patch|str[_-]?replace)\b/i.test(toolName) ||
-    /\b(edit|write|create|delete|remove|rename|move|patch|update)\b.*\b(file|folder|directory)\b/i.test(blob)
-  );
 }

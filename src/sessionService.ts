@@ -1,6 +1,7 @@
 import * as os from 'os';
 import * as path from 'path';
 import { runAuggie } from './cli';
+import { resolveMcpServerOrigins } from './mcpGuardrails';
 import type { McpServerStatus, SessionSummary } from './types';
 
 export interface SessionStats {
@@ -121,7 +122,15 @@ export class SessionService {
       throw new Error(result.stderr.trim() || 'auggie mcp list failed');
     }
 
+    const origins = resolveMcpServerOrigins(this.workspaceRoot);
+    const withOrigin = (name: string, status: string): McpServerStatus => ({
+      name,
+      status,
+      origin: origins.get(name),
+    });
+
     // Prefer JSON if the CLI ever emits it; otherwise parse the text table.
+    // Never surface headers/env from settings — names + status + origin only.
     const trimmed = result.stdout.trim();
     if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
       try {
@@ -129,19 +138,19 @@ export class SessionService {
         if (Array.isArray(parsed)) {
           return parsed.map((entry) => {
             const row = entry as Record<string, unknown>;
-            return {
-              name: String(row.name ?? row.id ?? 'server'),
-              status: String(row.status ?? row.state ?? 'configured'),
-            };
+            return withOrigin(
+              String(row.name ?? row.id ?? 'server'),
+              String(row.status ?? row.state ?? 'configured'),
+            );
           });
         }
         if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { servers?: unknown }).servers)) {
           return ((parsed as { servers: unknown[] }).servers).map((entry) => {
             const row = entry as Record<string, unknown>;
-            return {
-              name: String(row.name ?? row.id ?? 'server'),
-              status: String(row.status ?? row.state ?? 'configured'),
-            };
+            return withOrigin(
+              String(row.name ?? row.id ?? 'server'),
+              String(row.status ?? row.state ?? 'configured'),
+            );
           });
         }
       } catch {
@@ -158,15 +167,19 @@ export class SessionService {
       // Common shapes: "name  status" or "- name (status)"
       const bullet = text.match(/^[-*]\s+(\S+)\s*(?:\(([^)]+)\))?/);
       if (bullet) {
-        servers.push({ name: bullet[1], status: bullet[2] || 'configured' });
+        servers.push(withOrigin(bullet[1], bullet[2] || 'configured'));
         continue;
       }
       const cols = text.split(/\s{2,}|\t+/).map((c) => c.trim()).filter(Boolean);
       if (cols.length >= 1) {
-        servers.push({
-          name: cols[0].replace(/:$/, ''),
-          status: cols[1] || 'configured',
-        });
+        servers.push(withOrigin(cols[0].replace(/:$/, ''), cols[1] || 'configured'));
+      }
+    }
+
+    // Include origin-only entries that CLI didn't list (still no secrets).
+    for (const [name, origin] of origins) {
+      if (!servers.some((s) => s.name === name)) {
+        servers.push({ name, status: 'configured', origin });
       }
     }
     return servers;

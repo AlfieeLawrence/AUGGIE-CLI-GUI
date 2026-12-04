@@ -1,8 +1,26 @@
+import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { acpLog } from './acpLog';
-import { AcpTransport, isVirtualAutoModel, type PermissionPreset } from './acpTransport';
+import { AcpTransport, isVirtualAutoModel } from './acpTransport';
+import {
+  allowToolInWorkspaceLocal,
+  listLocalToolPermissions,
+  loadAugmentSettings,
+  normalizeToolPermissions,
+  readJsoncFile,
+  removeLocalToolPermission,
+  resolveNativeDefaults,
+  setHomeCompactionEnabled,
+  updateHomeAugmentSettings,
+} from './augmentSettings';
+import {
+  isExecuteToolMeta,
+  isGitIgnored,
+  localSettingsRelPath,
+  projectAugmentConfigRisk,
+} from './mcpGuardrails';
 import {
   resolveDefaultEffort,
   resolveDefaultModel,
@@ -10,6 +28,7 @@ import {
 } from './defaults';
 import { ModelCatalog } from './modelCatalog';
 import { PassthroughModelRouter, type ModelRouter } from './modelRouter';
+import type { PermissionPreset, ToolDecision } from './permissions';
 import { resumeTargetForThread } from './sessionFiles';
 import { SessionService } from './sessionService';
 import type { TrackedChange } from './reviewTracker';
@@ -18,9 +37,14 @@ import { TaskTerminalService } from './taskTerminal';
 import { ThreadStore } from './threadStore';
 import type {
   HostToWebviewMessage,
+  SettingsView,
+  ToolPermissionView,
   WebviewToHostMessage,
 } from './types';
 import { WorkspaceReview } from './workspaceReview';
+
+const OPEN_TABS_KEY = 'auggieChat.openTabs.v1';
+const LOCAL_GITIGNORE_WARN_KEY = 'auggieChat.warnLocalSettingsGitignore.v1';
 
 export class ChatViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = 'auggieChat.sidebarView';
@@ -72,23 +96,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Virtual Auto ids must never seed ACP startup.
     this.activeModel = isVirtualAutoModel(saved) ? '' : saved;
     this.activeEffort = this.readConfiguredEffort();
-    const preset = (cfg.get<string>('permissionPreset') || 'assisted').toLowerCase();
-    this.permissionPreset = preset === 'strict' ? 'strict' : 'assisted';
+    this.permissionPreset = this.readPermissionPreset();
   }
 
+  private readPermissionPreset(): PermissionPreset {
+    const preset = (
+      vscode.workspace.getConfiguration('auggieChat').get<string>('permissionPreset') || 'assisted'
+    ).toLowerCase();
+    if (preset === 'strict') return 'strict';
+    if (preset === 'autopilot') return 'autopilot';
+    return 'assisted';
+  }
+
+  /** VS Code override only — empty means defer to ~/.augment/settings.json. */
   private readConfiguredEffort(): ThinkingEffort {
     const cfg = vscode.workspace.getConfiguration('auggieChat');
     const preferred =
-      cfg.get<string>('defaultEffort') ??
-      cfg.get<string>('thinkingEffort') ??
-      'medium';
+      (cfg.get<string>('defaultEffort') || '').trim() ||
+      (cfg.get<string>('thinkingEffort') || '').trim();
     return (preferred || '') as ThinkingEffort;
   }
 
-  /** Apply validated defaultModel/defaultEffort from settings + live catalog. */
+  /**
+   * Resolve model + effort:
+   * 1) non-empty VS Code override
+   * 2) native Auggie settings.json
+   * 3) live catalog fallback
+   */
   private applyDefaultsFromCatalog(): void {
     const cfg = vscode.workspace.getConfiguration('auggieChat');
-    const preferredModel = (cfg.get<string>('defaultModel') || '').trim();
+    const vsCodeModel = (cfg.get<string>('defaultModel') || '').trim();
+    const vsCodeEffort = this.readConfiguredEffort();
+    const native = resolveNativeDefaults(loadAugmentSettings(this.workspaceRoot()));
+
+    const preferredModel = vsCodeModel || native.model || '';
     const resolvedModel = resolveDefaultModel(
       this.catalog.models,
       isVirtualAutoModel(preferredModel) ? undefined : preferredModel,
@@ -98,7 +139,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.activeModel = resolvedModel;
     }
     const modelInfo = this.catalog.models.find((m) => m.id === this.activeModel);
-    this.activeEffort = resolveDefaultEffort(modelInfo, this.readConfiguredEffort());
+    const preferredEffort = vsCodeEffort || native.effort || '';
+    this.activeEffort = resolveDefaultEffort(modelInfo, preferredEffort);
+  }
+
+  private getOpenTabIds(): string[] {
+    const raw = this.context.workspaceState.get<string[]>(OPEN_TABS_KEY, []);
+    return Array.isArray(raw) ? raw.filter(Boolean) : [];
+  }
+
+  private setOpenTabIds(ids: string[]): void {
+    const unique = [...new Set(ids.filter(Boolean))];
+    void this.context.workspaceState.update(OPEN_TABS_KEY, unique);
+  }
+
+  private ensureTabOpen(threadId: string): void {
+    const ids = this.getOpenTabIds();
+    if (!ids.includes(threadId)) {
+      this.setOpenTabIds([...ids, threadId]);
+    }
+  }
+
+  private closeTab(threadId: string): void {
+    this.setOpenTabIds(this.getOpenTabIds().filter((id) => id !== threadId));
   }
 
   private get extensionUri(): vscode.Uri {
@@ -127,6 +190,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     webviewView.onDidChangeVisibility(() => {
       this.viewVisible = webviewView.visible;
     });
+    webviewView.onDidDispose(() => {
+      // Closing the webview must never leave ACP wedged on requestPermission.
+      this.view = undefined;
+      this.viewVisible = false;
+      this.transport.cancelAllPendingPermissions();
+    });
     webviewView.webview.options = {
       enableScripts: true,
       localResourceRoots: [
@@ -153,9 +222,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.persistActiveReview();
     const thread = this.threads.create('New chat');
     this.activeThreadId = thread.id;
+    this.ensureTabOpen(thread.id);
     this.reviewByThread.set(thread.id, new Map());
     this.review?.importSnapshots(new Map());
     this.currentTurnSteps.clear();
+    this.transport.clearSessionAllowances();
     this.post({ type: 'review:files', files: [] });
     this.activeSessionId = undefined;
     this.freshContext = false;
@@ -170,13 +241,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (!this.ready) {
         throw new Error('Auggie ACP is not ready. Click Reload after fixing login/CLI.');
       }
-      // Re-apply settings defaults on every New Chat.
+      // Re-apply settings defaults (VS Code override → native settings.json → catalog).
       await this.refreshModels({ applyDefaults: true });
       // Truly new ACP conversation — no --session/--fork (prevents workspace history bleed).
       await this.transport.newSession();
       if (this.activeModel) {
         await this.transport.setModelBeforeTurn(this.activeModel, this.activeEffort || undefined, {
-          allowRespawn: false,
+          allowRespawn: true,
         });
       }
       this.activeSessionId = this.transport.nativeSessionId;
@@ -200,6 +271,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     void vscode.window.setStatusBarMessage('Auggie: Reloading session…', 2500);
     this.ready = false;
     this.startPromise = undefined;
+    // Unwedge any hung requestPermission waiters before tearing down ACP.
+    this.transport.cancelAllPendingPermissions();
+    this.post({ type: 'approval:clear' });
 
     try {
       await this.transport.dispose();
@@ -227,6 +301,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   dispose(): void {
+    this.transport.cancelAllPendingPermissions();
     void this.transport.dispose();
     this.terminals.dispose();
     this.review?.dispose();
@@ -243,6 +318,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     if (this.startPromise) {
       await this.startPromise;
+      return;
+    }
+    if (!vscode.workspace.isTrusted) {
+      this.post({
+        type: 'error:banner',
+        message:
+          'This workspace is untrusted. Trust the folder in VS Code before starting Auggie ACP.',
+        recoverable: true,
+      });
       return;
     }
     const root = this.workspaceRoot();
@@ -310,9 +394,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.post({ type: 'stream:chunk', turnId, delta });
         },
         onStep: (event) => this.handleStepEvent(event),
-        // Permission UI is driven solely by onStep(pending_approval) — avoid duplicate cards.
-        onPermission: () => {
-          /* no-op: step card already posted */
+        // Dedicated approval dock — never depend on step-card classification for Allow/Deny.
+        onPermission: (approval) => {
+          this.post({ type: 'approval:request', approval });
+        },
+        onPermissionResolved: (requestId) => {
+          this.post({ type: 'approval:resolved', requestId });
+        },
+        onPermissionsCleared: () => {
+          this.post({ type: 'approval:clear' });
         },
         onUsage: (info) => {
           if (info.contextPct != null) {
@@ -388,19 +478,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           await this.handleSend(msg);
           break;
         case 'turn:stop':
+          this.transport.cancelAllPendingPermissions();
           await this.transport.stop();
           this.review?.endTurn();
           this.finalizeAssistantTurn();
+          this.post({ type: 'approval:clear' });
           this.postTurnState('idle');
           break;
         case 'tool:approve':
-          this.transport.resolvePermission(msg.callId, msg.decision);
+          await this.handleToolApprove(msg.callId, msg.decision, msg.toolName);
           break;
         case 'session:action':
           await this.handleSession(msg.op, msg.sessionId);
           break;
         case 'thread:action':
           await this.handleThreadAction(msg.op, msg.threadId, msg.title);
+          break;
+        case 'settings:action':
+          await this.handleSettingsAction(msg);
           break;
         case 'review:action':
           await this.handleReview(msg.op, msg.paths);
@@ -542,7 +637,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     msg: Extract<WebviewToHostMessage, { type: 'config:set' }>,
   ): Promise<void> {
     if (msg.permissionPreset) {
-      const next: PermissionPreset = msg.permissionPreset === 'strict' ? 'strict' : 'assisted';
+      const next: PermissionPreset =
+        msg.permissionPreset === 'strict'
+          ? 'strict'
+          : msg.permissionPreset === 'autopilot'
+            ? 'autopilot'
+            : 'assisted';
       this.permissionPreset = next;
       await vscode.workspace
         .getConfiguration('auggieChat')
@@ -565,6 +665,61 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private async handleToolApprove(
+    callId: string,
+    decision: ToolDecision,
+    toolName?: string,
+  ): Promise<void> {
+    const name = (toolName || '').trim();
+    // Never broaden allow for the generic execute-tool meta-tool.
+    if (
+      (decision === 'allow_session' || decision === 'allow_workspace') &&
+      isExecuteToolMeta(name)
+    ) {
+      this.transport.resolvePermission(callId, 'allow');
+      return;
+    }
+    if (decision === 'allow_workspace') {
+      const root = this.workspaceRoot();
+      if (root && name) {
+        try {
+          allowToolInWorkspaceLocal(root, name);
+          await this.warnIfLocalSettingsNotGitignored(root);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.post({
+            type: 'error:banner',
+            message: `Failed to write workspace allow rule: ${message}`,
+            recoverable: true,
+          });
+        }
+      }
+    }
+    // Bind session/workspace MCP allows to the exact `{tool}_{server}` name only.
+    if ((decision === 'allow_session' || decision === 'allow_workspace') && name) {
+      this.transport.allowToolForSession(name);
+    }
+    this.transport.resolvePermission(callId, decision);
+  }
+
+  private async warnIfLocalSettingsNotGitignored(workspaceRoot: string): Promise<void> {
+    const already = this.context.workspaceState.get<boolean>(LOCAL_GITIGNORE_WARN_KEY, false);
+    if (already) {
+      return;
+    }
+    const rel = localSettingsRelPath();
+    const ignored = await isGitIgnored(workspaceRoot, rel);
+    if (ignored) {
+      return;
+    }
+    await this.context.workspaceState.update(LOCAL_GITIGNORE_WARN_KEY, true);
+    this.post({
+      type: 'error:banner',
+      message: `${rel} is not gitignored. Add it to .gitignore so workspace Allow rules (and any local MCP overrides) are not committed.`,
+      recoverable: true,
+    });
+  }
+
   private handleStepEvent(event: {
     callId: string;
     status: import('./types').StepStatus;
@@ -572,8 +727,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     command?: string;
     path?: string;
     kind?: import('./stepSummary').StepKind;
+    toolName?: string;
+    argsPreview?: string;
   }): void {
-    // Persist/post only the lightweight StepSummary — never stdout or file bodies.
+    // Persist only the lightweight StepSummary — never args payloads / stdout.
     const step = sanitizeStepSummary(event);
     upsertStep(this.currentTurnSteps, step);
     if (this.activeThreadId && this.currentTurnId) {
@@ -587,6 +744,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       type: 'step:update',
       turnId: this.currentTurnId || undefined,
       ...step,
+      toolName: event.toolName,
+      // Live UI only — intentionally omitted from threadStore sanitizer.
+      argsPreview: event.argsPreview,
     });
   }
 
@@ -677,6 +837,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.freshContext = false;
     if (thread) {
       this.activeThreadId = thread.id;
+      this.ensureTabOpen(thread.id);
       this.currentTurnSteps.clear();
       // Swap in this thread's in-memory review (or empty) so Session A never leaks into B.
       this.review?.importSnapshots(this.reviewByThread.get(thread.id) ?? new Map());
@@ -735,10 +896,31 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async handleThreadAction(
-    op: 'rename' | 'delete',
+    op: 'rename' | 'delete' | 'open' | 'closeTab',
     threadId: string,
     title?: string,
   ): Promise<void> {
+    if (op === 'closeTab') {
+      this.closeTab(threadId);
+      if (this.activeThreadId === threadId) {
+        const open = this.getOpenTabIds();
+        const nextId = open[open.length - 1];
+        if (nextId) {
+          await this.resumeThreadOrSession(nextId);
+        } else {
+          await this.newTask();
+        }
+      } else {
+        this.pushThreads();
+      }
+      return;
+    }
+
+    if (op === 'open') {
+      await this.resumeThreadOrSession(threadId);
+      return;
+    }
+
     const existing = this.threads.get(threadId);
     if (!existing) {
       return;
@@ -785,9 +967,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     this.threads.remove(threadId);
     this.reviewByThread.delete(threadId);
+    this.closeTab(threadId);
     if (this.activeThreadId === threadId) {
-      const next = this.threads.list()[0] ?? this.threads.create('New chat');
+      const open = this.getOpenTabIds();
+      const next =
+        (open[0] ? this.threads.get(open[0]) : undefined) ??
+        this.threads.list()[0] ??
+        this.threads.create('New chat');
       this.activeThreadId = next.id;
+      this.ensureTabOpen(next.id);
       this.activeSessionId = next.nativeSessionId;
       this.freshContext = false;
       this.currentTurnSteps.clear();
@@ -877,11 +1065,182 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private pushThreads(): void {
+    if (this.activeThreadId) {
+      this.ensureTabOpen(this.activeThreadId);
+    }
+    const openThreadIds = this.getOpenTabIds().filter((id) => Boolean(this.threads.get(id)));
+    if (openThreadIds.length !== this.getOpenTabIds().length) {
+      this.setOpenTabIds(openThreadIds);
+    }
     this.post({
       type: 'threads:list',
       activeThreadId: this.activeThreadId,
+      openThreadIds,
       threads: this.threads.list(),
     });
+  }
+
+  private buildSettingsView(): SettingsView {
+    const root = this.workspaceRoot();
+    const snap = loadAugmentSettings(root);
+    const localRules = root ? listLocalToolPermissions(root) : [];
+    const localNames = new Set(localRules.map((r) => r.toolName));
+    const homeRules = normalizeToolPermissions(
+      readJsoncFile(snap.sources.homePath)?.toolPermissions,
+    );
+    const workspaceRules = snap.sources.workspacePath
+      ? normalizeToolPermissions(readJsoncFile(snap.sources.workspacePath)?.toolPermissions)
+      : [];
+
+    const views: ToolPermissionView[] = [];
+    const seen = new Set<string>();
+    for (const rule of localRules) {
+      seen.add(rule.toolName);
+      views.push({
+        toolName: rule.toolName,
+        permissionType: String(rule.permission?.type ?? 'allow'),
+        source: 'local',
+        removable: true,
+      });
+    }
+    for (const rule of workspaceRules) {
+      if (seen.has(rule.toolName)) continue;
+      seen.add(rule.toolName);
+      views.push({
+        toolName: rule.toolName,
+        permissionType: String(rule.permission?.type ?? 'allow'),
+        source: 'workspace',
+        removable: false,
+      });
+    }
+    for (const rule of homeRules) {
+      if (seen.has(rule.toolName)) continue;
+      seen.add(rule.toolName);
+      views.push({
+        toolName: rule.toolName,
+        permissionType: String(rule.permission?.type ?? 'allow'),
+        source: 'home',
+        removable: false,
+      });
+    }
+    // Prefer merged snap list for anything missed.
+    for (const rule of snap.toolPermissions) {
+      if (seen.has(rule.toolName)) continue;
+      views.push({
+        toolName: rule.toolName,
+        permissionType: String(rule.permission?.type ?? 'allow'),
+        source: localNames.has(rule.toolName) ? 'local' : 'home',
+        removable: localNames.has(rule.toolName),
+      });
+    }
+
+    const risk = projectAugmentConfigRisk(root);
+    return {
+      defaultModel: snap.defaultModel || this.activeModel || undefined,
+      defaultEffort: snap.defaultThinkingLevel || this.activeEffort || undefined,
+      permissionPreset: this.permissionPreset,
+      compactionEnabled: snap.compactionEnabled ?? false,
+      toolPermissions: views,
+      indexingAllowDirs: snap.indexingAllowDirs,
+      homeSettingsPath: snap.sources.homePath,
+      localSettingsPath: snap.sources.localPath,
+      projectConfigWarning: risk.warning,
+    };
+  }
+
+  private async handleSettingsAction(
+    msg: Extract<WebviewToHostMessage, { type: 'settings:action' }>,
+  ): Promise<void> {
+    const root = this.workspaceRoot();
+    switch (msg.op) {
+      case 'get':
+        this.post({ type: 'settings:state', settings: this.buildSettingsView() });
+        return;
+      case 'setDefaultModel': {
+        const model = String(msg.value ?? '').trim();
+        if (!model || isVirtualAutoModel(model)) {
+          break;
+        }
+        updateHomeAugmentSettings({ defaultModel: model });
+        // One source of truth: clear stale VS Code override.
+        await vscode.workspace
+          .getConfiguration('auggieChat')
+          .update('defaultModel', '', vscode.ConfigurationTarget.Global);
+        this.applyDefaultsFromCatalog();
+        if (this.activeModel) {
+          try {
+            await this.transport.setModelBeforeTurn(
+              this.activeModel,
+              this.activeEffort || undefined,
+              { allowRespawn: true },
+            );
+          } catch {
+            // best-effort live apply
+          }
+        }
+        break;
+      }
+      case 'setDefaultEffort': {
+        const effort = String(msg.value ?? '').trim();
+        updateHomeAugmentSettings({ defaultThinkingLevel: effort || 'medium' });
+        await vscode.workspace
+          .getConfiguration('auggieChat')
+          .update('defaultEffort', '', vscode.ConfigurationTarget.Global);
+        this.applyDefaultsFromCatalog();
+        break;
+      }
+      case 'setPermissionPreset': {
+        const raw = String(msg.value ?? 'assisted').toLowerCase();
+        const next: PermissionPreset =
+          raw === 'strict' ? 'strict' : raw === 'autopilot' ? 'autopilot' : 'assisted';
+        this.permissionPreset = next;
+        await vscode.workspace
+          .getConfiguration('auggieChat')
+          .update('permissionPreset', next, vscode.ConfigurationTarget.Global);
+        try {
+          await this.transport.setPermissionPreset(next);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.post({
+            type: 'error:banner',
+            message: `Permission preset saved, but ACP reload failed: ${message}`,
+            recoverable: true,
+          });
+        }
+        break;
+      }
+      case 'setCompaction':
+        setHomeCompactionEnabled(Boolean(msg.value));
+        break;
+      case 'deleteLocalPermission':
+        if (root && msg.toolName) {
+          removeLocalToolPermission(root, msg.toolName);
+        }
+        break;
+      case 'openHomeSettings': {
+        const uri = vscode.Uri.file(this.buildSettingsView().homeSettingsPath);
+        await vscode.commands.executeCommand('vscode.open', uri);
+        break;
+      }
+      case 'openLocalSettings': {
+        const local =
+          this.buildSettingsView().localSettingsPath ||
+          (root ? path.join(root, '.augment', 'settings.local.json') : undefined);
+        if (local && root) {
+          if (!fs.existsSync(local)) {
+            allowToolInWorkspaceLocal(root, '__placeholder__');
+            removeLocalToolPermission(root, '__placeholder__');
+          }
+          await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(local));
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    this.post({ type: 'settings:state', settings: this.buildSettingsView() });
+    await this.refreshModels({ applyDefaults: true });
+    this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
   }
 
   private async refreshSessions(): Promise<void> {
@@ -912,6 +1271,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     try {
       const servers = await this.sessions.listMcpServers();
       this.post({ type: 'mcp:status', servers });
+      const risk = projectAugmentConfigRisk(this.workspaceRoot());
+      if (risk.warning) {
+        this.post({ type: 'mcp:warning', message: risk.warning });
+      }
     } catch {
       this.post({ type: 'mcp:status', servers: [] });
     }
@@ -959,6 +1322,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       contextPct: this.contextPct,
       cost: this.cost,
       freshContext: this.freshContext,
+      activeThreadId: this.activeThreadId,
     });
   }
 

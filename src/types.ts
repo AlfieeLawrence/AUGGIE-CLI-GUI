@@ -4,9 +4,10 @@
  */
 
 import type { ThinkingEffort } from './defaults';
+import type { PermissionPreset, ToolDecision } from './permissions';
 import type { StepKind, StepSummary } from './stepSummary';
 
-export type { ThinkingEffort, StepKind, StepSummary };
+export type { ThinkingEffort, StepKind, StepSummary, PermissionPreset, ToolDecision };
 
 // ─── Shared primitives ───────────────────────────────────────────────────────
 
@@ -18,15 +19,21 @@ export type ReviewFileStatus = 'added' | 'modified' | 'deleted';
 
 export type SessionOp = 'list' | 'new' | 'resume' | 'fork' | 'compact';
 
-export type ThreadOp = 'rename' | 'delete';
+export type ThreadOp = 'rename' | 'delete' | 'open' | 'closeTab';
 
 export type ReviewOp = 'keep' | 'undo' | 'diff';
 
 export type McpOp = 'refresh' | 'openConfig' | 'reloadSession';
 
-export type ToolDecision = 'allow' | 'deny';
-
-export type PermissionPreset = 'assisted' | 'strict';
+export type SettingsOp =
+  | 'get'
+  | 'setDefaultModel'
+  | 'setDefaultEffort'
+  | 'setPermissionPreset'
+  | 'setCompaction'
+  | 'deleteLocalPermission'
+  | 'openHomeSettings'
+  | 'openLocalSettings';
 
 export interface ReviewFile {
   path: string;
@@ -41,9 +48,13 @@ export interface SessionSummary {
   updatedAt: string;
 }
 
+export type McpOrigin = 'User' | 'Local' | 'Project';
+
 export interface McpServerStatus {
   name: string;
   status: string;
+  /** Where the server name was defined (never includes secrets). */
+  origin?: McpOrigin;
 }
 
 export interface CatalogModelInfo {
@@ -75,6 +86,40 @@ export interface ThreadSummary {
   messages: ThreadMessageView[];
 }
 
+export interface ToolPermissionView {
+  toolName: string;
+  permissionType: string;
+  source: 'home' | 'workspace' | 'local';
+  removable: boolean;
+}
+
+export interface SettingsView {
+  defaultModel?: string;
+  defaultEffort?: string;
+  permissionPreset: PermissionPreset;
+  compactionEnabled: boolean;
+  toolPermissions: ToolPermissionView[];
+  indexingAllowDirs: string[];
+  homeSettingsPath: string;
+  localSettingsPath?: string;
+  /** Muted warning when committed project settings define mcpServers / shellCommandPrefix. */
+  projectConfigWarning?: string;
+}
+
+/** Interactive approval prompt — independent of step-card classification. */
+export interface PendingApproval {
+  requestId: string;
+  callId: string;
+  label: string;
+  detail: string;
+  command?: string;
+  path?: string;
+  toolName?: string;
+  argsPreview?: string;
+  /** False for generic execute-tool meta — only Allow once / Deny. */
+  allowBroad: boolean;
+}
+
 // ─── Webview → Host ──────────────────────────────────────────────────────────
 
 export type WebviewToHostMessage =
@@ -92,6 +137,7 @@ export type WebviewToHostMessage =
       type: 'tool:approve';
       callId: string;
       decision: ToolDecision;
+      toolName?: string;
     }
   | {
       type: 'session:action';
@@ -112,6 +158,12 @@ export type WebviewToHostMessage =
   | {
       type: 'mcp:action';
       op: McpOp;
+    }
+  | {
+      type: 'settings:action';
+      op: SettingsOp;
+      value?: string | boolean;
+      toolName?: string;
     }
   | {
       type: 'files:search';
@@ -147,6 +199,24 @@ export type HostToWebviewMessage =
       path?: string;
       kind?: StepKind;
       diffCounts?: { additions?: number; deletions?: number };
+      toolName?: string;
+      /** Live approval UI only — redacted JSON args; never persisted to threadStore. */
+      argsPreview?: string;
+    }
+  | {
+      type: 'mcp:warning';
+      message: string;
+    }
+  | {
+      type: 'approval:request';
+      approval: PendingApproval;
+    }
+  | {
+      type: 'approval:resolved';
+      requestId: string;
+    }
+  | {
+      type: 'approval:clear';
     }
   | {
       type: 'turn:state';
@@ -157,6 +227,7 @@ export type HostToWebviewMessage =
       contextPct?: number;
       cost?: string;
       freshContext?: boolean;
+      activeThreadId?: string;
     }
   | {
       type: 'review:files';
@@ -194,12 +265,17 @@ export type HostToWebviewMessage =
   | {
       type: 'threads:list';
       activeThreadId?: string;
+      openThreadIds: string[];
       threads: ThreadSummary[];
     }
   | {
       type: 'thread:show';
       thread: ThreadSummary;
       freshContext?: boolean;
+    }
+  | {
+      type: 'settings:state';
+      settings: SettingsView;
     }
   | {
       type: 'feed:divider';

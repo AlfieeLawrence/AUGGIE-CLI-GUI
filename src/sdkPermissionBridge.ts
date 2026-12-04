@@ -126,6 +126,8 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
     const capturedHandler = handlerForNextClient;
     const terminals = terminalServiceForNextClient;
     if (capturedHandler) {
+      // Assisted/Strict/Autopilot policy (path-gated file ops, MCP ask-user) is enforced
+      // inside AcpTransport.handlePermissionRequest → permissions.shouldAutoAllowPermission.
       client.requestPermission = capturedHandler;
     }
     if (terminals) {
@@ -157,7 +159,7 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
         protocolVersion: base.protocolVersion ?? PROTOCOL_VERSION,
         clientInfo: {
           name: 'auggie-local-chat',
-          version: '2.1.11',
+          version: '2.2.0',
         },
         clientCapabilities: caps,
       };

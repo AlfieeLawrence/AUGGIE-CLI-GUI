@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Fast, credit-efficient Cursor/Copilot-style GUI wrapper for the Auggie CLI 1.x. The extension owns UI + warm ACP transport; Auggie owns sessions, history, indexing, rules, and MCP.",
-  "version": "2.1.11",
+  "version": "2.2.0",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -87,10 +87,10 @@
         },
         "auggieChat.defaultEffort": {
           "type": "string",
-          "default": "medium",
+          "default": "",
           "enum": ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
           "enumDescriptions": [
-            "Model/account default (omit --thinking when possible)",
+            "Use ~/.augment/settings.json (defaultThinkingLevel / reasoningEffortPreferences)",
             "Off",
             "Minimal",
             "Low",
@@ -99,11 +99,11 @@
             "Extra high",
             "Max"
           ],
-          "description": "Default thinking effort. Validated against the selected model's supported effortLevels with safe fallback."
+          "description": "Optional VS Code override for thinking effort. Empty defers to native Auggie settings.json, then the live catalog."
         },
         "auggieChat.thinkingEffort": {
           "type": "string",
-          "default": "medium",
+          "default": "",
           "enum": ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
           "description": "Deprecated alias for auggieChat.defaultEffort.",
           "deprecationMessage": "Use auggieChat.defaultEffort instead."
@@ -111,12 +111,13 @@
         "auggieChat.permissionPreset": {
           "type": "string",
           "default": "assisted",
-          "enum": ["assisted", "strict"],
+          "enum": ["assisted", "strict", "autopilot"],
           "enumDescriptions": [
-            "Ask on bash and execute-tool (file edits apply in place for Keep/Undo)",
-            "Also ask on edit and write file tools"
+            "Auto-allow workspace file ops; ask on bash and MCP tools",
+            "Ask on edit, write, bash, and MCP tools",
+            "Auto-allow ACP permission prompts (native deny rules still apply); steps still stream live"
           ],
-          "description": "CLI-native Auggie --permission preset. Does not inject prompt modes."
+          "description": "CLI-native Auggie --permission preset plus in-process Assisted/Autopilot handling. Does not inject prompt modes."
         },
         "auggieChat.enableToolSearch": {
           "type": "boolean",

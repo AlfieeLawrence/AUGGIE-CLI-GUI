@@ -2,16 +2,25 @@ import { marked } from 'marked';
 import type {
   CatalogModelInfo,
   HostToWebviewMessage,
+  PendingApproval,
   PermissionPreset,
   ReviewFile,
+  SettingsView,
   StepKind,
   StepSummary,
   ThinkingEffort,
   ThreadSummary,
+  ToolDecision,
   WebviewToHostMessage,
 } from '../src/types';
 import { formatModelEffortBadge } from '../src/defaults';
-import { classifyStepKind, summarizeSteps, upsertStep } from '../src/stepSummary';
+import { PendingApprovalsStore, shouldKeepStepsExpanded } from '../src/pendingApprovals';
+import {
+  classifyStepKind,
+  isSyntheticApprovalEcho,
+  summarizeSteps,
+  upsertStep,
+} from '../src/stepSummary';
 
 declare function acquireVsCodeApi(): {
   postMessage(msg: WebviewToHostMessage): void;
@@ -32,11 +41,21 @@ try {
 
 interface StepState extends StepSummary {
   open?: boolean;
+  toolName?: string;
+  /** Live approval UI only — never persisted. */
+  argsPreview?: string;
 }
+
+const SETTINGS_EFFORT_OPTIONS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const;
 
 interface McpServer {
   name: string;
   status: string;
+  origin?: 'User' | 'Local' | 'Project';
+}
+
+function isExecuteToolMetaName(toolName: string | undefined): boolean {
+  return /^(execute-tool|execute_tool)$/i.test((toolName || '').trim());
 }
 
 const ICONS = {
@@ -55,6 +74,7 @@ const ICONS = {
     '<svg viewBox="0 0 16 16"><path d="M4 8h7.5A2.5 2.5 0 0 0 14 5.5v0A2.5 2.5 0 0 0 11.5 3H9"/><path d="M4 8 6.5 5.5M4 8l2.5 2.5"/></svg>',
   rename: '<svg viewBox="0 0 16 16"><path d="M3 12.5 12.5 3l1.5 1.5L4.5 14H3z"/></svg>',
   trash: '<svg viewBox="0 0 16 16"><path d="M3.5 5h9M6 5V3.5h4V5M5 5.5l.5 7h5l.5-7"/></svg>',
+  gear: '<svg viewBox="0 0 16 16"><path d="M6.4 1.8h3.2l.35 1.45 1.35.55 1.25-.9 1.6 1.6-.9 1.25.55 1.35 1.45.35v3.2l-1.45.35-.55 1.35.9 1.25-1.6 1.6-1.25-.9-1.35.55-.35 1.45H6.4l-.35-1.45-1.35-.55-1.25.9-1.6-1.6.9-1.25L2.2 9.6 1.8 9.25V6.05l1.45-.35.55-1.35-.9-1.25 1.6-1.6 1.25.9 1.35-.55z"/><circle cx="8" cy="8" r="2.1"/></svg>',
 };
 
 const state = {
@@ -71,15 +91,22 @@ const state = {
   liveSteps: new Map<string, StepSummary>() as Map<string, StepState>,
   liveStepsOpen: true,
   liveTurnId: '' as string,
+  /** Blocking approvals — independent of step cards / collapse. */
+  pendingApprovals: new PendingApprovalsStore(),
   review: [] as ReviewFile[],
   reviewOpen: false,
   threads: [] as ThreadSummary[],
+  openThreadIds: [] as string[],
   activeThreadId: undefined as string | undefined,
+  runningThreadId: undefined as string | undefined,
   models: [] as CatalogModelInfo[],
   defaultModelId: undefined as string | undefined,
   mcp: [] as McpServer[],
+  mcpWarning: undefined as string | undefined,
+  settings: undefined as SettingsView | undefined,
   historyOpen: false,
   mcpOpen: false,
+  settingsOpen: false,
   ctxOpen: false,
   streamPlain: '',
   streamTurnId: '',
@@ -154,14 +181,16 @@ freshPill.title = 'UI history is shown; the agent session started fresh';
 const actions = el('div', 'chrome-actions');
 const btnHistory = iconBtn('Chat history', ICONS.history, 'chrome-history');
 const btnMcp = iconBtn('MCP servers', ICONS.mcp, 'chrome-mcp');
+const btnSettings = iconBtn('Settings', ICONS.gear, 'chrome-settings');
 const btnNew = iconBtn('New chat', ICONS.plus, 'chrome-new');
 const btnReload = iconBtn('Reload session', ICONS.reload, 'chrome-reload');
-actions.append(btnHistory, btnMcp, btnNew, btnReload);
+actions.append(btnHistory, btnMcp, btnSettings, btnNew, btnReload);
 chromeEl.append(titleEl, freshPill, actions);
 
 btnHistory.addEventListener('click', () => {
   state.historyOpen = !state.historyOpen;
   state.mcpOpen = false;
+  state.settingsOpen = false;
   state.ctxOpen = false;
   renderPanels();
   renderCtxPopover();
@@ -170,14 +199,25 @@ btnHistory.addEventListener('click', () => {
 btnMcp.addEventListener('click', () => {
   state.mcpOpen = !state.mcpOpen;
   state.historyOpen = false;
+  state.settingsOpen = false;
   state.ctxOpen = false;
   renderPanels();
   renderCtxPopover();
   if (state.mcpOpen) post({ type: 'mcp:action', op: 'refresh' });
 });
+btnSettings.addEventListener('click', () => {
+  state.settingsOpen = !state.settingsOpen;
+  state.historyOpen = false;
+  state.mcpOpen = false;
+  state.ctxOpen = false;
+  renderPanels();
+  renderCtxPopover();
+  if (state.settingsOpen) post({ type: 'settings:action', op: 'get' });
+});
 btnNew.addEventListener('click', () => {
   state.historyOpen = false;
   state.mcpOpen = false;
+  state.settingsOpen = false;
   renderPanels();
   clearTranscript();
   showEmptyState();
@@ -189,13 +229,19 @@ btnReload.addEventListener('click', () => post({ type: 'mcp:action', op: 'reload
 
 // ── App body ─────────────────────────────────────────────────────────────────
 
+const tabBar = el('div', 'tab-bar');
+tabBar.id = 'tab-bar';
 const historyPanel = el('div', 'panel');
 historyPanel.id = 'history-panel';
 const mcpPanel = el('div', 'panel');
 mcpPanel.id = 'mcp-panel';
+const settingsPanel = el('div', 'panel');
+settingsPanel.id = 'settings-panel';
 const bannerHost = el('div');
 const transcript = el('div', 'transcript');
 const reviewDock = el('div', 'review-dock hidden');
+const approvalDock = el('div', 'approval-dock hidden');
+approvalDock.id = 'approval-dock';
 const emptyState = el('div', 'empty-state');
 emptyState.innerHTML = `<strong>How can I help?</strong>Plan, build, or ask about your code. Use @ to attach files.`;
 
@@ -246,8 +292,8 @@ modelEffort.append(modelSelect, effortDot, effortSelect);
 const permSelect = el('select', 'pill-select perm-select') as HTMLSelectElement;
 permSelect.setAttribute('aria-label', 'Permission preset');
 permSelect.title =
-  'Assisted asks on bash & tools. Strict also asks on edit & write. Wired via Auggie --permission only.';
-permSelect.innerHTML = `<option value="assisted">Assisted</option><option value="strict">Strict</option>`;
+  'Assisted auto-allows file ops and asks on bash & tools. Strict also asks on edit & write. Autopilot auto-allows ACP asks. Hard deny rules in Augment settings always apply.';
+permSelect.innerHTML = `<option value="assisted">Assisted</option><option value="strict">Strict</option><option value="autopilot">Autopilot</option>`;
 permSelect.value = state.permissionPreset;
 permSelect.addEventListener('change', () => {
   state.permissionPreset = permSelect.value as PermissionPreset;
@@ -285,12 +331,24 @@ const suggest = el('div', 'suggest');
 composerCard.append(textarea, footer, ctxPopover, suggest);
 composerWrap.appendChild(composerCard);
 
-app.append(historyPanel, mcpPanel, bannerHost, transcript, reviewDock, composerWrap);
+app.append(
+  tabBar,
+  historyPanel,
+  mcpPanel,
+  settingsPanel,
+  bannerHost,
+  transcript,
+  reviewDock,
+  approvalDock,
+  composerWrap,
+);
 showEmptyState();
 renderModelOptions();
 renderChrome();
+renderTabs();
 renderCtxRing();
 renderReview();
+renderApprovalDock();
 
 let assistantEl: HTMLDivElement | null = null;
 /** Live steps host mounted above the in-flight assistant message. */
@@ -385,6 +443,7 @@ function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
     }
   }
   renderChrome();
+  renderTabs();
   renderPanels();
 }
 
@@ -657,25 +716,104 @@ function renderCtxPopover(): void {
   ctxPopover.append(pctRow, costRow, compact);
 }
 
+function renderApprovalDock(): void {
+  approvalDock.innerHTML = '';
+  const list = state.pendingApprovals.list();
+  if (!list.length) {
+    approvalDock.classList.add('hidden');
+    return;
+  }
+  approvalDock.classList.remove('hidden');
+  approvalDock.appendChild(el('div', 'approval-dock-title', 'Approval required'));
+  for (const approval of list) {
+    approvalDock.appendChild(renderApprovalCard(approval));
+  }
+}
+
+function renderApprovalCard(approval: PendingApproval): HTMLElement {
+  const card = el('div', 'approval-card');
+  const title = el(
+    'div',
+    'approval-title',
+    approval.command || approval.label || approval.toolName || 'Tool request',
+  );
+  const detail = el(
+    'pre',
+    'approval-detail',
+    [approval.command, approval.path, approval.argsPreview, approval.detail]
+      .filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i)
+      .join('\n\n'),
+  );
+  const actions = el('div', 'approval-actions');
+  const decisions: Array<{ label: string; decision: ToolDecision; muted?: boolean }> =
+    approval.allowBroad
+      ? [
+          { label: 'Allow once', decision: 'allow' },
+          { label: 'Allow for session', decision: 'allow_session' },
+          { label: 'Allow for workspace', decision: 'allow_workspace' },
+          { label: 'Deny', decision: 'deny', muted: true },
+        ]
+      : [
+          { label: 'Allow once', decision: 'allow' },
+          { label: 'Deny', decision: 'deny', muted: true },
+        ];
+  for (const item of decisions) {
+    const btn = el(
+      'button',
+      item.muted ? 'text-btn muted' : 'text-btn',
+      item.label,
+    ) as HTMLButtonElement;
+    btn.type = 'button';
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.pendingApprovals.resolve(approval.requestId);
+      renderApprovalDock();
+      renderLiveSteps();
+      post({
+        type: 'tool:approve',
+        callId: approval.callId,
+        decision: item.decision,
+        ...(approval.toolName ? { toolName: approval.toolName } : {}),
+      });
+      if (approval.command) {
+        post({ type: 'terminal:focus', callId: approval.callId });
+      }
+    });
+    actions.appendChild(btn);
+  }
+  card.append(title, detail, actions);
+  return card;
+}
+
 function renderLiveSteps(): void {
-  if (state.liveSteps.size === 0) {
+  const visibleSteps = [...state.liveSteps.values()].filter(
+    (s) => !isSyntheticApprovalEcho(s.label) && s.status !== 'pending_approval',
+  );
+  if (visibleSteps.length === 0) {
     liveStepsHost?.remove();
     liveStepsHost = null;
     return;
   }
   const host = ensureLiveStepsHost();
   host.innerHTML = '';
+  const forceOpen = shouldKeepStepsExpanded({
+    turnRunning: state.running,
+    pendingApprovalCount: state.pendingApprovals.size,
+  });
+  if (forceOpen) state.liveStepsOpen = true;
   host.classList.toggle('collapsed', !state.liveStepsOpen);
 
   const toggle = el(
     'button',
     'steps-toggle text-btn muted',
     state.liveStepsOpen
-      ? summarizeSteps([...state.liveSteps.values()]) || 'Hide steps'
-      : summarizeSteps([...state.liveSteps.values()]) || 'Show steps',
+      ? summarizeSteps(visibleSteps) || 'Hide steps'
+      : summarizeSteps(visibleSteps) || 'Show steps',
   ) as HTMLButtonElement;
   toggle.type = 'button';
+  toggle.disabled = forceOpen;
   toggle.addEventListener('click', () => {
+    if (forceOpen) return;
     state.liveStepsOpen = !state.liveStepsOpen;
     renderLiveSteps();
   });
@@ -686,8 +824,8 @@ function renderLiveSteps(): void {
   }
 
   const body = el('div', 'step-body');
-  for (const step of state.liveSteps.values()) {
-    body.appendChild(renderStepCard(step));
+  for (const step of visibleSteps) {
+    body.appendChild(renderStepCard(step as StepState));
   }
   host.appendChild(body);
 }
@@ -730,37 +868,21 @@ function renderToolCard(step: StepState): HTMLElement {
   summary.appendChild(el('span', 'status-dot'));
   summary.appendChild(el('span', 'prompt', '>_'));
   const headline =
+    step.toolName ||
     step.command ||
     (step.path ? basename(step.path) : '') ||
     step.label ||
     'Tool';
   summary.appendChild(el('span', 'cmd', headline));
-  if (step.status === 'pending_approval') {
-    const actionsRow = el('div', 'step-actions');
-    const allow = el('button', 'text-btn', 'Allow') as HTMLButtonElement;
-    const deny = el('button', 'text-btn muted', 'Deny') as HTMLButtonElement;
-    allow.type = 'button';
-    deny.type = 'button';
-    allow.addEventListener('click', (e) => {
-      e.stopPropagation();
-      // Optimistic in-place update — remove Allow? immediately.
-      step.status = 'running';
-      upsertStep(state.liveSteps, step);
-      renderLiveSteps();
-      post({ type: 'tool:approve', callId: step.callId, decision: 'allow' });
-    });
-    deny.addEventListener('click', (e) => {
-      e.stopPropagation();
-      step.status = 'done';
-      step.label = `Denied · ${step.command || step.path || step.label}`;
-      upsertStep(state.liveSteps, step);
-      renderLiveSteps();
-      post({ type: 'tool:approve', callId: step.callId, decision: 'deny' });
-    });
-    actionsRow.append(allow, deny);
-    summary.appendChild(actionsRow);
-  } else if (step.status === 'running' || step.status === 'done') {
-    summary.appendChild(el('span', 'step-badge', step.status === 'done' ? 'done' : 'running'));
+  // Allow/Deny live only in the dedicated approval dock — never on step cards.
+  if (step.status === 'running' || step.status === 'done' || step.status === 'error') {
+    summary.appendChild(
+      el(
+        'span',
+        'step-badge',
+        step.status === 'done' ? 'done' : step.status === 'error' ? 'error' : 'running',
+      ),
+    );
   }
   summary.addEventListener('click', () => {
     step.open = !step.open;
@@ -769,10 +891,14 @@ function renderToolCard(step: StepState): HTMLElement {
       post({ type: 'terminal:focus', callId: step.callId });
     }
   });
-  const previewBits = [step.command, step.path, step.label].filter(
-    (v, i, arr) => Boolean(v) && arr.indexOf(v) === i,
-  );
-  const preview = el('div', 'preview', previewBits.join('\n') || headline);
+  const previewBits = [
+    step.toolName ? `tool: ${step.toolName}` : '',
+    step.command,
+    step.path,
+    step.argsPreview,
+    step.label,
+  ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
+  const preview = el('div', 'preview', previewBits.join('\n\n') || headline);
   card.append(summary, preview);
   if (step.open) card.classList.add('open');
   return card;
@@ -885,13 +1011,290 @@ function renderReview(): void {
   reviewDock.append(bar, body);
 }
 
+function truncateTabTitle(title: string, max = 18): string {
+  const t = (title || 'New chat').trim() || 'New chat';
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+}
+
+function resolveOpenThreadIds(): string[] {
+  const fromMsg = Array.isArray(state.openThreadIds) ? state.openThreadIds.filter(Boolean) : [];
+  if (fromMsg.length) return fromMsg;
+  if (state.activeThreadId) return [state.activeThreadId];
+  return [];
+}
+
+function renderTabs(): void {
+  tabBar.innerHTML = '';
+  const openIds = resolveOpenThreadIds();
+  const tabsRow = el('div', 'tab-bar-scroll');
+  const turnLocked =
+    state.running &&
+    Boolean(state.runningThreadId || state.activeThreadId) &&
+    (state.runningThreadId || state.activeThreadId) === state.activeThreadId;
+
+  for (const threadId of openIds) {
+    const thread = state.threads.find((t) => t.id === threadId);
+    const title = thread?.title || 'New chat';
+    const isActive = threadId === state.activeThreadId;
+    const lockedOther = turnLocked && !isActive;
+    const tab = el(
+      'div',
+      `tab${isActive ? ' active' : ''}${lockedOther ? ' muted' : ''}`,
+    );
+    tab.title = lockedOther ? `${title} (wait for turn to finish)` : title;
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    if (lockedOther) tab.setAttribute('aria-disabled', 'true');
+
+    const label = el('button', 'tab-label', truncateTabTitle(title)) as HTMLButtonElement;
+    label.type = 'button';
+    label.title = tab.title;
+    label.disabled = lockedOther;
+    label.addEventListener('click', () => {
+      if (lockedOther || threadId === state.activeThreadId) return;
+      post({ type: 'thread:action', op: 'open', threadId });
+    });
+    tab.appendChild(label);
+
+    if (
+      isActive &&
+      state.running &&
+      (state.runningThreadId === threadId ||
+        (!state.runningThreadId && state.activeThreadId === threadId))
+    ) {
+      tab.appendChild(el('span', 'tab-spinner'));
+    }
+
+    const close = el('button', 'tab-close', '×') as HTMLButtonElement;
+    close.type = 'button';
+    close.title = 'Close tab';
+    close.addEventListener('click', (e) => {
+      e.stopPropagation();
+      post({ type: 'thread:action', op: 'closeTab', threadId });
+    });
+    tab.appendChild(close);
+    tabsRow.appendChild(tab);
+  }
+
+  const addTab = el('button', 'tab-add') as HTMLButtonElement;
+  addTab.type = 'button';
+  addTab.title = 'New chat';
+  addTab.innerHTML = ICONS.plus;
+  addTab.disabled = turnLocked;
+  addTab.addEventListener('click', () => {
+    if (turnLocked) return;
+    post({ type: 'session:action', op: 'new' });
+  });
+
+  tabBar.append(tabsRow, addTab);
+}
+
+function renderSettingsPanel(): void {
+  settingsPanel.innerHTML = '';
+  if (!state.settingsOpen) return;
+
+  const head = el('div', 'panel-head');
+  head.appendChild(el('span', '', 'Settings'));
+  const close = iconBtn('Close', '✕');
+  close.addEventListener('click', () => {
+    state.settingsOpen = false;
+    renderPanels();
+  });
+  head.appendChild(close);
+  settingsPanel.appendChild(head);
+
+  const body = el('div', 'panel-list settings-form');
+  const settings = state.settings;
+  if (!settings) {
+    body.appendChild(el('div', 'panel-empty', 'Loading settings…'));
+    settingsPanel.appendChild(body);
+    return;
+  }
+
+  const projectWarn = settings.projectConfigWarning || state.mcpWarning;
+  if (projectWarn) {
+    body.appendChild(el('div', 'panel-warn muted', projectWarn));
+  }
+
+  const modelRow = el('div', 'settings-row');
+  modelRow.appendChild(el('label', 'settings-label', 'Default Model'));
+  const modelSel = el('select', 'settings-select') as HTMLSelectElement;
+  modelSel.setAttribute('aria-label', 'Default Model');
+  if (!state.models.length) {
+    const opt = el('option', '', 'Loading models…') as HTMLOptionElement;
+    opt.value = '';
+    opt.disabled = true;
+    modelSel.appendChild(opt);
+    modelSel.disabled = true;
+  } else {
+    for (const model of state.models) {
+      const opt = el('option', '', model.label || model.id) as HTMLOptionElement;
+      opt.value = model.id;
+      modelSel.appendChild(opt);
+    }
+    const preferred =
+      (settings.defaultModel &&
+        state.models.some((m) => m.id === settings.defaultModel) &&
+        settings.defaultModel) ||
+      state.defaultModelId ||
+      state.models[0]?.id ||
+      '';
+    modelSel.value = preferred;
+  }
+  modelSel.addEventListener('change', () => {
+    if (state.settings) state.settings = { ...state.settings, defaultModel: modelSel.value };
+    post({ type: 'settings:action', op: 'setDefaultModel', value: modelSel.value });
+    renderSettingsPanel();
+  });
+  modelRow.appendChild(modelSel);
+  body.appendChild(modelRow);
+
+  const effortRow = el('div', 'settings-row');
+  effortRow.appendChild(el('label', 'settings-label', 'Default Thinking / Effort'));
+  const effortSel = el('select', 'settings-select') as HTMLSelectElement;
+  effortSel.setAttribute('aria-label', 'Default Thinking Effort');
+  const selectedModel =
+    state.models.find((m) => m.id === modelSel.value) ||
+    state.models.find((m) => m.id === settings.defaultModel);
+  const modelLevels = (selectedModel?.effortLevels || [])
+    .map((v) => v.trim().toLowerCase())
+    .filter(Boolean);
+  const effortOptions = SETTINGS_EFFORT_OPTIONS.filter((level) =>
+    modelLevels.length ? modelLevels.includes(level) : true,
+  );
+  const efforts: string[] = effortOptions.length
+    ? [...effortOptions]
+    : [...SETTINGS_EFFORT_OPTIONS];
+  for (const level of efforts) {
+    const opt = el('option', '', level) as HTMLOptionElement;
+    opt.value = level;
+    effortSel.appendChild(opt);
+  }
+  const wantEffort = (settings.defaultEffort || '').trim().toLowerCase();
+  effortSel.value = efforts.includes(wantEffort)
+    ? wantEffort
+    : efforts.includes('medium')
+      ? 'medium'
+      : efforts[0] || 'medium';
+  effortSel.addEventListener('change', () => {
+    post({ type: 'settings:action', op: 'setDefaultEffort', value: effortSel.value });
+  });
+  effortRow.appendChild(effortSel);
+  body.appendChild(effortRow);
+
+  const permRow = el('div', 'settings-row');
+  permRow.appendChild(el('label', 'settings-label', 'Default Permission Mode'));
+  const permSel = el('select', 'settings-select') as HTMLSelectElement;
+  permSel.setAttribute('aria-label', 'Default Permission Mode');
+  permSel.innerHTML = `<option value="assisted">Assisted</option><option value="strict">Strict</option><option value="autopilot">Autopilot</option>`;
+  permSel.value = settings.permissionPreset || 'assisted';
+  permSel.addEventListener('change', () => {
+    post({
+      type: 'settings:action',
+      op: 'setPermissionPreset',
+      value: permSel.value,
+    });
+  });
+  permRow.appendChild(permSel);
+  body.appendChild(permRow);
+  body.appendChild(
+    el(
+      'div',
+      'settings-note',
+      'Hard deny rules in Augment settings always apply, even in Autopilot.',
+    ),
+  );
+
+  const compactRow = el('div', 'settings-row settings-row-toggle');
+  compactRow.appendChild(el('label', 'settings-label', 'Auto-Compact'));
+  const compactToggle = el('input') as HTMLInputElement;
+  compactToggle.type = 'checkbox';
+  compactToggle.checked = Boolean(settings.compactionEnabled);
+  compactToggle.addEventListener('change', () => {
+    post({
+      type: 'settings:action',
+      op: 'setCompaction',
+      value: compactToggle.checked,
+    });
+  });
+  compactRow.appendChild(compactToggle);
+  body.appendChild(compactRow);
+
+  body.appendChild(el('div', 'settings-section-title', 'Tool Permissions Overview'));
+  if (!settings.toolPermissions.length) {
+    body.appendChild(el('div', 'panel-empty', 'No tool permissions configured.'));
+  } else {
+    for (const rule of settings.toolPermissions) {
+      const row = el('div', 'settings-perm-row');
+      const info = el('div', 'settings-perm-info');
+      info.appendChild(el('span', 'settings-perm-name', rule.toolName));
+      info.appendChild(
+        el('span', 'settings-perm-meta', `${rule.permissionType} · ${rule.source}`),
+      );
+      row.appendChild(info);
+      if (rule.removable) {
+        const del = el('button', 'text-btn muted', 'Delete') as HTMLButtonElement;
+        del.type = 'button';
+        del.addEventListener('click', () => {
+          post({
+            type: 'settings:action',
+            op: 'deleteLocalPermission',
+            toolName: rule.toolName,
+          });
+        });
+        row.appendChild(del);
+      }
+      body.appendChild(row);
+    }
+  }
+
+  const fileActions = el('div', 'settings-actions');
+  const openHome = el('button', 'text-btn', 'Open ~/.augment/settings.json') as HTMLButtonElement;
+  openHome.type = 'button';
+  openHome.addEventListener('click', () =>
+    post({ type: 'settings:action', op: 'openHomeSettings' }),
+  );
+  const openLocal = el(
+    'button',
+    'text-btn',
+    'Open .augment/settings.local.json',
+  ) as HTMLButtonElement;
+  openLocal.type = 'button';
+  openLocal.addEventListener('click', () =>
+    post({ type: 'settings:action', op: 'openLocalSettings' }),
+  );
+  fileActions.append(openHome, openLocal);
+  body.appendChild(fileActions);
+
+  body.appendChild(el('div', 'settings-section-title', 'Indexed Directories'));
+  if (!settings.indexingAllowDirs.length) {
+    body.appendChild(el('div', 'panel-empty', 'No indexed directories listed.'));
+  } else {
+    const list = el('ul', 'settings-dirs');
+    for (const dir of settings.indexingAllowDirs) {
+      list.appendChild(el('li', '', dir));
+    }
+    body.appendChild(list);
+  }
+
+  settingsPanel.appendChild(body);
+}
+
 function renderPanels(): void {
   btnHistory.classList.toggle('active', state.historyOpen);
   btnMcp.classList.toggle('active', state.mcpOpen);
+  btnSettings.classList.toggle('active', state.settingsOpen);
   historyPanel.classList.toggle('open', state.historyOpen);
   mcpPanel.classList.toggle('open', state.mcpOpen);
+  settingsPanel.classList.toggle('open', state.settingsOpen);
   historyPanel.innerHTML = '';
   mcpPanel.innerHTML = '';
+
+  if (state.settingsOpen) {
+    renderSettingsPanel();
+  } else {
+    settingsPanel.innerHTML = '';
+  }
 
   if (state.historyOpen) {
     const head = el('div', 'panel-head');
@@ -974,6 +1377,15 @@ function renderPanels(): void {
     reload.addEventListener('click', () => post({ type: 'mcp:action', op: 'reloadSession' }));
     actionsRow.append(openCfg, reload);
     list.appendChild(actionsRow);
+    if (state.mcpWarning || state.settings?.projectConfigWarning) {
+      list.appendChild(
+        el(
+          'div',
+          'panel-warn muted',
+          state.mcpWarning || state.settings?.projectConfigWarning || '',
+        ),
+      );
+    }
     if (!state.mcp.length) {
       list.appendChild(
         el(
@@ -985,7 +1397,12 @@ function renderPanels(): void {
     } else {
       for (const server of state.mcp) {
         const row = el('div', 'mcp-row');
-        row.append(el('span', '', server.name), el('span', '', server.status));
+        // Names + origin + status only — never headers/env.
+        const origin = server.origin ? ` · ${server.origin}` : '';
+        row.append(
+          el('span', '', server.name),
+          el('span', 'muted', `${server.status}${origin}`),
+        );
         list.appendChild(row);
       }
     }
@@ -1074,10 +1491,18 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       scheduleMarkdown();
       break;
     case 'step:update': {
+      // Never materialize synthetic "requires approval" echoes as step cards.
+      if (
+        isSyntheticApprovalEcho(msg.label) ||
+        isSyntheticApprovalEcho(msg.toolName) ||
+        msg.status === 'pending_approval'
+      ) {
+        break;
+      }
       if (msg.turnId && msg.turnId !== state.liveTurnId) {
         state.liveTurnId = msg.turnId;
       }
-      const prev = state.liveSteps.get(msg.callId);
+      const prev = state.liveSteps.get(msg.callId) as StepState | undefined;
       upsertStep(state.liveSteps, {
         callId: msg.callId,
         status: msg.status,
@@ -1087,11 +1512,36 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         kind: msg.kind ?? prev?.kind,
         diffCounts: msg.diffCounts ?? prev?.diffCounts,
       });
-      const updated = state.liveSteps.get(msg.callId);
-      if (updated && prev?.open) updated.open = prev.open;
+      const updated = state.liveSteps.get(msg.callId) as StepState | undefined;
+      if (updated) {
+        if (prev?.open) updated.open = prev.open;
+        const toolName = msg.toolName ?? prev?.toolName;
+        if (toolName) updated.toolName = toolName;
+        const argsPreview = msg.argsPreview ?? prev?.argsPreview;
+        if (argsPreview) updated.argsPreview = argsPreview;
+      }
       renderLiveSteps();
       break;
     }
+    case 'approval:request':
+      state.pendingApprovals.upsert(msg.approval);
+      renderApprovalDock();
+      renderLiveSteps();
+      break;
+    case 'approval:resolved':
+      state.pendingApprovals.resolve(msg.requestId);
+      renderApprovalDock();
+      renderLiveSteps();
+      break;
+    case 'approval:clear':
+      state.pendingApprovals.clear();
+      renderApprovalDock();
+      renderLiveSteps();
+      break;
+    case 'mcp:warning':
+      state.mcpWarning = msg.message;
+      if (state.mcpOpen || state.settingsOpen) renderPanels();
+      break;
     case 'turn:state':
       state.running = msg.status === 'running';
       state.activeModel = msg.activeModel;
@@ -1100,18 +1550,27 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       state.contextPct = msg.contextPct;
       state.cost = msg.cost;
       if (msg.freshContext != null) state.freshContext = msg.freshContext;
+      if (msg.activeThreadId) state.activeThreadId = msg.activeThreadId;
       if (msg.status === 'running') {
+        state.runningThreadId = msg.activeThreadId || state.activeThreadId;
         state.streamModel = msg.activeModel;
         state.streamEffort = msg.activeEffort || state.thinkingEffort;
+      } else {
+        state.runningThreadId = undefined;
       }
       renderChrome();
+      renderTabs();
       renderCtxRing();
       if (msg.status === 'idle') {
+        state.pendingApprovals.clear();
+        renderApprovalDock();
         if (state.streamPlain) {
           paintStream(false);
           finalizeStreamBadge();
         }
         collapseLiveStepsIntoHistory();
+      } else {
+        renderLiveSteps();
       }
       break;
     case 'review:files':
@@ -1125,8 +1584,18 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       const previous = state.activeThreadId;
       state.threads = msg.threads;
       state.activeThreadId = msg.activeThreadId;
+      const openIds = Array.isArray(msg.openThreadIds)
+        ? msg.openThreadIds.filter(Boolean)
+        : [];
+      state.openThreadIds =
+        openIds.length > 0
+          ? openIds
+          : msg.activeThreadId
+            ? [msg.activeThreadId]
+            : [];
       renderPanels();
       renderChrome();
+      renderTabs();
       if (msg.activeThreadId) {
         const active = msg.threads.find((t) => t.id === msg.activeThreadId);
         if (
@@ -1141,6 +1610,14 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       }
       break;
     }
+    case 'settings:state':
+      state.settings = msg.settings;
+      if (msg.settings.permissionPreset) {
+        state.permissionPreset = msg.settings.permissionPreset;
+        permSelect.value = msg.settings.permissionPreset;
+      }
+      if (state.settingsOpen) renderSettingsPanel();
+      break;
     case 'thread:show':
       if (!state.threads.some((t) => t.id === msg.thread.id)) {
         state.threads = [msg.thread, ...state.threads];
@@ -1162,9 +1639,14 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         permSelect.value = msg.permissionPreset;
       }
       renderModelOptions();
+      if (state.settingsOpen) renderSettingsPanel();
       break;
     case 'mcp:status':
-      state.mcp = msg.servers;
+      state.mcp = msg.servers.map((s) => ({
+        name: s.name,
+        status: s.status,
+        origin: s.origin,
+      }));
       renderPanels();
       break;
     case 'files:results':
