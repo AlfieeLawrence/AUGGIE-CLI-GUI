@@ -10,12 +10,7 @@ import {
 } from './defaults';
 import { ModelCatalog } from './modelCatalog';
 import { PassthroughModelRouter, type ModelRouter } from './modelRouter';
-import {
-  clearSessionFile,
-  ensureSessionDir,
-  resumeTargetForThread,
-  sessionFileForThread,
-} from './sessionFiles';
+import { resumeTargetForThread } from './sessionFiles';
 import { SessionService } from './sessionService';
 import { TaskTerminalService } from './taskTerminal';
 import { ThreadStore } from './threadStore';
@@ -99,14 +94,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.activeEffort = resolveDefaultEffort(modelInfo, this.readConfiguredEffort());
   }
 
-  /**
-   * Optional file pin path for a UI thread (dir only — never create empty session files).
-   * Native resume uses the Auggie session UUID stored on the thread after the first turn.
-   */
-  private sessionPinPath(threadId: string): string {
-    return ensureSessionDir(sessionFileForThread(this.context, threadId));
-  }
-
   private get extensionUri(): vscode.Uri {
     return this.context.extensionUri;
   }
@@ -161,8 +148,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.activeThreadId = thread.id;
     this.reviewByThread.set(thread.id, []);
     this.post({ type: 'review:files', files: [] });
-    // Drop any stale pin file so we never hand Auggie an empty --session path.
-    clearSessionFile(this.sessionPinPath(thread.id));
     this.activeSessionId = undefined;
     this.freshContext = false;
     this.lastRouteReason = undefined;

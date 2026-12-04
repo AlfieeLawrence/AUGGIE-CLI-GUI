@@ -908,15 +908,17 @@ function insertPickedFiles(files: string[]): void {
 }
 
 function renderSuggest(files: string[]): void {
+  // @ menu is files-only (typeahead). No Past Chats / Terminals — those violate
+  // display-only threadStore / would inject non-visible context.
   suggest.innerHTML = '';
+  if (!files.length) {
+    closeSuggest();
+    return;
+  }
   suggest.classList.add('open');
-
   const recent = el('div', 'suggest-section');
   recent.appendChild(el('div', 'suggest-label', 'Files'));
-  if (!files.length) {
-    recent.appendChild(el('div', 'suggest-empty', 'Type to search workspace files'));
-  }
-  for (const file of files.slice(0, 12)) {
+  for (const file of files.slice(0, 20)) {
     const item = el('button', 'suggest-item') as HTMLButtonElement;
     item.type = 'button';
     item.appendChild(el('span', 'suggest-text', file));
@@ -927,50 +929,6 @@ function renderSuggest(files: string[]): void {
     recent.appendChild(item);
   }
   suggest.appendChild(recent);
-
-  const cats = el('div', 'suggest-section');
-  cats.appendChild(el('div', 'suggest-label', 'Add context'));
-  const options: Array<{ label: string; action: () => void; hint?: string }> = [
-    {
-      label: 'Files & Folders',
-      hint: 'Open file picker',
-      action: () => {
-        closeSuggest();
-        post({ type: 'files:pick' });
-      },
-    },
-    {
-      label: 'Terminals',
-      hint: 'Focus Auggie terminal',
-      action: () => {
-        closeSuggest();
-        post({ type: 'terminal:focus' });
-      },
-    },
-    {
-      label: 'Past Chats',
-      hint: 'Open chat history',
-      action: () => {
-        closeSuggest();
-        state.historyOpen = true;
-        state.mcpOpen = false;
-        renderPanels();
-        post({ type: 'session:action', op: 'list' });
-      },
-    },
-  ];
-  for (const opt of options) {
-    const item = el('button', 'suggest-item') as HTMLButtonElement;
-    item.type = 'button';
-    item.appendChild(el('span', 'suggest-text', opt.label));
-    if (opt.hint) item.appendChild(el('span', 'suggest-hint', opt.hint));
-    item.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      opt.action();
-    });
-    cats.appendChild(item);
-  }
-  suggest.appendChild(cats);
 }
 
 window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) => {

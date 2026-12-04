@@ -49,7 +49,8 @@ Auggie owns sessions, indexing, rules, MCP. The extension owns UI + transport + 
 - Review pending files **per UI thread** (don’t vanish on chat switch).
 - Don’t clear Keep/Undo set every turn; ignore Office lock files (`.!…!README.md`); prefer `git show HEAD:` before-image so edits don’t show as `+179 −0` rewrites.
 - After tool approve, keep **command/path** in the step row (not bare “Approved”).
-- Paperclip → native file picker; `@` keeps typeahead + context menu (Files / Terminals / Past Chats).
+- Paperclip → native file picker; `@` is **files-only** typeahead (no Past Chats / Terminals — those would violate display-only `threadStore` / hidden context).
+- `sessionFiles.ts` is UUID/path helpers only (empty `.jsonl` pin helpers removed).
 
 ---
 
