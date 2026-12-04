@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { isSessionFilePath, sessionFileHasContent } from './sessionFiles';
 import { sanitizeSteps, type StepSummary } from './stepSummary';
+import { newThreadId, pruneEmptyThreads } from './threadDrafts';
 
 export interface ThreadMessage {
   role: 'user' | 'assistant';
@@ -31,7 +32,10 @@ const MAX_MESSAGES_PER_THREAD = 200;
  * Does NOT reinject history into prompts.
  */
 export class ThreadStore {
-  constructor(private readonly context: vscode.ExtensionContext) {}
+  constructor(private readonly context: vscode.ExtensionContext) {
+    // Drop legacy blank History rows left by older builds.
+    this.pruneEmpty();
+  }
 
   list(): ThreadRecord[] {
     return this.read()
@@ -39,21 +43,55 @@ export class ThreadStore {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
+  /** Persisted chats with at least one message (History panel). */
+  listHistory(): ThreadRecord[] {
+    return this.list().filter((t) => t.messages.length > 0);
+  }
+
   get(id: string): ThreadRecord | undefined {
     return this.read().find((t) => t.id === id);
   }
 
+  /** Remove any 0-message threads from workspaceState. */
+  pruneEmpty(): number {
+    const before = this.read();
+    const next = pruneEmptyThreads(before);
+    if (next.length !== before.length) {
+      this.write(next);
+    }
+    return before.length - next.length;
+  }
+
+  /**
+   * Persist a draft/ephemeral thread into storage.
+   * The incoming record is kept even when still empty so the first `appendMessage`
+   * can land; other blank rows are pruned. Prefer calling this immediately before
+   * the first user message.
+   */
+  persist(thread: ThreadRecord): ThreadRecord {
+    const others = pruneEmptyThreads(this.read().filter((t) => t.id !== thread.id));
+    const record: ThreadRecord = {
+      id: thread.id,
+      title: thread.title,
+      updatedAt: thread.updatedAt || new Date().toISOString(),
+      nativeSessionId: thread.nativeSessionId,
+      messages: thread.messages.slice(),
+    };
+    others.unshift(record);
+    this.write(others.slice(0, MAX_THREADS));
+    return record;
+  }
+
   create(title = 'New chat'): ThreadRecord {
+    // Prefer drafts via createDraftThread + persist-on-first-send.
+    // Kept for fork / rare callers that need an immediately stored id.
     const thread: ThreadRecord = {
-      id: `ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      id: newThreadId(),
       title,
       updatedAt: new Date().toISOString(),
       messages: [],
     };
-    const all = this.read();
-    all.unshift(thread);
-    this.write(all.slice(0, MAX_THREADS));
-    return thread;
+    return this.persist(thread);
   }
 
   bindNativeSession(threadId: string, nativeSessionId: string | undefined): void {

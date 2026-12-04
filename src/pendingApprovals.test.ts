@@ -4,13 +4,15 @@ import {
   PendingApprovalsStore,
   rejectAllPendingPermissionWaiters,
   shouldKeepStepsExpanded,
+  ThreadApprovalsRegistry,
 } from './pendingApprovals';
 import type { PendingApproval } from './types';
 
-function sampleApproval(requestId: string): PendingApproval {
+function sampleApproval(requestId: string, threadId = 'thread-a'): PendingApproval {
   return {
     requestId,
     callId: requestId,
+    threadId,
     label: 'bash',
     detail: 'Run:\nls -la',
     command: 'ls -la',
@@ -25,7 +27,6 @@ test('pendingApprovals stay visible independent of step collapse state', () => {
   assert.equal(store.size, 1);
   assert.equal(store.list()[0]?.command, 'ls -la');
 
-  // Collapsing the steps summary must not hide or clear the approval dock source.
   const collapsed = false;
   assert.equal(
     shouldKeepStepsExpanded({ turnRunning: true, pendingApprovalCount: store.size }),
@@ -89,4 +90,32 @@ test('PendingApprovalsStore resolve/clear remove prompts without depending on st
   store.clear();
   assert.equal(store.size, 0);
   assert.equal(store.list().length, 0);
+});
+
+test('approvals:sync across tab switches restores only the active thread cards', () => {
+  const host = new ThreadApprovalsRegistry();
+  host.upsert('thread-a', sampleApproval('a1', 'thread-a'));
+  host.upsert('thread-b', sampleApproval('b1', 'thread-b'));
+
+  assert.deepEqual(host.threadIdsWithPending().sort(), ['thread-a', 'thread-b']);
+
+  // Simulate webview store for thread-a, then switch to thread-b via approvals:sync.
+  const ui = new PendingApprovalsStore();
+  ui.replaceAll(host.listForThread('thread-a'));
+  assert.equal(ui.size, 1);
+  assert.equal(ui.list()[0]?.requestId, 'a1');
+
+  ui.replaceAll(host.listForThread('thread-b'));
+  assert.equal(ui.size, 1);
+  assert.equal(ui.list()[0]?.requestId, 'b1');
+
+  // Return to thread-a — card reappears while request is still open.
+  ui.replaceAll(host.listForThread('thread-a'));
+  assert.equal(ui.size, 1);
+  assert.equal(ui.list()[0]?.command, 'ls -la');
+
+  host.resolve('a1');
+  ui.replaceAll(host.listForThread('thread-a'));
+  assert.equal(ui.size, 0);
+  assert.deepEqual(host.threadIdsWithPending(), ['thread-b']);
 });

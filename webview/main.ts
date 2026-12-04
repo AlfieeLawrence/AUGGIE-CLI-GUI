@@ -93,6 +93,8 @@ const state = {
   liveTurnId: '' as string,
   /** Blocking approvals — independent of step cards / collapse. */
   pendingApprovals: new PendingApprovalsStore(),
+  /** Thread ids with unanswered approvals (amber tab dots). */
+  pendingApprovalThreadIds: [] as string[],
   review: [] as ReviewFile[],
   reviewOpen: false,
   threads: [] as ThreadSummary[],
@@ -173,8 +175,6 @@ function totalDiff(files: ReviewFile[]): { add: number; del: number } {
 // ── Chrome ───────────────────────────────────────────────────────────────────
 
 chromeEl.innerHTML = '';
-const titleEl = el('div', 'chrome-title', 'New chat');
-titleEl.id = 'chrome-title';
 const freshPill = el('span', 'fresh-pill', 'Fresh context');
 freshPill.id = 'fresh-pill';
 freshPill.title = 'UI history is shown; the agent session started fresh';
@@ -182,10 +182,9 @@ const actions = el('div', 'chrome-actions');
 const btnHistory = iconBtn('Chat history', ICONS.history, 'chrome-history');
 const btnMcp = iconBtn('MCP servers', ICONS.mcp, 'chrome-mcp');
 const btnSettings = iconBtn('Settings', ICONS.gear, 'chrome-settings');
-const btnNew = iconBtn('New chat', ICONS.plus, 'chrome-new');
 const btnReload = iconBtn('Reload session', ICONS.reload, 'chrome-reload');
-actions.append(btnHistory, btnMcp, btnSettings, btnNew, btnReload);
-chromeEl.append(titleEl, freshPill, actions);
+actions.append(btnHistory, btnMcp, btnSettings, btnReload);
+chromeEl.append(freshPill, actions);
 
 btnHistory.addEventListener('click', () => {
   state.historyOpen = !state.historyOpen;
@@ -213,17 +212,6 @@ btnSettings.addEventListener('click', () => {
   renderPanels();
   renderCtxPopover();
   if (state.settingsOpen) post({ type: 'settings:action', op: 'get' });
-});
-btnNew.addEventListener('click', () => {
-  state.historyOpen = false;
-  state.mcpOpen = false;
-  state.settingsOpen = false;
-  renderPanels();
-  clearTranscript();
-  showEmptyState();
-  state.freshContext = false;
-  renderChrome();
-  post({ type: 'session:action', op: 'new' });
 });
 btnReload.addEventListener('click', () => post({ type: 'mcp:action', op: 'reloadSession' }));
 
@@ -671,10 +659,7 @@ function renderEffortOptions(): void {
 }
 
 function renderChrome(): void {
-  const title =
-    state.threads.find((t) => t.id === state.activeThreadId)?.title || 'New chat';
-  titleEl.textContent = title;
-  titleEl.title = title;
+  // Active chat title lives on the Open Session Tabs bar — chrome keeps actions only.
   freshPill.classList.toggle('show', state.freshContext);
 }
 
@@ -732,18 +717,21 @@ function renderApprovalDock(): void {
 
 function renderApprovalCard(approval: PendingApproval): HTMLElement {
   const card = el('div', 'approval-card');
-  const title = el(
-    'div',
-    'approval-title',
-    approval.command || approval.label || approval.toolName || 'Tool request',
-  );
-  const detail = el(
-    'pre',
-    'approval-detail',
-    [approval.command, approval.path, approval.argsPreview, approval.detail]
-      .filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i)
-      .join('\n\n'),
-  );
+  const headline =
+    approval.headline ||
+    approval.command ||
+    approval.label ||
+    approval.toolName ||
+    'Tool request';
+  const body =
+    approval.body ||
+    approval.command ||
+    approval.argsPreview ||
+    approval.path ||
+    approval.detail ||
+    '';
+  const title = el('div', 'approval-title', headline);
+  const detail = el('pre', 'approval-detail', body);
   const actions = el('div', 'approval-actions');
   const decisions: Array<{ label: string; decision: ToolDecision; muted?: boolean }> =
     approval.allowBroad
@@ -1056,6 +1044,13 @@ function renderTabs(): void {
     });
     tab.appendChild(label);
 
+    if (state.pendingApprovalThreadIds.includes(threadId)) {
+      const dot = el('span', 'tab-approval-dot');
+      dot.title = 'Approval required';
+      dot.setAttribute('aria-label', 'Approval required');
+      tab.appendChild(dot);
+    }
+
     if (
       isActive &&
       state.running &&
@@ -1307,10 +1302,11 @@ function renderPanels(): void {
     head.appendChild(close);
     historyPanel.appendChild(head);
     const list = el('div', 'panel-list');
-    if (!state.threads.length) {
-      list.appendChild(el('div', 'panel-empty', 'No chats yet. Click + to start one.'));
+    const historyThreads = state.threads.filter((t) => !t.isDraft && t.messages.length > 0);
+    if (!historyThreads.length) {
+      list.appendChild(el('div', 'panel-empty', 'No chats yet. Click + on the tabs bar to start one.'));
     }
-    for (const thread of state.threads) {
+    for (const thread of historyThreads) {
       const item = el(
         'div',
         `history-item${thread.id === state.activeThreadId ? ' active' : ''}`,
@@ -1525,8 +1521,12 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     }
     case 'approval:request':
       state.pendingApprovals.upsert(msg.approval);
+      if (msg.approval.threadId && !state.pendingApprovalThreadIds.includes(msg.approval.threadId)) {
+        state.pendingApprovalThreadIds = [...state.pendingApprovalThreadIds, msg.approval.threadId];
+      }
       renderApprovalDock();
       renderLiveSteps();
+      renderTabs();
       break;
     case 'approval:resolved':
       state.pendingApprovals.resolve(msg.requestId);
@@ -1535,8 +1535,19 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     case 'approval:clear':
       state.pendingApprovals.clear();
+      state.pendingApprovalThreadIds = [];
       renderApprovalDock();
       renderLiveSteps();
+      renderTabs();
+      break;
+    case 'approvals:sync':
+      state.pendingApprovals.replaceAll(msg.approvals);
+      state.pendingApprovalThreadIds = Array.isArray(msg.pendingApprovalThreadIds)
+        ? msg.pendingApprovalThreadIds.filter(Boolean)
+        : [];
+      renderApprovalDock();
+      renderLiveSteps();
+      renderTabs();
       break;
     case 'mcp:warning':
       state.mcpWarning = msg.message;
@@ -1562,13 +1573,14 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       renderTabs();
       renderCtxRing();
       if (msg.status === 'idle') {
-        state.pendingApprovals.clear();
-        renderApprovalDock();
+        // Do not wipe pendingApprovals here — host `approvals:sync` / `approval:clear`
+        // owns lifecycle so tab switches & sidebar toggles can restore open prompts.
         if (state.streamPlain) {
           paintStream(false);
           finalizeStreamBadge();
         }
         collapseLiveStepsIntoHistory();
+        renderLiveSteps();
       } else {
         renderLiveSteps();
       }

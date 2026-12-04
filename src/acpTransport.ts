@@ -990,11 +990,15 @@ export class AcpTransport {
     const approval: PendingApproval = {
       requestId: callId,
       callId,
+      // Host stamps the owning UI threadId before posting to the webview.
+      threadId: '',
       label,
       detail,
       command: command || undefined,
       path: filePath,
       toolName: toolName || undefined,
+      kind: kind || undefined,
+      title,
       argsPreview,
       allowBroad: !isExecuteToolMeta(toolName, kind, title),
     };

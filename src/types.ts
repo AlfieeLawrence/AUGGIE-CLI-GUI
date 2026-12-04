@@ -84,6 +84,8 @@ export interface ThreadSummary {
   updatedAt: string;
   nativeSessionId?: string;
   messages: ThreadMessageView[];
+  /** In-memory blank tab — omitted from History until the first prompt. */
+  isDraft?: boolean;
 }
 
 export interface ToolPermissionView {
@@ -110,14 +112,24 @@ export interface SettingsView {
 export interface PendingApproval {
   requestId: string;
   callId: string;
+  /** UI thread that owned the turn when the prompt was raised. */
+  threadId: string;
   label: string;
   detail: string;
   command?: string;
   path?: string;
   toolName?: string;
+  /** ACP tool kind when known (read/edit/bash/…). */
+  kind?: string;
+  /** Raw tool title (may include synthetic approval echo — display helper strips it). */
+  title?: string;
   argsPreview?: string;
   /** False for generic execute-tool meta — only Allow once / Deny. */
   allowBroad: boolean;
+  /** Host-computed plain-English headline (display-only). */
+  headline?: string;
+  /** Host-computed monospace body: raw command or JSON args (display-only). */
+  body?: string;
 }
 
 // ─── Webview → Host ──────────────────────────────────────────────────────────
@@ -217,6 +229,14 @@ export type HostToWebviewMessage =
     }
   | {
       type: 'approval:clear';
+    }
+  | {
+      /** Full replace of the active thread's pending approval cards. */
+      type: 'approvals:sync';
+      threadId: string;
+      approvals: PendingApproval[];
+      /** Every open/known thread that still has unanswered approvals (amber tab dots). */
+      pendingApprovalThreadIds: string[];
     }
   | {
       type: 'turn:state';

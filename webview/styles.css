@@ -71,6 +71,7 @@ button, select, textarea, input {
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
+  margin-left: auto;
 }
 
 .icon-btn {
@@ -333,6 +334,14 @@ button, select, textarea, input {
 .tab.active .tab-close { opacity: 0.8; }
 .tab-close:hover { opacity: 1; background: var(--soft-2); }
 
+.tab-approval-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #d19a66;
+  box-shadow: 0 0 0 1px color-mix(in srgb, #d19a66 35%, transparent);
+}
 .tab-spinner {
   width: 10px;
   height: 10px;

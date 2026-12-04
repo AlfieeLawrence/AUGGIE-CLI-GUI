@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  formatApprovalDisplay,
+  formatBashHeadline,
+  hasUnsafeShellMeta,
+  parseMcpToolId,
+  stripApprovalEcho,
+} from './approvalDisplay';
+
+test('stripApprovalEcho removes synthetic requires-approval wrappers', () => {
+  assert.equal(
+    stripApprovalEcho('⚠️ Tool "bash" requires approval:\nls -la'),
+    'ls -la',
+  );
+  assert.equal(stripApprovalEcho('Tool "read" requires approval:'), '');
+});
+
+test('bash with pipes/redirects/subshells always falls back to Run terminal command', () => {
+  assert.equal(hasUnsafeShellMeta('ls > out.txt'), true);
+  assert.equal(hasUnsafeShellMeta('ls | wc -l'), true);
+  assert.equal(hasUnsafeShellMeta('echo $(pwd)'), true);
+  assert.equal(hasUnsafeShellMeta('ls && rm -rf foo'), false); // meta via unsafe segment, not SHELL_META
+  assert.equal(formatBashHeadline('ls > out.txt'), 'Run terminal command');
+  assert.equal(formatBashHeadline('ls && rm -rf foo'), 'Run terminal command');
+  assert.equal(formatBashHeadline('ls | head'), 'Run terminal command');
+  assert.equal(formatBashHeadline('echo `whoami`'), 'Run terminal command');
+});
+
+test('safe bash segments get friendly headlines; mixed chains fall back', () => {
+  assert.equal(formatBashHeadline('ls -la'), 'Check current folder & list files');
+  assert.equal(formatBashHeadline('pwd && ls'), 'Check current folder & list files');
+  assert.equal(formatBashHeadline('git status'), 'Check git status/diff');
+  assert.equal(formatBashHeadline('git diff && git log'), 'Check git status/diff');
+  assert.equal(formatBashHeadline('npm test'), 'Run tests');
+  assert.equal(formatBashHeadline('uv run pytest'), 'Run tests');
+  assert.equal(formatBashHeadline('ls && git status'), 'Run terminal command');
+  assert.equal(formatBashHeadline('curl https://example.com'), 'Run terminal command');
+});
+
+test('file ops highlight .augment and outside-workspace paths', () => {
+  const root = '/workspace/proj';
+  assert.equal(
+    formatApprovalDisplay({
+      kind: 'read',
+      toolName: 'read_file',
+      path: 'src/main.ts',
+      workspaceRoot: root,
+    }).headline,
+    'Read workspace file (src/main.ts)',
+  );
+  assert.equal(
+    formatApprovalDisplay({
+      kind: 'edit',
+      toolName: 'str_replace',
+      path: '.augment/settings.local.json',
+      workspaceRoot: root,
+    }).headline,
+    'Edit Augment config (.augment/settings.local.json)',
+  );
+  const outside = formatApprovalDisplay({
+    kind: 'edit',
+    toolName: 'write',
+    path: '/tmp/outside.txt',
+    workspaceRoot: root,
+  }).headline;
+  assert.match(outside, /^Edit file outside workspace \(.+outside\.txt\)$/);
+  assert.equal(
+    formatApprovalDisplay({
+      kind: 'ls',
+      toolName: 'list_dir',
+      path: 'src',
+      workspaceRoot: root,
+    }).headline,
+    'List workspace files (src)',
+  );
+});
+
+test('MCP tools show tool (server) with JSON body', () => {
+  const display = formatApprovalDisplay({
+    kind: 'execute',
+    toolName: 'query_postgres',
+    argsPreview: '{\n  "sql": "select 1"\n}',
+  });
+  assert.equal(display.headline, 'Run MCP tool: query (postgres)');
+  assert.match(display.body, /select 1/);
+  assert.deepEqual(parseMcpToolId('list_tables_sqlite'), {
+    tool: 'list_tables',
+    server: 'sqlite',
+  });
+});
+
+test('headline never duplicates requires approval echo in body/header', () => {
+  const display = formatApprovalDisplay({
+    toolName: 'bash',
+    title: '⚠️ Tool "bash" requires approval:',
+    command: 'ls -la',
+    detail: '⚠️ Tool "bash" requires approval:\nls -la',
+  });
+  assert.equal(display.headline, 'Check current folder & list files');
+  assert.equal(display.body, 'ls -la');
+  assert.ok(!/requires approval/i.test(display.headline));
+  assert.ok(!/requires approval/i.test(display.body));
+});
