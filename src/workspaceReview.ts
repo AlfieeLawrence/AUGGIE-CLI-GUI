@@ -5,10 +5,11 @@ import {
   buildNativeReviewDiff,
   clearBeforeBaseline,
   clearBeforeBaselines,
+  notifyBaselineChanged,
   onBeforeBaselineChange,
   provideBeforeBaselineContent,
-  setBeforeBaseline,
 } from './beforeBaseline';
+import { logReviewBaselineEvent } from './reviewDiag';
 import {
   ReviewTracker,
   normalizeRel,
@@ -26,6 +27,8 @@ export {
   clearBeforeBaselines,
   getBeforeBaseline,
   setBeforeBaseline,
+  setBaselineAuthority,
+  notifyBaselineChanged,
 } from './beforeBaseline';
 
 /** Data-engineering ignore defaults (baked in) — used by @file search. */
@@ -157,13 +160,22 @@ export class WorkspaceReview {
         // Still no baseline — try git HEAD for clean files; otherwise leave null.
         before = (await gitShow(this.workspaceRoot, key)) ?? undefined;
       }
+      const existingBefore = existing?.before;
       const changed = reconcileDiskEdit(this.tracker, key, before ?? null, after);
       if (changed) {
         this.maybeNotifyDirtyConflict(key, abs);
+        // Never let reconcile rewind an advanced Keep baseline to preTurn/git.
         const change = this.tracker.get(key);
-        if (change?.before != null) {
-          setBeforeBaseline(key, change.before);
+        if (
+          existingBefore != null &&
+          change?.before != null &&
+          change.before !== existingBefore &&
+          before != null &&
+          change.before === before
+        ) {
+          this.tracker.updateBefore(key, existingBefore);
         }
+        notifyBaselineChanged(key, this.activeThreadId);
       }
     }
   }
@@ -202,25 +214,44 @@ export class WorkspaceReview {
   }
 
   /**
+   * Single source of truth for pending baseline text (`TrackedChange.before`).
+   * `auggie-before://` must read this (via authority) — never a separate cache.
+   */
+  getBaselineText(filePath: string): string | undefined {
+    const change = this.tracker.get(filePath);
+    if (!change) {
+      return undefined;
+    }
+    if (change.before != null) {
+      return change.before;
+    }
+    return change.createdThisTurn ? '' : undefined;
+  }
+
+  /**
    * Refresh pending `after` from live editor/disk text. Returns cleared when
    * current === before (net-zero auto-clear after gutter reverts).
+   *
+   * STRICTLY READ-ONLY for baselineText — never re-reads preTurnBaseline / git / disk
+   * into `before`. Only Keep actions advance baseline.
    */
   refreshAfterFromLive(
     filePath: string,
     afterContent: string | null,
   ): 'cleared' | 'updated' | 'missing' {
     const key = normalizeRel(filePath);
+    const baselineBefore = this.getBaselineText(key);
     const result = this.tracker.refreshAfter(key, afterContent);
     if (result === 'cleared') {
       clearBeforeBaseline(key, this.activeThreadId);
-    } else if (result === 'updated') {
-      const change = this.tracker.get(key);
-      if (change?.before != null) {
-        setBeforeBaseline(key, change.before, this.activeThreadId);
-      } else if (change?.createdThisTurn) {
-        setBeforeBaseline(key, '', this.activeThreadId);
-      }
     }
+    // refreshAfter must never mutate baselineText — only clear the entry on net-zero.
+    logReviewBaselineEvent({
+      event: 'recompute',
+      file: key,
+      baselineText: result === 'cleared' ? baselineBefore : this.getBaselineText(key),
+      liveText: afterContent,
+    });
     if (result !== 'missing') {
       this.emit();
     }
@@ -228,20 +259,28 @@ export class WorkspaceReview {
   }
 
   /**
-   * Fold Keep Change / Keep Selected into the single mutable baselineText and refresh
-   * the auggie-before:// provider. Live-sync never calls this — it only refreshes `after`.
+   * Fold Keep Change / Keep Selected into the single mutable baselineText and
+   * invalidate `auggie-before://`. Live-sync never calls this.
    */
   updateBeforeBaseline(
     filePath: string,
     beforeContent: string,
   ): 'cleared' | 'updated' | 'missing' {
     const key = normalizeRel(filePath);
+    const live = this.tracker.get(key)?.after;
     const result = this.tracker.updateBefore(key, beforeContent);
     if (result === 'cleared') {
       clearBeforeBaseline(key, this.activeThreadId);
     } else if (result === 'updated') {
-      setBeforeBaseline(key, beforeContent, this.activeThreadId);
+      // Notify only — provider re-reads tracker via authority (no duplicate map write).
+      notifyBaselineChanged(key, this.activeThreadId);
     }
+    logReviewBaselineEvent({
+      event: 'keep',
+      file: key,
+      baselineText: this.getBaselineText(key) ?? beforeContent,
+      liveText: live,
+    });
     if (result !== 'missing') {
       this.emit();
     }
@@ -304,7 +343,8 @@ export class WorkspaceReview {
       absPath: path.join(this.workspaceRoot, key),
       pathSep: path.sep,
     });
-    setBeforeBaseline(key, plan.beforeContent, thread);
+    // Provider reads tracker via authority — only invalidate, never copy into a side cache.
+    notifyBaselineChanged(key, thread);
     const left = vscode.Uri.from({
       scheme: plan.scheme,
       path: plan.beforePath,
@@ -393,8 +433,9 @@ export class WorkspaceReview {
     const abs = path.join(this.workspaceRoot, key);
     const content = await this.readDiskText(abs);
     if (content != null) {
+      // preTurnBaseline is ONLY for seeding NEW pending entries — never overwrites
+      // an existing pending entry's baselineText, and never feeds auggie-before://.
       this.preTurnBaseline.set(key, content);
-      setBeforeBaseline(key, content);
     }
   }
 
@@ -483,14 +524,29 @@ export class WorkspaceReview {
       effectiveStatus = 'modified';
     }
 
+    const baselineBeforeEvent = existing?.before;
     this.tracker.applyEvent(key, effectiveStatus, { beforeHint, afterContent });
+    // Watcher is read-only for baselineText: restore if applyEvent somehow rewound it.
+    const change = this.tracker.get(key);
+    if (
+      baselineBeforeEvent != null &&
+      change &&
+      change.before !== baselineBeforeEvent
+    ) {
+      this.tracker.updateBefore(key, baselineBeforeEvent);
+      if (afterContent != null) {
+        this.tracker.refreshAfter(key, afterContent);
+      }
+    }
     if (status !== 'deleted') {
       this.maybeNotifyDirtyConflict(key, abs);
     }
-    const change = this.tracker.get(key);
-    if (change?.before != null) {
-      setBeforeBaseline(key, change.before);
-    }
+    logReviewBaselineEvent({
+      event: 'recompute',
+      file: key,
+      baselineText: this.getBaselineText(key),
+      liveText: afterContent,
+    });
     this.emit();
   }
 
@@ -574,7 +630,15 @@ export class BeforeBaselineContentProvider implements vscode.TextDocumentContent
   }
 
   provideTextDocumentContent(uri: vscode.Uri): string {
-    return provideBeforeBaselineContent(uri.path, uri.query);
+    const content = provideBeforeBaselineContent(uri.path, uri.query);
+    const rel = uri.path.replace(/^\//, '');
+    logReviewBaselineEvent({
+      event: 'provide',
+      file: rel,
+      baselineText: content,
+      liveText: undefined,
+    });
+    return content;
   }
 
   dispose(): void {

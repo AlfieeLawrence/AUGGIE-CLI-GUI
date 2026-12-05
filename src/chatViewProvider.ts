@@ -60,6 +60,7 @@ import type {
   ToolPermissionView,
   WebviewToHostMessage,
 } from './types';
+import { setBaselineAuthority } from './beforeBaseline';
 import {
   StaleHunkError,
   applyKeepChangeAtLine,
@@ -67,6 +68,7 @@ import {
   applyUndoChangeAtLine,
   applyUndoSelectedLinesToAfter,
 } from './diffHunks';
+import { bindReviewDiagLogger, logReviewBaselineEvent } from './reviewDiag';
 import { normalizeRel, toWorkspaceRel, type TrackedChange } from './reviewTracker';
 import { WorkspaceReview } from './workspaceReview';
 
@@ -132,6 +134,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.readSettingsIntoState();
     // Permission policy reads the running/active tab's mode without respawning ACP.
     setActivePermissionModeGetter(() => this.permissionModeForPolicy());
+    // auggie-before:// reads ONLY tracker/reviewByThread baselines — never a side cache.
+    setBaselineAuthority((rel, threadId) => this.resolveBaselineAuthority(rel, threadId));
+    bindReviewDiagLogger((event, detail) => acpLog.info(event, detail));
   }
 
   private readSettingsIntoState(): void {
@@ -516,6 +521,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   dispose(): void {
     setActivePermissionModeGetter(undefined);
+    setBaselineAuthority(undefined);
+    bindReviewDiagLogger(undefined);
     this.openTabPrefs.clear();
     this.approvalsByThread.clearAll();
     this.transport.cancelAllPendingPermissions();
@@ -528,6 +535,48 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.terminals.dispose();
     this.review?.dispose();
     acpLog.dispose();
+  }
+
+  /**
+   * Single baseline authority for `auggie-before://`.
+   * Prefers the live WorkspaceReview tracker when it owns the thread so Keep
+   * advances are visible before reviewByThread export completes.
+   */
+  private resolveBaselineAuthority(
+    relPath: string,
+    threadId?: string,
+  ): string | undefined {
+    const key = normalizeRel(relPath);
+    if (this.review && (!threadId || threadId === this.activeThreadId)) {
+      const live = this.review.getBaselineText(key);
+      if (live != null) {
+        return live;
+      }
+    }
+    if (threadId) {
+      const snap = this.reviewByThread.get(threadId)?.get(key);
+      if (snap) {
+        if (snap.before != null) {
+          return snap.before;
+        }
+        if (snap.createdThisTurn) {
+          return '';
+        }
+      }
+    }
+    for (const snaps of this.reviewByThread.values()) {
+      const snap = snaps.get(key);
+      if (!snap) {
+        continue;
+      }
+      if (snap.before != null) {
+        return snap.before;
+      }
+      if (snap.createdThisTurn) {
+        return '';
+      }
+    }
+    return this.review?.getBaselineText(key);
   }
 
   /** Emit `approvals:sync` for the active UI thread (or [] when none). */
@@ -1778,12 +1827,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    */
   async keepHunkAtLine(relPath: string, line: number, threadId?: string): Promise<void> {
     try {
-      await this.withReviewThread(threadId, relPath, async (change) => {
-        const baseline = change.before ?? (change.createdThisTurn ? '' : null);
-        if (baseline == null || !this.review) {
+      await this.withReviewThread(threadId, relPath, async () => {
+        if (!this.review) {
           return;
         }
-        const live = this.readLiveReviewText(relPath) ?? change.after ?? '';
+        const baseline = this.review.getBaselineText(relPath);
+        if (baseline == null) {
+          return;
+        }
+        const live = this.readLiveReviewText(relPath) ?? this.review.getChange(relPath)?.after ?? '';
         const result = applyKeepChangeAtLine(baseline, live, line);
         if (!result.touched) {
           void vscode.window.showInformationMessage(
@@ -1804,12 +1856,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    */
   async undoHunkAtLine(relPath: string, line: number, threadId?: string): Promise<void> {
     try {
-      await this.withReviewThread(threadId, relPath, async (change) => {
-        const baseline = change.before ?? (change.createdThisTurn ? '' : null);
-        if (baseline == null || !this.review) {
+      await this.withReviewThread(threadId, relPath, async () => {
+        if (!this.review) {
           return;
         }
-        const live = this.readLiveReviewText(relPath) ?? change.after ?? '';
+        // Always re-read the live tracker baseline — never a stale closure snapshot.
+        const baseline = this.review.getBaselineText(relPath);
+        if (baseline == null) {
+          return;
+        }
+        const baselineHashBefore = baseline;
+        const live = this.readLiveReviewText(relPath) ?? this.review.getChange(relPath)?.after ?? '';
         const result = applyUndoChangeAtLine(baseline, live, line);
         if (!result.touched) {
           void vscode.window.showInformationMessage(
@@ -1818,7 +1875,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           return;
         }
         await this.applyLiveReviewText(relPath, result.live);
+        // Undo MUST NOT touch baselineText — only refresh live `after`.
         this.review.refreshAfterFromLive(relPath, result.live);
+        const baselineAfter = this.review.getBaselineText(relPath);
+        logReviewBaselineEvent({
+          event: 'undo',
+          file: relPath,
+          baselineText: baselineAfter,
+          liveText: result.live,
+        });
+        if (baselineAfter !== baselineHashBefore) {
+          // Restore if anything rewound the Keep-advanced baseline.
+          this.review.updateBeforeBaseline(relPath, baselineHashBefore);
+          this.review.refreshAfterFromLive(relPath, result.live);
+        }
       });
     } catch (err) {
       this.reportHunkError(err);
@@ -1831,12 +1901,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     try {
-      await this.withReviewThread(ctx.threadId, ctx.relPath, async (change) => {
-        const baseline = change.before ?? (change.createdThisTurn ? '' : null);
-        if (baseline == null || !this.review) {
+      await this.withReviewThread(ctx.threadId, ctx.relPath, async () => {
+        if (!this.review) {
           return;
         }
-        const live = this.readLiveReviewText(ctx.relPath) ?? change.after ?? '';
+        const baseline = this.review.getBaselineText(ctx.relPath);
+        if (baseline == null) {
+          return;
+        }
+        const live =
+          this.readLiveReviewText(ctx.relPath) ?? this.review.getChange(ctx.relPath)?.after ?? '';
         const result = applyKeepSelectedLinesToBefore(
           baseline,
           live,
@@ -1862,12 +1936,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     try {
-      await this.withReviewThread(ctx.threadId, ctx.relPath, async (change) => {
-        const baseline = change.before ?? (change.createdThisTurn ? '' : null);
-        if (baseline == null || !this.review) {
+      await this.withReviewThread(ctx.threadId, ctx.relPath, async () => {
+        if (!this.review) {
           return;
         }
-        const live = this.readLiveReviewText(ctx.relPath) ?? change.after ?? '';
+        const baseline = this.review.getBaselineText(ctx.relPath);
+        if (baseline == null) {
+          return;
+        }
+        const baselineBeforeUndo = baseline;
+        const live =
+          this.readLiveReviewText(ctx.relPath) ?? this.review.getChange(ctx.relPath)?.after ?? '';
         const result = applyUndoSelectedLinesToAfter(
           baseline,
           live,
@@ -1882,6 +1961,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         await this.applyLiveReviewText(ctx.relPath, result.live);
         this.review.refreshAfterFromLive(ctx.relPath, result.live);
+        logReviewBaselineEvent({
+          event: 'undo',
+          file: ctx.relPath,
+          baselineText: this.review.getBaselineText(ctx.relPath),
+          liveText: result.live,
+        });
+        if (this.review.getBaselineText(ctx.relPath) !== baselineBeforeUndo) {
+          this.review.updateBeforeBaseline(ctx.relPath, baselineBeforeUndo);
+          this.review.refreshAfterFromLive(ctx.relPath, result.live);
+        }
       });
     } catch (err) {
       this.reportHunkError(err);
@@ -1908,6 +1997,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /**
+   * Apply Undo live text with a minimal span replace so unaffected kept lines
+   * are not rewritten (avoids diff-editor / watcher churn on already-kept lines).
+   */
   private async applyLiveReviewText(relPath: string, nextLive: string): Promise<void> {
     const root = this.workspaceRoot();
     if (!root) {
@@ -1916,14 +2009,32 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const abs = path.join(root, normalizeRel(relPath));
     const uri = vscode.Uri.file(abs);
     const doc = await vscode.workspace.openTextDocument(uri);
+    const prev = doc.getText();
+    if (prev === nextLive) {
+      return;
+    }
+    let start = 0;
+    const prevLen = prev.length;
+    const nextLen = nextLive.length;
+    while (start < prevLen && start < nextLen && prev.charCodeAt(start) === nextLive.charCodeAt(start)) {
+      start++;
+    }
+    let endPrev = prevLen;
+    let endNext = nextLen;
+    while (
+      endPrev > start &&
+      endNext > start &&
+      prev.charCodeAt(endPrev - 1) === nextLive.charCodeAt(endNext - 1)
+    ) {
+      endPrev--;
+      endNext--;
+    }
     const edit = new vscode.WorkspaceEdit();
-    const full = new vscode.Range(
-      doc.positionAt(0),
-      doc.lineCount > 0
-        ? doc.lineAt(doc.lineCount - 1).range.end
-        : new vscode.Position(0, 0),
+    edit.replace(
+      uri,
+      new vscode.Range(doc.positionAt(start), doc.positionAt(endPrev)),
+      nextLive.slice(start, endNext),
     );
-    edit.replace(uri, full, nextLive);
     await vscode.workspace.applyEdit(edit);
     await doc.save();
   }
@@ -1977,10 +2088,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.review.importSnapshots(this.reviewByThread.get(owner.threadId) ?? new Map());
     const liveChange = this.review.getChange(relPath) ?? owner.change;
     await fn(liveChange);
+    // Persist immediately so auggie-before authority / live-sync cannot reload a pre-Keep snapshot.
     this.reviewByThread.set(owner.threadId, this.review.exportSnapshots());
-    if (prevActive) {
+    if (prevActive && prevActive !== owner.threadId) {
       this.review.setActiveThreadId(prevActive);
       this.review.importSnapshots(this.reviewByThread.get(prevActive) ?? new Map());
+    } else {
+      this.review.setActiveThreadId(owner.threadId);
     }
     this.pushReviewForActiveThread();
     await this.refreshPendingReviewContext();

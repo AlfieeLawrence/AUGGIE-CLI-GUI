@@ -1,7 +1,20 @@
+import { createHash } from 'crypto';
 import { normalizeRel } from './reviewTracker';
 
-/** In-memory registry for `auggie-before://` virtual documents (native Diff Editor). */
-const beforeBaselineByKey = new Map<string, string>();
+/**
+ * Single source of truth for `auggie-before://` content.
+ * The provider NEVER caches file bodies — it always asks this authority
+ * (wired to ReviewTracker `before` / per-thread snapshots in ChatViewProvider).
+ */
+export type BaselineAuthority = (
+  relPath: string,
+  threadId?: string,
+) => string | undefined;
+
+let baselineAuthority: BaselineAuthority | undefined;
+
+/** Optional fallback used only by unit tests that call setBeforeBaseline directly. */
+const testFallbackByKey = new Map<string, string>();
 
 type BaselineListener = (info: { key: string; threadId?: string; relPath: string }) => void;
 const listeners = new Set<BaselineListener>();
@@ -10,6 +23,10 @@ export function baselineStorageKey(relPath: string, threadId?: string): string {
   const rel = normalizeRel(relPath);
   const thread = (threadId || '').trim();
   return thread ? `${thread}::${rel}` : rel;
+}
+
+export function setBaselineAuthority(authority: BaselineAuthority | undefined): void {
+  baselineAuthority = authority;
 }
 
 export function onBeforeBaselineChange(listener: BaselineListener): () => void {
@@ -29,6 +46,19 @@ function notify(key: string, threadId: string | undefined, relPath: string): voi
   }
 }
 
+/**
+ * Invalidate `auggie-before://` views after Keep advances baseline (or entry clears).
+ * Does NOT store content — authority is the only body source.
+ */
+export function notifyBaselineChanged(relPath: string, threadId?: string): void {
+  const rel = normalizeRel(relPath);
+  notify(baselineStorageKey(rel, threadId), threadId, rel);
+}
+
+/**
+ * @deprecated Content must live in ReviewTracker.before. Kept for tests / migration:
+ * writes test-fallback only and notifies. Production Keep/Undo must use tracker + notify.
+ */
 export function setBeforeBaseline(
   relPath: string,
   content: string,
@@ -36,34 +66,35 @@ export function setBeforeBaseline(
 ): void {
   const rel = normalizeRel(relPath);
   const key = baselineStorageKey(rel, threadId);
-  beforeBaselineByKey.set(key, content);
+  testFallbackByKey.set(key, content);
   notify(key, threadId, rel);
 }
 
+/** Test/helper read of fallback map (production authority takes precedence). */
 export function getBeforeBaseline(relPath: string, threadId?: string): string | undefined {
-  return beforeBaselineByKey.get(baselineStorageKey(relPath, threadId));
+  const rel = normalizeRel(relPath);
+  const fromAuthority = baselineAuthority?.(rel, threadId);
+  if (fromAuthority != null) {
+    return fromAuthority;
+  }
+  return testFallbackByKey.get(baselineStorageKey(rel, threadId));
 }
 
 export function clearBeforeBaseline(relPath: string, threadId?: string): void {
   const rel = normalizeRel(relPath);
   const key = baselineStorageKey(rel, threadId);
-  if (beforeBaselineByKey.delete(key)) {
-    notify(key, threadId, rel);
-  }
+  testFallbackByKey.delete(key);
+  notify(key, threadId, rel);
 }
 
 export function clearBeforeBaselines(): void {
-  if (beforeBaselineByKey.size === 0) {
-    return;
-  }
-  beforeBaselineByKey.clear();
+  testFallbackByKey.clear();
   notify('*', undefined, '');
 }
 
 /**
- * Resolve content for an `auggie-before` URI.
+ * Resolve content for an `auggie-before` URI from the live authority only.
  * Path is `/rel/path`; optional `thread` query scopes per chat tab.
- * Missing baselines return `""` (new-file / unknown → all green on the right).
  */
 export function provideBeforeBaselineContent(
   uriPath: string,
@@ -78,41 +109,47 @@ export function provideBeforeBaselineContent(
       threadId = undefined;
     }
   }
+  if (baselineAuthority) {
+    const scoped = baselineAuthority(rel, threadId);
+    if (scoped != null) {
+      return scoped;
+    }
+    // Authority may still resolve without thread when the active tracker owns the file.
+    if (threadId) {
+      const unscoped = baselineAuthority(rel, undefined);
+      if (unscoped != null) {
+        return unscoped;
+      }
+    }
+    return '';
+  }
+  // Test fallback only when no authority is registered.
   if (threadId) {
-    const scoped = getBeforeBaseline(rel, threadId);
+    const scoped = testFallbackByKey.get(baselineStorageKey(rel, threadId));
     if (scoped != null) {
       return scoped;
     }
   }
-  return getBeforeBaseline(rel) ?? '';
+  return testFallbackByKey.get(baselineStorageKey(rel)) ?? '';
 }
 
 export interface ReviewDiffPlan {
-  /** Scheme for the left (original) virtual document. */
   scheme: 'auggie-before';
-  /** Virtual URI path (`/rel/path`). */
   beforePath: string;
-  /** Query string including workspace + optional thread. */
   beforeQuery: string;
-  /** Absolute workspace path for the live (modified) file. */
   afterFsPath: string;
-  /** Exact baseline text registered for the provider (`""` for created files). */
   beforeContent: string;
-  /** Diff editor title. */
   title: string;
-  /** Always `vscode.diff` — never plain open. */
   command: 'vscode.diff';
 }
 
 /**
  * Build the native Diff Editor plan for a Change Tracker row.
- * Created files use an empty before baseline so all new lines highlight green.
- * Modified files use the exact pre-turn snapshot.
+ * `beforeContent` is informational for callers; the provider always re-reads authority.
  */
 export function buildNativeReviewDiff(opts: {
   workspaceRoot: string;
   relPath: string;
-  /** Pre-turn baseline; null/undefined → treat as created (empty left side). */
   before: string | null | undefined;
   createdThisTurn?: boolean;
   threadId?: string;
@@ -123,12 +160,8 @@ export function buildNativeReviewDiff(opts: {
   const rel = normalizeRel(opts.relPath);
   const root = opts.workspaceRoot.replace(/[\\/]+$/, '');
   const afterFsPath =
-    opts.absPath ||
-    `${root}${sep}${rel.split('/').join(sep)}`;
-  const beforeContent =
-    opts.before != null
-      ? opts.before
-      : ''; // newly created / unknown → empty original (all green)
+    opts.absPath || `${root}${sep}${rel.split('/').join(sep)}`;
+  const beforeContent = opts.before != null ? opts.before : '';
   const thread = (opts.threadId || '').trim();
   const params = new URLSearchParams();
   params.set('ws', root);
@@ -145,4 +178,21 @@ export function buildNativeReviewDiff(opts: {
     title: `${base} (before ↔ current) · gutter ← reverts hunks`,
     command: 'vscode.diff',
   };
+}
+
+/** Compact content fingerprint for ACP diagnostic logs. */
+export function baselineContentHash(text: string | null | undefined): string {
+  const body = text ?? '';
+  return createHash('sha1').update(body).digest('hex').slice(0, 8);
+}
+
+export function countTextLines(text: string | null | undefined): number {
+  if (text == null || text === '') {
+    return 0;
+  }
+  const parts = text.split('\n');
+  if (text.endsWith('\n')) {
+    return Math.max(0, parts.length - 1);
+  }
+  return parts.length;
 }
