@@ -42,6 +42,8 @@
     "src/defaults.test.ts",
     "src/modelRouter.ts",
     "src/modelRouter.test.ts",
+    "src/composerEffort.ts",
+    "src/composerEffort.test.ts",
     "src/pendingApprovals.ts",
     "src/pendingApprovals.test.ts",
     "src/approvalDisplay.ts",

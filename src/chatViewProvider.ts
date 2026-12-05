@@ -30,6 +30,11 @@ import {
 } from './defaults';
 import { ModelCatalog } from './modelCatalog';
 import {
+  applyComposerModelEffortTransition,
+  normalizeStoredEffort,
+  shouldAcceptComposerEffortUpdate,
+} from './composerEffort';
+import {
   CrossVendorModelRouter,
   detectHasImages,
   normalizeAutoProfile,
@@ -117,6 +122,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /** Concrete model that answered the in-flight Auto turn (badge); tab stays on Auto. */
   private lastResolvedModelId?: string;
   private lastRouteProfile?: string;
+  /** True when ACP thought_level was actually applied for the in-flight turn. */
+  private lastThoughtApplied = false;
+  /** Effort string for the turn badge only when thought_level was applied. */
+  private lastBadgeEffort?: string;
   private permissionPreset: PermissionPreset = 'assisted';
   /** In-memory composer selections per open tab — deleted when the tab closes. */
   private readonly openTabPrefs = new OpenTabPrefsStore();
@@ -954,19 +963,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (msg.manualModel?.trim()) {
       this.activeModel = msg.manualModel.trim();
     }
-    const effort = (msg.thinkingEffort ?? this.activeEffort ?? this.readConfiguredEffort()) as ThinkingEffort;
+    const selection = (msg.manualModel || this.activeModel || '').trim();
+    const autoProfile = normalizeAutoProfile(selection);
+    // Manual effort stays stored on the tab; Auto never overwrites it with router advice.
+    const effort = normalizeStoredEffort(
+      autoProfile
+        ? this.openTabPrefs.get(threadId)?.effort ?? this.activeEffort
+        : msg.thinkingEffort ?? this.activeEffort ?? this.readConfiguredEffort(),
+    );
     this.activeEffort = effort;
     this.syncActiveTabPrefsFromComposer();
 
     const tabPrefs = this.openTabPrefs.get(threadId);
-    const selection = (msg.manualModel || this.activeModel || '').trim();
-    const autoProfile = normalizeAutoProfile(selection);
     const decision = this.router.resolveBeforeTurn({
       prompt: msg.text,
       attachedFiles: msg.attachedFiles,
       currentModel: this.activeModel,
       manualModel: selection,
-      thinkingEffort: effort,
+      // Router may advise effort; composer stored effort stays untouched on Auto tabs.
+      thinkingEffort: autoProfile ? undefined : effort,
       contextPercent: this.contextPct ?? 0,
       turnIndex: autoProfile ? tabPrefs?.autoTurnIndex ?? 0 : 0,
       previousRoutedModelId: autoProfile ? tabPrefs?.lastRoutedModelId : undefined,
@@ -975,9 +990,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       exclusions: this.readRouterRuntimeConfig().exclusions,
       fallbackModelId: this.catalog.defaultModelId,
     });
-    if (!decision.thinking) {
-      decision.thinking = effort;
-    }
 
     if (!decision.model) {
       this.post({
@@ -989,20 +1001,32 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     // Before session/prompt: apply resolved concrete model via set_config_option.
-    // Auto model switches stay live-only (no ACP respawn).
+    // Auto: live model only; thought_level applied only when ACP advertises it (no respawn).
+    const thinkingForAcp = autoProfile
+      ? decision.thinking || undefined
+      : decision.thinking || effort || undefined;
     const switchResult = await this.transport.setModelBeforeTurn(
       decision.model,
-      decision.thinking || undefined,
-      { allowRespawn: autoProfile ? false : !decision.liveSwitchOnly },
+      thinkingForAcp,
+      {
+        allowRespawn: autoProfile ? false : !decision.liveSwitchOnly,
+        persistThinkingHint: !autoProfile,
+      },
     );
     // Keep the tab on Auto when routing; only pin concrete picks into activeModel.
     if (!autoProfile) {
       this.activeModel = decision.model;
+      if (decision.thinking != null) {
+        this.activeEffort = normalizeStoredEffort(decision.thinking);
+      }
     } else {
       this.activeModel = autoProfile;
+      // Preserve stored manual effort — never replace with router advisory / "auto".
+      this.activeEffort = effort;
       this.openTabPrefs.update(threadId, {
         lastRoutedModelId: decision.model,
         autoTurnIndex: (tabPrefs?.autoTurnIndex ?? 0) + 1,
+        effort,
       });
       acpLog.info('router.decision', {
         profile: autoProfile,
@@ -1010,14 +1034,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         tier: decision.tier,
         complexity: decision.complexity,
         stickyReused: Boolean(decision.stickyReused),
+        thoughtApplied: Boolean(switchResult.thoughtApplied),
         reason: decision.reason,
       });
-    }
-    if (decision.thinking != null && !autoProfile) {
-      this.activeEffort = decision.thinking;
-    } else if (decision.thinking != null && autoProfile && !(msg.thinkingEffort ?? '').trim()) {
-      // Advisory Auto effort only when the tab has no manual effort override.
-      this.activeEffort = decision.thinking;
     }
     if (switchResult.respawned) {
       acpLog.warn('model switch used ACP respawn', switchResult);
@@ -1028,6 +1047,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.lastRouteReason = decision.reason;
     this.lastResolvedModelId = decision.model;
     this.lastRouteProfile = decision.profileLabel;
+    this.lastThoughtApplied = Boolean(switchResult.thoughtApplied);
+    // Badge effort: only the level that ACP actually applied (never over-promise).
+    this.lastBadgeEffort = switchResult.thoughtApplied
+      ? normalizeStoredEffort(thinkingForAcp || effort)
+      : undefined;
     const turnId = `turn-${Date.now()}`;
     this.currentTurnId = turnId;
     this.currentAssistant = '';
@@ -1126,12 +1150,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     msg: Extract<WebviewToHostMessage, { type: 'config:set' }>,
   ): Promise<void> {
     // Per-open-tab composer updates — never write Global Settings or respawn ACP.
-    if (msg.manualModel != null && String(msg.manualModel).trim()) {
-      this.activeModel = String(msg.manualModel).trim();
+    const previousModel = this.activeModel;
+    const nextModel =
+      msg.manualModel != null && String(msg.manualModel).trim()
+        ? String(msg.manualModel).trim()
+        : previousModel;
+    const transition = applyComposerModelEffortTransition({
+      previousModel,
+      nextModel,
+      storedManualEffort: this.activeEffort,
+      incomingEffort: msg.thinkingEffort,
+    });
+    this.activeModel = transition.model;
+    this.activeEffort = transition.effort;
+
+    // Ignore accidental effort-change messages while the tab is in Auto mode.
+    if (
+      !transition.ignoreEffortUpdate &&
+      msg.thinkingEffort != null &&
+      shouldAcceptComposerEffortUpdate(this.activeModel, String(msg.thinkingEffort))
+    ) {
+      this.activeEffort = normalizeStoredEffort(String(msg.thinkingEffort));
     }
-    if (msg.thinkingEffort != null) {
-      this.activeEffort = msg.thinkingEffort as ThinkingEffort;
-    }
+
     this.syncActiveTabPrefsFromComposer();
     if (msg.permissionPreset) {
       const next = normalizePermissionPreset(msg.permissionPreset);
@@ -1245,7 +1286,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       model:
         this.lastResolvedModelId ||
         (isVirtualAutoModel(this.activeModel) ? undefined : this.activeModel),
-      effort: this.activeEffort || undefined,
+      // Auto badges omit · effort unless thought_level was actually applied.
+      effort: this.lastThoughtApplied
+        ? this.lastBadgeEffort
+        : isVirtualAutoModel(this.activeModel)
+          ? undefined
+          : this.activeEffort || undefined,
       routeReason: this.lastRouteReason,
       routeProfile: this.lastRouteProfile,
       steps: steps.length ? steps : undefined,
@@ -2724,6 +2770,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       routeReason,
       resolvedModel: this.lastResolvedModelId,
       routeProfile: this.lastRouteProfile,
+      badgeEffort: this.lastThoughtApplied ? this.lastBadgeEffort : undefined,
       contextPct: this.contextPct,
       cost: this.cost,
       freshContext: this.freshContext,

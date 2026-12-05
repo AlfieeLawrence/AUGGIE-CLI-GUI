@@ -6,6 +6,7 @@ import {
   fallbackModelConfigIds,
   fallbackThoughtConfigIds,
   flattenSelectValues,
+  optionId,
   resolveConfigTargets,
   resolveSelectValue,
   selectValueMatches,
@@ -84,6 +85,8 @@ export interface ModelSwitchResult {
   switched: boolean;
   respawned: boolean;
   reason?: string;
+  /** True only when thought_level was advertised and set_config_option succeeded. */
+  thoughtApplied?: boolean;
 }
 
 export interface AcpTransportHandlers {
@@ -349,93 +352,97 @@ export class AcpTransport {
   async setModelBeforeTurn(
     model: string,
     thinking?: string,
-    opts?: { allowRespawn?: boolean },
+    opts?: {
+      allowRespawn?: boolean;
+      /**
+       * When false (Auto turns), never stash advisory effort into options.thinking
+       * unless thought_level was actually applied via ACP.
+       */
+      persistThinkingHint?: boolean;
+    },
   ): Promise<ModelSwitchResult> {
     const concrete = concreteModel(model);
     if (!concrete || this.turning) {
       return { switched: false, respawned: false, reason: 'busy or invalid model' };
     }
     const allowRespawn = opts?.allowRespawn !== false;
-    let result: ModelSwitchResult = { switched: false, respawned: false };
+    const persistThinkingHint = opts?.persistThinkingHint !== false;
+    let result: ModelSwitchResult = { switched: false, respawned: false, thoughtApplied: false };
 
     await this.enqueueLifecycle(async () => {
       if (this.turning) {
-        result = { switched: false, respawned: false, reason: 'turn in progress' };
+        result = { switched: false, respawned: false, thoughtApplied: false, reason: 'turn in progress' };
         return;
       }
       const prevModel = concreteModel(this.options?.model);
       const prevThinking = (this.options?.thinking || '').trim();
+      const wantThinking = (thinking || '').trim();
       const modelChanged = Boolean(concrete && concrete !== prevModel);
-      const thinkingChanged = Boolean(
-        (thinking || '').trim() && (thinking || '').trim() !== prevThinking,
-      );
+      const thinkingRequested = Boolean(wantThinking);
+      const thinkingChanged = Boolean(thinkingRequested && wantThinking !== prevThinking);
       if (this.options) {
-        this.options = { ...this.options, model: concrete, thinking };
+        // Model always updates; thinking hint only when allowed / later if applied.
+        this.options = {
+          ...this.options,
+          model: concrete,
+          ...(persistThinkingHint && wantThinking ? { thinking: wantThinking } : {}),
+        };
       }
       if (!this.client) {
-        result = { switched: false, respawned: false, reason: 'no client' };
+        result = { switched: false, respawned: false, thoughtApplied: false, reason: 'no client' };
         return;
       }
 
-      // Already on the requested model/effort — nothing to do.
-      if (!modelChanged && !thinkingChanged) {
-        result = { switched: true, respawned: false, reason: 'already active' };
-        return;
-      }
-
+      // Already on the requested model — still try thought_level when requested & advertised.
       let modelOk = !modelChanged;
       if (modelChanged) {
         modelOk = await this.trySetLiveModel(concrete);
+      } else {
+        modelOk = true;
       }
 
-      let effortOk = !thinkingChanged;
-      if (thinkingChanged && thinking) {
+      let thoughtApplied = false;
+      if (thinkingRequested && wantThinking) {
         const targets = resolveConfigTargets(this.configOptions);
         const thoughtValues = flattenSelectValues(targets.thoughtOption);
-        if (!targets.thoughtOption || thoughtValues.length === 0) {
-          // No thought_level select values — try model:effort, else keep options.thinking
-          // for the next respawn which passes `--thinking <level>`.
-          const combined = `${concrete}:${thinking.trim()}`;
-          effortOk = await this.trySetLiveModel(combined);
-          if (!effortOk) {
-            acpLog.warn('thoughtValues empty; effort deferred to --thinking on respawn', {
-              model: concrete,
-              thinking,
-            });
-            // options.thinking already updated above; do not fail the live model switch.
-            effortOk = true;
-          }
+        const thoughtId = targets.thoughtConfigId || optionId(targets.thoughtOption);
+        const mapped = resolveSelectValue(targets.thoughtOption, wantThinking);
+        if (!thoughtId || thoughtValues.length === 0 || !mapped) {
+          acpLog.info('thought_level unavailable; skipping set_config_option (no respawn)', {
+            model: concrete,
+            thinking: wantThinking,
+            hasThoughtOption: Boolean(targets.thoughtOption),
+            thoughtId: thoughtId || null,
+            valueCount: thoughtValues.length,
+            mapped: mapped || null,
+          });
+          thoughtApplied = false;
+        } else if (!thinkingChanged && selectValueMatches(targets.thoughtOption?.currentValue, mapped)) {
+          thoughtApplied = true;
         } else {
-          effortOk = await this.trySetLiveThought(thinking);
+          thoughtApplied = await this.trySetLiveThought(wantThinking);
+        }
+        if (thoughtApplied && this.options) {
+          this.options = { ...this.options, thinking: wantThinking };
         }
       }
 
-      // Effort-only failure must NOT tear down a live session that already has context.
-      if (modelOk && (effortOk || !thinkingChanged)) {
+      // Never respawn solely for effort — model-ok is enough to continue the turn.
+      if (modelOk) {
         acpLog.info('set_config_option live switch ok', {
           model: concrete,
-          thinking,
+          thinking: wantThinking || undefined,
           modelChanged,
           thinkingChanged,
-          effortOk,
+          thoughtApplied,
         });
         result = {
           switched: true,
           respawned: false,
-          reason: effortOk ? undefined : 'model switched live; effort deferred',
-        };
-        return;
-      }
-
-      if (modelOk && !effortOk) {
-        acpLog.warn('effort live switch failed; keeping session (no respawn)', {
-          model: concrete,
-          thinking,
-        });
-        result = {
-          switched: true,
-          respawned: false,
-          reason: 'model ok; effort not applied live',
+          thoughtApplied,
+          reason: thoughtApplied || !thinkingRequested
+            ? undefined
+            : 'model switched live; thought_level not applied',
         };
         return;
       }
@@ -443,31 +450,33 @@ export class AcpTransport {
       if (!allowRespawn) {
         acpLog.warn('live model switch failed; respawn disallowed', {
           modelOk,
-          effortOk,
+          thoughtApplied,
           model: concrete,
-          thinking,
+          thinking: wantThinking || undefined,
         });
         result = {
           switched: false,
           respawned: false,
+          thoughtApplied,
           reason: 'live model switch failed (respawn disallowed)',
         };
         return;
       }
 
       // Prefer forking the live ACP UUID (has history). Fall back to pinned file.
+      // Effort-only gaps never reach here — respawn is model-switch failure only.
       const forkSource =
         this.runtimeAcpSessionId ||
         this.pinnedSessionRef() ||
         nativeSessionRef(this.options?.sessionId);
       acpLog.warn('live model switch failed; forking session into new ACP process', {
         model: concrete,
-        thinking,
+        thinking: wantThinking || undefined,
         forkSource,
         runtimeAcpSessionId: this.runtimeAcpSessionId,
         pinned: this.pinnedSessionRef(),
         modelOk,
-        effortOk,
+        thoughtApplied,
       });
 
       if (this.options) {
@@ -479,7 +488,7 @@ export class AcpTransport {
           forkFrom: forkSource,
           sessionId: destSession,
           model: concrete,
-          thinking,
+          ...(persistThinkingHint && wantThinking ? { thinking: wantThinking } : {}),
         };
         await this.respawnUnlocked({
           reason: 'model-switch-fork',
@@ -491,6 +500,7 @@ export class AcpTransport {
         result = {
           switched: true,
           respawned: true,
+          thoughtApplied,
           reason: 'forked after live model switch failure',
         };
       }

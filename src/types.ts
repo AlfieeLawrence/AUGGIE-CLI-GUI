@@ -261,6 +261,8 @@ export type HostToWebviewMessage =
       /** Concrete model answering this turn when activeModel is an Auto profile. */
       resolvedModel?: string;
       routeProfile?: string;
+      /** Effort for the turn badge only when ACP thought_level was applied. */
+      badgeEffort?: string;
       contextPct?: number;
       cost?: string;
       freshContext?: boolean;

@@ -13,6 +13,7 @@ import type {
   ToolDecision,
   WebviewToHostMessage,
 } from '../src/types';
+import { AUTO_EFFORT_TOOLTIP, resolveComposerEffortControl } from '../src/composerEffort';
 import { formatModelEffortBadge } from '../src/defaults';
 import { PendingApprovalsStore, shouldKeepStepsExpanded } from '../src/pendingApprovals';
 import {
@@ -305,7 +306,10 @@ modelSelect.addEventListener('change', () => {
   post({
     type: 'config:set',
     manualModel: state.manualModel,
-    thinkingEffort: state.thinkingEffort,
+    // While Auto, do not send effort patches — host preserves stored manual effort.
+    ...(isAutoProfileId(state.manualModel)
+      ? {}
+      : { thinkingEffort: state.thinkingEffort }),
   });
 });
 const effortDot = el('span', 'model-effort-dot', '·');
@@ -313,6 +317,9 @@ const effortSelect = el('select', 'pill-select effort-select') as HTMLSelectElem
 effortSelect.setAttribute('aria-label', 'Thinking effort');
 effortSelect.title = 'Thinking effort';
 effortSelect.addEventListener('change', () => {
+  if (effortSelect.disabled || isAutoProfileId(modelSelect.value)) {
+    return;
+  }
   state.thinkingEffort = effortSelect.value as ThinkingEffort;
   post({
     type: 'config:set',
@@ -448,7 +455,8 @@ function onSendOrStop(): void {
   beginLiveTurn();
   const selectedModel = modelSelect.value || state.manualModel || state.activeModel;
   state.streamModel = isAutoProfileId(selectedModel) ? undefined : selectedModel;
-  state.streamEffort = state.thinkingEffort;
+  // Effort on the stream badge only arrives via turn:state.badgeEffort when applied.
+  state.streamEffort = isAutoProfileId(selectedModel) ? undefined : state.thinkingEffort;
   state.streamRouteReason = undefined;
   state.streamRouteProfile = isAutoProfileId(selectedModel) ? autoLabel(selectedModel) : undefined;
   post({
@@ -456,7 +464,7 @@ function onSendOrStop(): void {
     text,
     attachedFiles,
     manualModel: selectedModel || undefined,
-    thinkingEffort: state.thinkingEffort,
+    ...(isAutoProfileId(selectedModel) ? {} : { thinkingEffort: state.thinkingEffort }),
   });
 }
 
@@ -742,14 +750,37 @@ function renderModelOptions(): void {
 
 function renderEffortOptions(): void {
   const selected = modelSelect.value;
+  const control = resolveComposerEffortControl(
+    selected,
+    (state.thinkingEffort || state.activeEffort || 'medium') as ThinkingEffort,
+  );
+
+  if (control.disabled) {
+    // Lock to Auto — keep underlying manual effort in state; never store "auto".
+    effortSelect.innerHTML = '';
+    const opt = el('option', '', control.display) as HTMLOptionElement;
+    opt.value = control.storedEffort;
+    effortSelect.appendChild(opt);
+    effortSelect.value = control.storedEffort;
+    effortSelect.disabled = true;
+    effortSelect.classList.add('effort-auto');
+    effortSelect.title = control.title || AUTO_EFFORT_TOOLTIP;
+    effortSelect.setAttribute('aria-label', 'Thinking effort (managed by Auto)');
+    state.thinkingEffort = control.storedEffort;
+    permSelect.value = state.permissionPreset;
+    return;
+  }
+
+  effortSelect.disabled = false;
+  effortSelect.classList.remove('effort-auto');
+  effortSelect.title = control.title;
+  effortSelect.setAttribute('aria-label', 'Thinking effort');
+
   const model = state.models.find((m) => m.id === selected);
-  const levels =
-    isAutoProfileId(selected)
-      ? ['low', 'medium', 'high', 'max']
-      : model?.effortLevels?.filter(Boolean).length
-        ? model.effortLevels!
-        : ['low', 'medium', 'high', 'max'];
-  const previous = state.thinkingEffort || state.activeEffort || 'medium';
+  const levels = model?.effortLevels?.filter(Boolean).length
+    ? model.effortLevels!
+    : ['low', 'medium', 'high', 'max'];
+  const previous = control.storedEffort;
   effortSelect.innerHTML = '';
   // Empty = account/model default when settings allow it.
   if (!levels.includes('') && previous === '') {
@@ -1315,6 +1346,13 @@ function renderSettingsPanel(): void {
   });
   effortRow.appendChild(effortSel);
   body.appendChild(effortRow);
+  body.appendChild(
+    el(
+      'div',
+      'settings-note',
+      'Applies to manual models and the initial --thinking launch level. Composer effort is managed by Auto when an Auto profile is selected.',
+    ),
+  );
 
   const permRow = el('div', 'settings-row');
   permRow.appendChild(el('label', 'settings-label', 'Default Permission Mode'));
@@ -1817,7 +1855,8 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         state.runningThreadId =
           msg.runningThreadId || state.runningThreadId || msg.activeThreadId || state.activeThreadId;
         state.streamModel = msg.resolvedModel || msg.activeModel;
-        state.streamEffort = msg.activeEffort || state.thinkingEffort;
+        // Only show · effort when ACP thought_level was applied (badgeEffort).
+        state.streamEffort = msg.badgeEffort;
         state.streamRouteProfile = msg.routeProfile || state.streamRouteProfile;
       } else {
         state.runningThreadId = undefined;

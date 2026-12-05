@@ -1015,6 +1015,12 @@ button, select, textarea, input {
   min-width: 96px;
   flex: 1 1 110px;
 }
+.pill-select.effort-select.effort-auto,
+.pill-select.effort-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  color: var(--vscode-disabledForeground, var(--muted));
+}
 .pill-select.effort-select {
   max-width: 92px;
   min-width: 70px;
