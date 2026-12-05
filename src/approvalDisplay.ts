@@ -32,6 +32,68 @@ export interface ApprovalDisplay {
 /** Pipes, semicolons, redirects, subshells — always force "Run terminal command". */
 const SHELL_META = /[|;<>`]|\$\(/;
 
+/** Auggie 1.2.x embeds the tool id in the permission title when kind/name are omitted. */
+export const AUGGIE_APPROVAL_TITLE_RE = /Tool\s+"([^"]+)"\s+requires\s+approval\s*:?/i;
+
+/** Extract canonical tool name from `⚠️ Tool "read" requires approval:…`. */
+export function parseToolNameFromApprovalTitle(title: string | undefined): string | undefined {
+  if (!title?.trim()) {
+    return undefined;
+  }
+  const m = title.match(AUGGIE_APPROVAL_TITLE_RE);
+  const name = m?.[1]?.trim();
+  return name || undefined;
+}
+
+/**
+ * Text between `requires approval:` and trailing `Allow?` — often the only
+ * command/path/args Auggie 1.2.x includes when rawInput/locations are omitted.
+ */
+export function extractDetailFromApprovalTitle(title: string | undefined): string | undefined {
+  if (!title?.trim()) {
+    return undefined;
+  }
+  const parts = title.split(/requires\s+approval\s*:?/i);
+  if (parts.length < 2) {
+    return undefined;
+  }
+  let detail = parts.slice(1).join(':').replace(/\bAllow\?\s*$/i, '').trim();
+  detail = detail.replace(/^⚠️\s*/g, '').trim();
+  if (!detail || /^allow\?$/i.test(detail)) {
+    return undefined;
+  }
+  return detail;
+}
+
+/** Human-readable headline for canonical Auggie 1.x tool names. */
+export function auggieToolHeadline(toolName: string, command?: string): string | undefined {
+  switch (toolName.trim().toLowerCase()) {
+    case 'read':
+    case 'read_file':
+    case 'view':
+      return 'Read file';
+    case 'edit':
+    case 'str_replace':
+    case 'apply_patch':
+      return 'Edit file';
+    case 'write':
+    case 'write_file':
+      return 'Write file';
+    case 'ls':
+    case 'list_dir':
+    case 'list-dir':
+      return 'List directory';
+    case 'find':
+      return 'Find files';
+    case 'grep':
+      return 'Search files';
+    case 'bash':
+      return command?.trim() ? formatBashHeadline(command) : 'Run terminal command';
+    default:
+      return undefined;
+  }
+}
+
 /** Strip synthetic ACP approval-echo wrappers from titles/labels. */
 export function stripApprovalEcho(text: string | undefined): string {
   if (!text?.trim()) {
@@ -41,6 +103,7 @@ export function stripApprovalEcho(text: string | undefined): string {
     .replace(/⚠️\s*/g, '')
     .replace(/Tool\s+"[^"]+"\s+requires\s+approval\s*:?\s*/gi, '')
     .replace(/requires\s+approval\s*:?\s*/gi, '')
+    .replace(/\bAllow\?\s*$/i, '')
     .trim();
 }
 
@@ -413,60 +476,120 @@ function pickBody(input: ApprovalDisplayInput): string {
  * Never used to bypass or relax permission enforcement.
  */
 export function formatApprovalDisplay(input: ApprovalDisplayInput): ApprovalDisplay {
-  const kind = input.kind ?? '';
-  const toolName = input.toolName ?? '';
+  const rawTitle = input.title || input.label || input.detail || '';
+  const parsedName = parseToolNameFromApprovalTitle(rawTitle);
+  const titleDetail = extractDetailFromApprovalTitle(rawTitle);
+  const kind = (input.kind ?? '').trim() || parsedName || '';
+  const toolName = (input.toolName ?? '').trim() || parsedName || '';
   const title = stripApprovalEcho(input.title) || stripApprovalEcho(input.label) || '';
-  const command = input.command?.trim() || '';
+  const command =
+    input.command?.trim() ||
+    (toolName === 'bash' || isBashOrShellTool(kind, toolName, rawTitle)
+      ? titleDetail
+      : undefined) ||
+    '';
+  const pathHint =
+    input.path?.trim() ||
+    firstLocationPath(input.locations) ||
+    (toolName !== 'bash' && titleDetail && !hasUnsafeShellMeta(titleDetail) && !/\s/.test(titleDetail.split('\n')[0] ?? '')
+      ? titleDetail.split('\n')[0]!.trim()
+      : undefined);
+
   const looksLikeShell =
     Boolean(command) ||
+    toolName === 'bash' ||
     hasUnsafeShellMeta(title) ||
+    hasUnsafeShellMeta(titleDetail || '') ||
     hasUnsafeShellMeta(stripApprovalEcho(input.detail)) ||
-    isBashOrShellTool(kind, toolName, title);
+    isBashOrShellTool(kind, toolName, rawTitle);
 
   if (looksLikeShell) {
     const raw =
       command ||
+      titleDetail ||
       stripApprovalEcho(input.detail) ||
       (hasUnsafeShellMeta(title) || /&&/.test(title) ? title : '') ||
-      title;
-    const body = raw || pickBody(input) || formatFallbackApprovalBody(input);
+      '';
+    const body =
+      raw ||
+      pickBody(input) ||
+      (toolName
+        ? `Auggie requested permission for tool "${toolName}" (no target path included by CLI)`
+        : formatFallbackApprovalBody(input));
     return {
-      headline: formatBashHeadline(raw || (command ? body : '')),
+      headline: auggieToolHeadline('bash', raw) || formatBashHeadline(raw),
       body,
     };
   }
 
-  if (isMcpTool(kind, toolName, title) || /execute[-_ ]?tool/i.test(toolName)) {
+  if (isMcpTool(kind, toolName, title || rawTitle) || /execute[-_ ]?tool/i.test(toolName)) {
     const { tool, server } = parseMcpToolId(toolName || title);
     const headline = server
       ? `Run MCP tool: ${tool} (${server})`
       : `Run MCP tool: ${tool}`;
-    const body = pickBody(input) || formatFallbackApprovalBody(input);
+    const body =
+      pickBody(input) ||
+      titleDetail ||
+      formatFallbackApprovalBody({ ...input, toolName, kind });
     return {
       headline,
       body,
     };
   }
 
-  const verb = fileOpVerb(kind, toolName, title);
-  const pathHint = input.path || firstLocationPath(input.locations);
-  const structuredBody = pickBody({ ...input, path: pathHint || input.path });
-  const body = structuredBody || formatFallbackApprovalBody({ ...input, path: pathHint || input.path });
+  const canonicalHeadline = auggieToolHeadline(toolName || kind, command);
+  const verb = fileOpVerb(kind || toolName, toolName, title || rawTitle);
+  const enriched: ApprovalDisplayInput = {
+    ...input,
+    kind,
+    toolName,
+    path: pathHint || input.path,
+    detail: titleDetail || input.detail,
+  };
+  const structuredBody = pickBody(enriched) || titleDetail;
+  const body =
+    structuredBody ||
+    (toolName || parsedName
+      ? `Auggie requested permission for tool "${toolName || parsedName}" (no target path included by CLI)`
+      : formatFallbackApprovalBody(enriched));
+
+  if (canonicalHeadline) {
+    return {
+      headline: pathHint
+        ? formatFileHeadline(verb !== 'other' ? verb : mapToolToVerb(toolName || kind), pathHint, input.workspaceRoot)
+        : canonicalHeadline,
+      body,
+    };
+  }
+
   const headline =
     verb !== 'other' || pathHint
       ? formatFileHeadline(verb, pathHint, input.workspaceRoot)
       : toolName || title
         ? `Tool request (${toolName || title})`
-        : formatFileHeadline('other', pathHint, input.workspaceRoot);
+        : 'Tool request';
 
-  // If we still only have the bare "Tool request" headline with a real body, keep headline
-  // but body is guaranteed non-blank via fallback.
   return {
-    headline: body && headline === 'Tool request' && (kind || toolName || pathHint)
-      ? formatFileHeadline(verb !== 'other' ? verb : 'other', pathHint, input.workspaceRoot)
-      : headline,
+    headline:
+      headline === 'Tool request' && (kind || toolName || pathHint)
+        ? formatFileHeadline(verb !== 'other' ? verb : 'other', pathHint, input.workspaceRoot)
+        : headline,
     body,
   };
+}
+
+function mapToolToVerb(toolName: string): 'read' | 'list' | 'edit' | 'other' {
+  const n = toolName.toLowerCase();
+  if (n === 'ls' || n === 'find' || n === 'list_dir' || n === 'list-dir') {
+    return 'list';
+  }
+  if (n === 'edit' || n === 'write' || n === 'str_replace' || n === 'write_file') {
+    return 'edit';
+  }
+  if (n === 'read' || n === 'grep' || n === 'read_file' || n === 'view') {
+    return 'read';
+  }
+  return 'other';
 }
 
 function firstLocationPath(locations: unknown): string | undefined {

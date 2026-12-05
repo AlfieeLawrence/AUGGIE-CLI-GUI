@@ -1,3 +1,4 @@
+import { parseToolNameFromApprovalTitle } from './approvalDisplay';
 import { isBashOrShellTool, isMcpTool } from './permissions';
 
 /**
@@ -15,6 +16,12 @@ export function canonicalToolName(input: {
   const name = (input.toolName ?? '').trim();
   const title = (input.title ?? '').trim();
   const command = (input.command ?? '').trim();
+
+  // Auggie 1.2.x often embeds the only tool id inside the approval title.
+  const fromTitle = parseToolNameFromApprovalTitle(title);
+  if (fromTitle) {
+    return fromTitle;
+  }
 
   if (name && !/^tool\s*request$/i.test(name) && name !== title) {
     // Prefer structured tool name when it isn't just echoing the title.
@@ -39,13 +46,13 @@ export function canonicalToolName(input: {
   }
 
   const k = kind.toLowerCase();
-  if (k === 'edit' || k === 'write' || k === 'read' || k === 'delete') {
+  if (k === 'edit' || k === 'write' || k === 'read' || k === 'delete' || k === 'ls' || k === 'find' || k === 'grep') {
     return k;
   }
   if (name && !/\s/.test(name) && name.length < 120) {
     return name;
   }
-  if (/^(edit|write|read|bash)$/i.test(title.split(/\s+/)[0] ?? '')) {
+  if (/^(edit|write|read|bash|ls|find|grep)$/i.test(title.split(/\s+/)[0] ?? '')) {
     return title.split(/\s+/)[0]!.toLowerCase();
   }
   return name || 'unknown';

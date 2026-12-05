@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  extractDetailFromApprovalTitle,
   formatApprovalDisplay,
   formatBashHeadline,
   hasUnsafeShellMeta,
   parseMcpToolId,
+  parseToolNameFromApprovalTitle,
   stripApprovalEcho,
 } from './approvalDisplay';
 
@@ -127,4 +129,38 @@ test('never leaves approval body blank for non-standard locations/content/_meta'
   assert.ok(display.body.trim().length > 0);
   assert.match(display.body, /todo\.md|touching notes|mystery|hint/i);
   assert.ok(!/abc123secret/.test(display.body));
+});
+
+test('Auggie 1.2.x title Tool "read" requires approval parses to Read file (never Tool request unknown)', () => {
+  const title = '⚠️ Tool "read" requires approval:\n\nAllow?';
+  assert.equal(parseToolNameFromApprovalTitle(title), 'read');
+  assert.equal(extractDetailFromApprovalTitle(title), undefined);
+
+  const display = formatApprovalDisplay({ title });
+  assert.equal(display.headline, 'Read file');
+  assert.match(display.body, /tool "read"/i);
+  assert.match(display.body, /no target path included by CLI/i);
+  assert.notEqual(display.headline, 'Tool request');
+  assert.ok(!/unknown/i.test(display.headline));
+});
+
+test('extracts command/path text between requires approval: and Allow?', () => {
+  assert.equal(
+    extractDetailFromApprovalTitle(
+      '⚠️ Tool "bash" requires approval:\nls -la && pwd\n\nAllow?',
+    ),
+    'ls -la && pwd',
+  );
+  assert.equal(
+    extractDetailFromApprovalTitle(
+      'Tool "read" requires approval:\nsrc/main.ts\nAllow?',
+    ),
+    'src/main.ts',
+  );
+
+  const bash = formatApprovalDisplay({
+    title: '⚠️ Tool "bash" requires approval:\npwd\n\nAllow?',
+  });
+  assert.equal(bash.headline, 'Check current folder & list files');
+  assert.equal(bash.body, 'pwd');
 });

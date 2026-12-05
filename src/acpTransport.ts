@@ -36,7 +36,16 @@ import type { TaskTerminalService } from './taskTerminal';
 import { ToolCallCache, type MergedToolCall } from './toolCallCache';
 import { canonicalToolName, workspaceAllowedToolSet } from './toolIdentity';
 import type { PendingApproval, StepStatus } from './types';
-import { formatApprovalDisplay } from './approvalDisplay';
+import {
+  extractDetailFromApprovalTitle,
+  formatApprovalDisplay,
+  parseToolNameFromApprovalTitle,
+} from './approvalDisplay';
+import { pickPermissionOptionIds } from './permissionOptions';
+import { shouldSkipSessionResume } from './sessionBind';
+
+export { shouldSkipSessionResume } from './sessionBind';
+export { pickPermissionOptionIds } from './permissionOptions';
 
 export { rejectAllPendingPermissionWaiters };
 
@@ -126,6 +135,8 @@ export class AcpTransport {
   private readonly seenToolCalls = new Set<string>();
   /** Per-session merge of tool_call / tool_call_update fields by toolCallId. */
   private readonly toolCallCache = new ToolCallCache();
+  /** Recent tool_call updates for correlating mismatched permission toolCallIds. */
+  private readonly recentToolCalls: RecentToolCallHint[] = [];
   private startGeneration = 0;
   private lifecycleQueue: Promise<void> = Promise.resolve();
   private configOptions: SessionConfigOption[] = [];
@@ -183,37 +194,51 @@ export class AcpTransport {
         throw new Error('ACP transport has not been started.');
       }
 
+      const target = nativeSessionRef(binding.sessionId);
+      // Already bound to this session — skip redundant session/resume RPCs on UI refresh.
+      if (
+        shouldSkipSessionResume({
+          runtimeAcpSessionId: this.runtimeAcpSessionId,
+          targetSessionId: target,
+          forkFrom: binding.forkFrom,
+          hasClient: Boolean(this.client),
+        })
+      ) {
+        acpLog.info('setSessionBinding no-op (already bound)', { sessionId: target });
+        return;
+      }
+
       // Prefer in-process ACP resume when switching back to an existing chat UUID.
       // Avoids killing the CLI and starting a blank session/new by mistake.
       if (
-        binding.sessionId &&
+        target &&
         !binding.forkFrom &&
-        isSessionUuid(binding.sessionId) &&
+        isSessionUuid(target) &&
         this.client &&
         this.options.workspaceRoot
       ) {
         const ok = await resumeSessionOnClient(
           this.client,
-          binding.sessionId,
+          target,
           this.options.workspaceRoot,
         );
         if (ok) {
-          this.runtimeAcpSessionId = binding.sessionId;
+          this.runtimeAcpSessionId = target;
           this.options = {
             ...this.options,
-            sessionId: binding.sessionId,
+            sessionId: target,
             forkFrom: undefined,
           };
           this.configOptions = getLastSessionConfigOptions();
-          acpLog.info('setSessionBinding live resume ok', { sessionId: binding.sessionId });
-          this.handlers?.onReady?.(binding.sessionId);
+          acpLog.info('setSessionBinding live resume ok', { sessionId: target });
+          this.handlers?.onReady?.(target);
           return;
         }
         acpLog.warn('setSessionBinding live resume failed; will not fall through to another session', {
-          sessionId: binding.sessionId,
+          sessionId: target,
         });
         throw new Error(
-          `Failed to resume ACP session ${binding.sessionId}. Refusing to send into a different session.`,
+          `Failed to resume ACP session ${target}. Refusing to send into a different session.`,
         );
       }
 
@@ -224,17 +249,17 @@ export class AcpTransport {
       };
       await this.respawnUnlocked({ reason: 'setSessionBinding' });
       if (
-        binding.sessionId &&
-        isSessionUuid(binding.sessionId) &&
+        target &&
+        isSessionUuid(target) &&
         this.runtimeAcpSessionId &&
-        this.runtimeAcpSessionId !== binding.sessionId
+        this.runtimeAcpSessionId !== target
       ) {
         acpLog.warn('setSessionBinding respawn bound wrong session', {
-          wanted: binding.sessionId,
+          wanted: target,
           got: this.runtimeAcpSessionId,
         });
         throw new Error(
-          `ACP bound to ${this.runtimeAcpSessionId} instead of ${binding.sessionId}. Prompt blocked.`,
+          `ACP bound to ${this.runtimeAcpSessionId} instead of ${target}. Prompt blocked.`,
         );
       }
     });
@@ -280,6 +305,7 @@ export class AcpTransport {
       this.runtimeAcpSessionId = undefined;
       this.sessionAllowedTools.clear();
       this.toolCallCache.clear();
+      this.recentToolCalls.length = 0;
       this.options = {
         ...this.options,
         sessionId: undefined,
@@ -503,7 +529,13 @@ export class AcpTransport {
         : options.permissionPreset === 'autopilot'
           ? 'autopilot'
           : 'assisted';
-    cliArgs.push(...permissionCliArgs(preset));
+    const permissionArgs = permissionCliArgs(preset);
+    cliArgs.push(...permissionArgs);
+    acpLog.info('acp --permission flags', {
+      preset,
+      flags: permissionArgs.filter((_, i, arr) => arr[i - 1] === '--permission' || _ === '--permission'),
+      rules: permissionArgs.filter((_, i, arr) => arr[i - 1] === '--permission'),
+    });
 
     const forkFrom = nativeSessionRef(options.forkFrom);
     const sessionId = nativeSessionRef(options.sessionId);
@@ -831,6 +863,7 @@ export class AcpTransport {
     this.startGeneration += 1;
     this.sessionAllowedTools.clear();
     this.toolCallCache.clear();
+    this.recentToolCalls.length = 0;
     try {
       await this.stop();
     } catch {
@@ -847,6 +880,7 @@ export class AcpTransport {
     // have already copied it into forkFrom before close.
     this.cancelAllPendingPermissions();
     this.toolCallCache.clear();
+    this.recentToolCalls.length = 0;
     if (!client) {
       return;
     }
@@ -976,16 +1010,16 @@ export class AcpTransport {
     request: PermissionRequest,
   ): Promise<{ outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } }> {
     const options = request.options ?? [];
-    const allowOnce = options.find((o) => o.kind === 'allow_once');
-    const allowAlways = options.find((o) => o.kind === 'allow_always');
-    const allow = allowOnce ?? allowAlways;
-    const deny =
-      options.find((o) => o.kind === 'reject_once') ??
-      options.find((o) => o.kind === 'reject_always');
+    const picked = pickPermissionOptionIds(options);
+    const allow = picked.allowOnceId || picked.allowAlwaysId
+      ? { optionId: picked.allowOnceId ?? picked.allowAlwaysId! }
+      : undefined;
+    const deny = picked.denyId ? { optionId: picked.denyId } : undefined;
 
     // Sparse ToolCallUpdate — hydrate from earlier session/update tool_call* by id.
     const sparse = (request.toolCall ?? {}) as Record<string, unknown>;
-    const merged = this.toolCallCache.mergeForPermission(sparse);
+    let merged = this.toolCallCache.mergeForPermission(sparse);
+    merged = this.correlateRecentToolCall(merged);
     const built = this.buildApprovalFromMerged(merged, { options });
 
     this.logPermissionDiagnostic(sparse, merged, request);
@@ -1067,9 +1101,9 @@ export class AcpTransport {
     const selected = await new Promise<string | null>((resolve) => {
       this.pendingPermissions.set(callId, {
         resolve,
-        allowId: allowOnce?.optionId ?? allow?.optionId,
-        allowAlwaysId: allowAlways?.optionId,
-        denyId: deny?.optionId,
+        allowId: picked.allowOnceId ?? allow?.optionId,
+        allowAlwaysId: picked.allowAlwaysId,
+        denyId: picked.denyId,
         label: display.headline,
         command: command || undefined,
         path: filePath,
@@ -1081,10 +1115,81 @@ export class AcpTransport {
     if (selected) {
       return { outcome: { outcome: 'selected', optionId: selected } };
     }
+    // Prefer an explicit reject optionId; otherwise JSON-RPC cancel (never pick a second allow_once).
     if (deny) {
       return { outcome: { outcome: 'selected', optionId: deny.optionId } };
     }
     return { outcome: { outcome: 'cancelled' } };
+  }
+
+  /**
+   * Auggie 1.2.x sometimes uses a different toolCallId on request_permission than
+   * the preceding tool_call update. Correlate by tool name/kind within ~2s.
+   */
+  private correlateRecentToolCall(merged: MergedToolCall): MergedToolCall {
+    const hasDetails =
+      !isEmptyUnknown(merged.rawInput) ||
+      !isEmptyUnknown(merged.locations) ||
+      !isEmptyUnknown(merged.content);
+    if (hasDetails) {
+      return merged;
+    }
+    const titleName = parseToolNameFromApprovalTitle(merged.title);
+    const wantName = (merged.name || titleName || merged.kind || '').toLowerCase();
+    if (!wantName) {
+      return merged;
+    }
+    const now = Date.now();
+    const candidates = this.recentToolCalls.filter((h) => now - h.at <= 2000);
+    const match = [...candidates].reverse().find((h) => {
+      const hName = (
+        h.name ||
+        parseToolNameFromApprovalTitle(h.title) ||
+        h.kind ||
+        ''
+      ).toLowerCase();
+      return hName === wantName && h.toolCallId !== merged.toolCallId;
+    });
+    if (!match) {
+      return merged;
+    }
+    if (isEmptyUnknown(match.rawInput) && isEmptyUnknown(match.locations) && isEmptyUnknown(match.content)) {
+      return merged;
+    }
+    acpLog.info('correlated sparse permission with recent tool_call', {
+      permissionId: merged.toolCallId,
+      recentId: match.toolCallId,
+      tool: wantName,
+    });
+    return {
+      ...merged,
+      kind: merged.kind || match.kind,
+      name: merged.name || match.name,
+      title: merged.title || match.title,
+      rawInput: isEmptyUnknown(merged.rawInput) ? match.rawInput : merged.rawInput,
+      locations: isEmptyUnknown(merged.locations) ? match.locations : merged.locations,
+      content: isEmptyUnknown(merged.content) ? match.content : merged.content,
+    };
+  }
+
+  private rememberRecentToolCall(update: Record<string, unknown>): void {
+    const toolCallId = String(update.toolCallId ?? update.toolCallID ?? '').trim();
+    if (!toolCallId) {
+      return;
+    }
+    this.recentToolCalls.push({
+      at: Date.now(),
+      toolCallId,
+      kind: typeof update.kind === 'string' ? update.kind : undefined,
+      name: typeof update.name === 'string' ? update.name : undefined,
+      title: typeof update.title === 'string' ? update.title : undefined,
+      rawInput: update.rawInput,
+      locations: update.locations,
+      content: update.content,
+    });
+    while (this.recentToolCalls.length > 12) {
+      this.recentToolCalls.shift();
+    }
   }
 
   private buildApprovalFromMerged(
@@ -1101,11 +1206,23 @@ export class AcpTransport {
     display: ReturnType<typeof formatApprovalDisplay>;
     stepKind: StepKind;
   } {
-    const kind = String(merged.kind ?? '');
-    const rawToolName = String(merged.name ?? '');
     const title = String(merged.title ?? merged.name ?? 'Tool request');
-    const command = extractCommand(merged.rawInput);
-    const filePath = extractFilePath(merged.rawInput, merged.locations);
+    const parsedFromTitle = parseToolNameFromApprovalTitle(title);
+    const titleDetail = extractDetailFromApprovalTitle(title);
+    const kind = String(merged.kind ?? parsedFromTitle ?? '');
+    const rawToolName = String(merged.name ?? parsedFromTitle ?? '');
+    let command = extractCommand(merged.rawInput);
+    let filePath = extractFilePath(merged.rawInput, merged.locations);
+    // Auggie 1.2.x: path/command may only appear between "requires approval:" and "Allow?".
+    if (!command && titleDetail && /bash|shell|terminal/i.test(rawToolName || kind || title)) {
+      command = titleDetail;
+    }
+    if (!filePath && titleDetail && !hasShellMetaQuick(titleDetail)) {
+      const firstLine = titleDetail.split('\n')[0]?.trim();
+      if (firstLine && (/[\\/]/.test(firstLine) || /\.\w{1,8}$/.test(firstLine))) {
+        filePath = firstLine;
+      }
+    }
     const toolName = canonicalToolName({
       kind,
       toolName: rawToolName,
@@ -1115,13 +1232,13 @@ export class AcpTransport {
     const callId = merged.toolCallId || `perm-${Date.now()}`;
     const argsPreview = formatToolArgsPreview(merged.rawInput);
     const display = formatApprovalDisplay({
-      kind,
+      kind: kind || toolName,
       toolName,
       title,
       command: command || undefined,
       path: filePath,
       argsPreview,
-      detail: title,
+      detail: titleDetail || title,
       workspaceRoot: this.options?.workspaceRoot,
       locations: merged.locations,
       content: merged.content,
@@ -1129,7 +1246,7 @@ export class AcpTransport {
       options: extras?.options,
     });
     const stepKind = classifyStepKind({
-      kind,
+      kind: kind || toolName,
       toolName,
       title,
       command: command || undefined,
@@ -1137,7 +1254,7 @@ export class AcpTransport {
     });
     return {
       callId,
-      kind,
+      kind: kind || toolName,
       title,
       toolName,
       command: command || undefined,
@@ -1177,10 +1294,19 @@ export class AcpTransport {
     request: PermissionRequest,
   ): void {
     try {
+      const recent = this.recentToolCalls.slice(-2);
       acpLog.info('session/request_permission (redacted)', {
         sparseKeys: Object.keys(sparse),
         sparseToolCallId: sparse.toolCallId ?? sparse.toolCallID,
-        optionKinds: (request.options ?? []).map((o) => o.kind),
+        options: (request.options ?? []).map((o) => ({
+          optionId: o.optionId,
+          name: o.name,
+          kind: o.kind,
+        })),
+        recentToolCallIds: recent.map((h) => h.toolCallId),
+        parsedToolName: parseToolNameFromApprovalTitle(
+          typeof sparse.title === 'string' ? sparse.title : merged.title,
+        ),
         merged: {
           toolCallId: merged.toolCallId,
           kind: merged.kind,
@@ -1247,6 +1373,7 @@ export class AcpTransport {
         // Always merge into the per-session cache (even synthetic approval echoes),
         // so a later sparse request_permission can still hydrate details.
         this.toolCallCache.upsert(update as Record<string, unknown>);
+        this.rememberRecentToolCall(update as Record<string, unknown>);
         this.refreshPendingApprovalFromCache(rawCallId);
 
         const cached = this.toolCallCache.get(rawCallId);
@@ -1540,6 +1667,37 @@ function extractToolOutput(update: Record<string, unknown>): string {
     chunks.push(update.output);
   }
   return chunks.filter(Boolean).join('');
+}
+
+interface RecentToolCallHint {
+  at: number;
+  toolCallId: string;
+  kind?: string;
+  name?: string;
+  title?: string;
+  rawInput?: unknown;
+  locations?: unknown;
+  content?: unknown;
+}
+
+function isEmptyUnknown(value: unknown): boolean {
+  if (value == null) {
+    return true;
+  }
+  if (typeof value === 'string') {
+    return !value.trim();
+  }
+  if (Array.isArray(value)) {
+    return value.length === 0;
+  }
+  if (typeof value === 'object') {
+    return Object.keys(value as object).length === 0;
+  }
+  return false;
+}
+
+function hasShellMetaQuick(text: string): boolean {
+  return /[|;<>`]|\$\(/.test(text);
 }
 
 function summarizeContentKeys(content: unknown): string[] | undefined {

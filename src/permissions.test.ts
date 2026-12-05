@@ -13,14 +13,17 @@ import {
 
 const WS = path.resolve('/workspace/proj');
 
-test('permissionCliArgs Assisted asks on file ops so ACP can path-gate', () => {
+test('permissionCliArgs Assisted lets Auggie allow workspace file ops; asks on bash/MCP', () => {
   const args = permissionCliArgs('assisted');
-  assert.ok(args.includes('read:ask-user'));
-  assert.ok(args.includes('edit:ask-user'));
-  assert.ok(args.includes('write:ask-user'));
+  assert.ok(args.includes('read:allow'));
+  assert.ok(args.includes('edit:allow'));
+  assert.ok(args.includes('write:allow'));
+  assert.ok(args.includes('grep:allow'));
+  assert.ok(args.includes('find:allow'));
+  assert.ok(args.includes('ls:allow'));
   assert.ok(args.includes('bash:ask-user'));
   assert.ok(args.includes('execute-tool:ask-user'));
-  assert.ok(!args.includes('edit:allow'));
+  assert.ok(!args.includes('read:ask-user'));
 });
 
 test('permissionCliArgs Strict asks on edit/write', () => {

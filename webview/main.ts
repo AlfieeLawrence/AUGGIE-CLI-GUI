@@ -290,7 +290,7 @@ modelEffort.append(modelSelect, effortDot, effortSelect);
 const permSelect = el('select', 'pill-select perm-select') as HTMLSelectElement;
 permSelect.setAttribute('aria-label', 'Permission preset');
 permSelect.title =
-  'Assisted auto-allows file ops and asks on bash & tools. Strict also asks on edit & write. Autopilot auto-allows ACP asks. Hard deny rules in Augment settings always apply.';
+  'Assisted: Auggie allows workspace file ops; asks on bash & MCP (clear prompt if Auggie still asks). Strict also asks on edit & write. Autopilot auto-answers ACP asks. Hard deny rules in Augment settings always apply.';
 permSelect.innerHTML = `<option value="assisted">Assisted</option><option value="strict">Strict</option><option value="autopilot">Autopilot</option>`;
 permSelect.value = state.permissionPreset;
 permSelect.addEventListener('change', () => {

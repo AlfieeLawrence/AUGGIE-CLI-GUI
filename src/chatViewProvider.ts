@@ -998,6 +998,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
+    // Never fire session/resume (or context-break WARN) before ACP finished starting.
+    if (!this.ready) {
+      await this.ensureStarted();
+    }
+    if (!this.ready) {
+      this.postTurnState('idle');
+      return;
+    }
+
     const priorNative = thread?.nativeSessionId;
     const nativeId =
       resumeTargetForThread(priorNative) ??
@@ -1007,6 +1016,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           (isLikelyNativeSession(sessionId) ? sessionId : undefined));
     if (nativeId) {
       try {
+        // setSessionBinding no-ops when already bound to nativeId (avoids resume spam).
         await this.transport.setSessionBinding({ sessionId: nativeId });
         // Keep the resumed UUID — do not replace with a different runtime id from a failed fallback.
         this.activeSessionId = nativeId;

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { shouldSkipSessionResume } from './sessionBind';
 
 /**
  * Pure assertion used before every session/prompt: the live ACP session must
@@ -51,5 +52,42 @@ test('cross-session binding: draft/unbound must not reuse another session', () =
       targetThreadAcpSessionId: undefined,
     }),
     'ok',
+  );
+});
+
+test('setSessionBinding skips redundant session/resume when already bound', () => {
+  const id = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  assert.equal(
+    shouldSkipSessionResume({
+      runtimeAcpSessionId: id,
+      targetSessionId: id,
+      hasClient: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldSkipSessionResume({
+      runtimeAcpSessionId: id,
+      targetSessionId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+      hasClient: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldSkipSessionResume({
+      runtimeAcpSessionId: id,
+      targetSessionId: id,
+      forkFrom: id,
+      hasClient: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldSkipSessionResume({
+      runtimeAcpSessionId: id,
+      targetSessionId: id,
+      hasClient: false,
+    }),
+    false,
   );
 });

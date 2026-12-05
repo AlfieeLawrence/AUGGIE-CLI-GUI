@@ -51,15 +51,17 @@ export function permissionCliArgs(preset: PermissionPreset): string[] {
     return args;
   }
 
-  // Assisted: ask at CLI so ACP can path-gate (never silent-allow `.augment/` or outside workspace).
+  // Assisted: let Auggie 1.x natively allow safe workspace file ops; still ask on bash/MCP.
+  // When Auggie still raises ACP request_permission (e.g. outside workspace / unknown path),
+  // the host shows a clear card and must NOT auto-approve without a safe path.
   push('bash:ask-user');
   push('execute-tool:ask-user');
-  push('read:ask-user');
-  push('edit:ask-user');
-  push('write:ask-user');
-  push('grep:ask-user');
-  push('find:ask-user');
-  push('ls:ask-user');
+  push('read:allow');
+  push('edit:allow');
+  push('write:allow');
+  push('grep:allow');
+  push('find:allow');
+  push('ls:allow');
   return args;
 }
 

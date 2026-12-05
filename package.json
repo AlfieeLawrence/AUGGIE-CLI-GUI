@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Fast, credit-efficient Cursor/Copilot-style GUI wrapper for the Auggie CLI 1.x. The extension owns UI + warm ACP transport; Auggie owns sessions, history, indexing, rules, and MCP.",
-  "version": "2.2.6",
+  "version": "2.2.7",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -113,7 +113,7 @@
           "default": "assisted",
           "enum": ["assisted", "strict", "autopilot"],
           "enumDescriptions": [
-            "Auto-allow workspace file ops; ask on bash and MCP tools",
+            "Native Auggie allows for workspace file ops; ask on bash and MCP (clear prompt if Auggie still asks)",
             "Ask on edit, write, bash, and MCP tools",
             "Auto-allow ACP permission prompts (native deny rules still apply); steps still stream live"
           ],
