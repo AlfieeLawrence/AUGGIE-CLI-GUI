@@ -1,7 +1,10 @@
 import type { ModelCatalog } from './modelCatalog';
 import type { ThinkingEffort } from './defaults';
 import {
+  ALL_AVAILABLE_EXCLUDED_ERROR,
+  ALL_MODELS_EXCLUDED_ERROR,
   detectPrismKind,
+  diagnoseEmptyAutoCandidates,
   isModelAllowed,
   isPrismModel,
   normalizeModelId,
@@ -17,6 +20,16 @@ export {
   catalogHasPrism,
   normalizeExcludedModels,
   normalizeExcludedVendors,
+  diagnoseEmptyAutoCandidates,
+  countAllowedAutoCandidates,
+  applyEnableVendor,
+  applyDisableVendor,
+  applyEnableModel,
+  applyDisableModel,
+  ALL_MODELS_EXCLUDED_ERROR,
+  ALL_AVAILABLE_EXCLUDED_ERROR,
+  PRISM_ONLY_AUTO_ERROR,
+  ONLY_500K_AUTO_ERROR,
 } from './routerExclusions';
 
 /**
@@ -129,14 +142,6 @@ export interface RouteTurnInput {
   /** Default true — keep previous model on short non-escalating follow-ups. */
   stickinessEnabled?: boolean;
 }
-
-/** User excluded every Auto-eligible model. */
-export const ALL_MODELS_EXCLUDED_ERROR =
-  'All models are excluded in Model Router Settings. Enable at least one vendor or model.';
-
-/** Empty/unavailable catalog and the only fallback is also excluded. */
-export const ALL_AVAILABLE_EXCLUDED_ERROR =
-  'All available models are excluded in Settings. Enable at least one vendor or model to continue.';
 
 export interface RouteTurnResult {
   resolvedModelId: string;
@@ -705,7 +710,7 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
         effort,
         complexity,
         taskKind,
-        error: ALL_MODELS_EXCLUDED_ERROR,
+        error: diagnoseEmptyAutoCandidates(input.catalog, input.exclusions),
       });
     }
     // ACP catalog not received yet — allow fallback ONLY when it itself is Auto-allowed.

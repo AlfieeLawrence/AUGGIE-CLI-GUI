@@ -47,7 +47,11 @@ import {
   type RouterRuntimeConfig,
 } from './modelRouter';
 import {
-  filterModelsForAuto,
+  applyDisableModel,
+  applyDisableVendor,
+  applyEnableModel,
+  applyEnableVendor,
+  countAllowedAutoCandidates,
   normalizeExcludedModels,
   normalizeExcludedVendors,
 } from './routerExclusions';
@@ -435,6 +439,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     );
   }
 
+  private catalogExclusionRefs(): Array<{ id: string; label?: string }> {
+    return this.catalog.models.map((m) => ({ id: m.id, label: m.label }));
+  }
+
+  private computeAutoCandidateStatus(): {
+    count: number;
+    reason?: string;
+  } {
+    const excl = this.readRouterRuntimeConfig().exclusions;
+    return countAllowedAutoCandidates(this.catalogExclusionRefs(), excl);
+  }
+
   /**
    * Subtle composer banner when Auto is selected but every Auto candidate is excluded.
    * Cleared automatically when exclusions allow at least one model (or selection is manual).
@@ -445,25 +461,36 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // Do not clobber unrelated composer hints (e.g. unsaved editor) on manual tabs.
       return;
     }
-    const excl = this.readRouterRuntimeConfig().exclusions;
-    const catalog = this.catalog.models;
-    if (!catalog.length) {
+    const status = this.computeAutoCandidateStatus();
+    if (!this.catalog.models.length) {
       this.post({ type: 'composer:hint', message: undefined });
       return;
     }
-    const allowed = filterModelsForAuto(
-      catalog.map((m) => ({ id: m.id, label: m.label })),
-      excl,
-    );
-    if (!allowed.length) {
+    if (status.count === 0) {
       this.post({
         type: 'composer:hint',
-        message:
-          'No models available — all vendors/models are excluded in Settings',
+        message: status.reason || 'No models available — all vendors/models are excluded in Settings',
       });
     } else {
       this.post({ type: 'composer:hint', message: undefined });
+      this.post({ type: 'error:clear' });
     }
+  }
+
+  private async persistRouterExclusions(
+    excludedVendors: string[],
+    excludedModels: string[],
+  ): Promise<void> {
+    const vendors = normalizeExcludedVendors(excludedVendors);
+    const models = normalizeExcludedModels(excludedModels);
+    await updateExtConfigIfChanged('routerExcludedVendors', vendors);
+    await updateExtConfigIfChanged('routerExcludedModels', models);
+    acpLog.info('settings.router_exclusions_saved', {
+      excludedVendors: vendors,
+      excludedModels: models,
+      ...this.computeAutoCandidateStatus(),
+    });
+    this.pushComposerExclusionHint();
   }
 
   private pushComposerPrefsToWebview(): void {
@@ -1058,6 +1085,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         recoverable: true,
         restoreComposerText: msg.text,
         openSettings: Boolean(gate.openSettings),
+        resetExclusions: Boolean(gate.allExcluded),
       });
       this.pushComposerExclusionHint();
       return;
@@ -2595,6 +2623,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       routerStickiness:
         (cfg.get<boolean>('routerStickyFollowUps') ??
           cfg.get<boolean>('routerStickiness')) !== false,
+      ...(() => {
+        const status = this.computeAutoCandidateStatus();
+        return {
+          allowedAutoCandidateCount: status.count,
+          routerBlockedReason: status.reason,
+        };
+      })(),
     };
   }
 
@@ -2627,32 +2662,55 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       }
       case 'setRouterExcludedModels': {
-        const list = normalizeExcludedModels(msg.value);
-        await updateExtConfigIfChanged('routerExcludedModels', list);
-        acpLog.info('settings.router_exclusions_saved', {
-          excludedVendors: normalizeExcludedVendors(
-            vscode.workspace.getConfiguration('auggieChat').get<string[]>('routerExcludedVendors'),
-          ),
-          excludedModels: list,
-        });
-        this.pushComposerExclusionHint();
+        const cfg = vscode.workspace.getConfiguration('auggieChat');
+        await this.persistRouterExclusions(
+          normalizeExcludedVendors(cfg.get<string[]>('routerExcludedVendors')),
+          normalizeExcludedModels(msg.value),
+        );
         break;
       }
       case 'setRouterExcludedVendors': {
-        const list = normalizeExcludedVendors(msg.value);
-        await updateExtConfigIfChanged('routerExcludedVendors', list);
-        acpLog.info('settings.router_exclusions_saved', {
-          excludedVendors: list,
-          excludedModels: normalizeExcludedModels(
-            vscode.workspace.getConfiguration('auggieChat').get<string[]>('routerExcludedModels'),
-          ),
-        });
-        this.pushComposerExclusionHint();
+        const cfg = vscode.workspace.getConfiguration('auggieChat');
+        await this.persistRouterExclusions(
+          normalizeExcludedVendors(msg.value),
+          normalizeExcludedModels(cfg.get<string[]>('routerExcludedModels')),
+        );
+        break;
+      }
+      case 'toggleRouterExcludedVendor': {
+        const vendorId = String(msg.vendorId || msg.value || '').trim();
+        const excluding = Boolean(msg.excluded);
+        const cfg = vscode.workspace.getConfiguration('auggieChat');
+        const currentVendors = cfg.get<string[]>('routerExcludedVendors');
+        const currentModels = cfg.get<string[]>('routerExcludedModels');
+        const catalog = this.catalogExclusionRefs();
+        const next = excluding
+          ? applyDisableVendor(vendorId, currentVendors, currentModels)
+          : applyEnableVendor(vendorId, currentVendors, currentModels, catalog);
+        await this.persistRouterExclusions(next.excludedVendors, next.excludedModels);
+        break;
+      }
+      case 'toggleRouterExcludedModel': {
+        const modelId = String(msg.modelId || msg.value || '').trim();
+        const excluding = Boolean(msg.excluded);
+        const cfg = vscode.workspace.getConfiguration('auggieChat');
+        const currentVendors = cfg.get<string[]>('routerExcludedVendors');
+        const currentModels = cfg.get<string[]>('routerExcludedModels');
+        const catalog = this.catalogExclusionRefs();
+        const next = excluding
+          ? applyDisableModel(modelId, currentVendors, currentModels)
+          : applyEnableModel(modelId, currentVendors, currentModels, catalog);
+        await this.persistRouterExclusions(next.excludedVendors, next.excludedModels);
+        break;
+      }
+      case 'resetRouterExclusions': {
+        await this.persistRouterExclusions([], []);
         break;
       }
       case 'setRouterInclude500k':
       case 'setRouterIncludeLongContext': {
         await updateExtConfigIfChanged('routerInclude500k', Boolean(msg.value));
+        this.pushComposerExclusionHint();
         break;
       }
       case 'setRouterStickyFollowUps':

@@ -36,6 +36,9 @@ export type SettingsOp =
   | 'openLocalSettings'
   | 'setRouterExcludedModels'
   | 'setRouterExcludedVendors'
+  | 'toggleRouterExcludedVendor'
+  | 'toggleRouterExcludedModel'
+  | 'resetRouterExclusions'
   | 'setRouterInclude500k'
   | 'setRouterStickyFollowUps'
   | 'setRouterIncludeLongContext'
@@ -124,6 +127,10 @@ export interface SettingsView {
   routerIncludeLongContext?: boolean;
   /** @deprecated alias of routerStickyFollowUps */
   routerStickiness?: boolean;
+  /** Live Auto-eligible count after exclusions (Prism / -500k rules applied). */
+  allowedAutoCandidateCount?: number;
+  /** Set when allowedAutoCandidateCount === 0 with a non-empty catalog. */
+  routerBlockedReason?: string;
 }
 
 /** Interactive approval prompt — independent of step-card classification. */
@@ -194,6 +201,12 @@ export type WebviewToHostMessage =
       op: SettingsOp;
       value?: string | boolean | string[];
       toolName?: string;
+      /** toggleRouterExcludedVendor */
+      vendorId?: string;
+      /** toggleRouterExcludedModel */
+      modelId?: string;
+      /** true = exclude / add to list; false = enable / remove from list */
+      excluded?: boolean;
     }
   | {
       type: 'files:search';
@@ -305,6 +318,12 @@ export type HostToWebviewMessage =
       restoreComposerText?: string;
       /** Show an "Open Settings" action on the banner. */
       openSettings?: boolean;
+      /** Show a "Reset Exclusions" action on the banner. */
+      resetExclusions?: boolean;
+    }
+  | {
+      /** Clear the sticky error banner (e.g. after exclusions unblock Auto). */
+      type: 'error:clear';
     }
   | {
       /** Subtle non-blocking hint above the composer (e.g. unsaved editor). */

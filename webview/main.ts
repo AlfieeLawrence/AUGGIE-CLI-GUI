@@ -18,15 +18,23 @@ import { formatModelEffortBadge } from '../src/defaults';
 import { enhanceCodeBlockHtml, normalizeFenceMarkdown } from '../src/markdownRender';
 import { PendingApprovalsStore, shouldKeepStepsExpanded } from '../src/pendingApprovals';
 import {
+  applyDisableModel,
+  applyDisableVendor,
+  applyEnableModel,
+  applyEnableVendor,
   applySettingsSyncExclusions,
   catalogHasPrism,
   createModelExclusionUiState,
+  exclusionVendorForModel,
   filterModelsForComposer,
+  isLongContextModel,
   isModelAllowed,
+  isPrismModel,
   normalizeExcludedModels,
   normalizeExcludedVendors,
   normalizeModelId,
   ROUTER_VENDOR_PILLS,
+  vendorLabel,
 } from '../src/routerExclusions';
 import {
   classifyStepKind,
@@ -1538,11 +1546,24 @@ function renderSettingsPanel(): void {
   const excludedVendors = new Set(
     normalizeExcludedVendors(settings.routerExcludedVendors),
   );
+  const excludedModelKeys = new Set(
+    normalizeExcludedModels(settings.routerExcludedModels),
+  );
   const catalogForVendors = liveModels();
   const showPrism = catalogHasPrism(catalogForVendors);
   const vendorPillsList = ROUTER_VENDOR_PILLS.filter(
     (v) => v.id !== 'prism' || showPrism,
   );
+  const captureExcludeUi = (): void => {
+    const openDetails = settingsPanel.querySelector(
+      'details.router-model-exclude',
+    ) as HTMLDetailsElement | null;
+    const listEl = settingsPanel.querySelector(
+      '.router-exclude-list',
+    ) as HTMLElement | null;
+    if (openDetails) modelExclusionUi.dropdownOpen = openDetails.open;
+    if (listEl) modelExclusionUi.scrollTop = listEl.scrollTop;
+  };
   for (const vendor of vendorPillsList) {
     const isExcluded = excludedVendors.has(vendor.id);
     const pill = el('button', 'router-vendor-pill') as HTMLButtonElement;
@@ -1563,22 +1584,31 @@ function renderSettingsPanel(): void {
     badge.textContent = isExcluded ? 'Excluded' : 'Enabled';
     pill.appendChild(badge);
     pill.addEventListener('click', () => {
-      const next = new Set(excludedVendors);
-      if (next.has(vendor.id)) next.delete(vendor.id);
-      else next.add(vendor.id);
-      const list = normalizeExcludedVendors([...next]);
-      modelExclusionUi.pendingVendors = list;
-      if (state.settings) state.settings = { ...state.settings, routerExcludedVendors: list };
-      post({ type: 'settings:action', op: 'setRouterExcludedVendors', value: list });
-      // Capture dropdown state before re-render (query — avoid TDZ on later locals).
-      const openDetails = settingsPanel.querySelector(
-        'details.router-model-exclude',
-      ) as HTMLDetailsElement | null;
-      const listEl = settingsPanel.querySelector(
-        '.router-exclude-list',
-      ) as HTMLElement | null;
-      if (openDetails) modelExclusionUi.dropdownOpen = openDetails.open;
-      if (listEl) modelExclusionUi.scrollTop = listEl.scrollTop;
+      const enabling = isExcluded;
+      const next = enabling
+        ? applyEnableVendor(
+            vendor.id,
+            [...excludedVendors],
+            [...excludedModelKeys],
+            catalogForVendors,
+          )
+        : applyDisableVendor(vendor.id, [...excludedVendors], [...excludedModelKeys]);
+      modelExclusionUi.pendingVendors = next.excludedVendors;
+      modelExclusionUi.pendingModels = next.excludedModels;
+      if (state.settings) {
+        state.settings = {
+          ...state.settings,
+          routerExcludedVendors: next.excludedVendors,
+          routerExcludedModels: next.excludedModels,
+        };
+      }
+      post({
+        type: 'settings:action',
+        op: 'toggleRouterExcludedVendor',
+        vendorId: vendor.id,
+        excluded: !enabling,
+      });
+      captureExcludeUi();
       renderSettingsPanel();
       renderModelOptions();
     });
@@ -1586,6 +1616,41 @@ function renderSettingsPanel(): void {
   }
   vendorRow.appendChild(vendorPills);
   body.appendChild(vendorRow);
+
+  const resetRow = el('div', 'settings-row');
+  const resetBtn = el('button', 'text-btn', 'Reset Exclusions') as HTMLButtonElement;
+  resetBtn.type = 'button';
+  resetBtn.title = 'Clear all vendor and model exclusions';
+  resetBtn.addEventListener('click', () => {
+    modelExclusionUi.pendingVendors = [];
+    modelExclusionUi.pendingModels = [];
+    if (state.settings) {
+      state.settings = {
+        ...state.settings,
+        routerExcludedVendors: [],
+        routerExcludedModels: [],
+        allowedAutoCandidateCount: undefined,
+        routerBlockedReason: undefined,
+      };
+    }
+    post({ type: 'settings:action', op: 'resetRouterExclusions' });
+    captureExcludeUi();
+    renderSettingsPanel();
+    renderModelOptions();
+  });
+  resetRow.appendChild(resetBtn);
+  if (typeof settings.allowedAutoCandidateCount === 'number') {
+    const countNote = el(
+      'div',
+      'settings-note',
+      settings.allowedAutoCandidateCount > 0
+        ? `Auto can use ${settings.allowedAutoCandidateCount} model${settings.allowedAutoCandidateCount === 1 ? '' : 's'}.`
+        : settings.routerBlockedReason ||
+            'Auto has no eligible models with the current exclusions.',
+    );
+    resetRow.appendChild(countNote);
+  }
+  body.appendChild(resetRow);
 
   const longCtxRow = el('div', 'settings-row settings-row-toggle');
   longCtxRow.appendChild(el('label', 'settings-label', 'Include 500k long-context in Auto'));
@@ -1624,11 +1689,13 @@ function renderSettingsPanel(): void {
   excludeDetails.className = 'router-model-exclude';
   excludeDetails.open = modelExclusionUi.dropdownOpen;
   const excludeSummary = document.createElement('summary');
-  const excludedModelKeys = new Set(normalizeExcludedModels(settings.routerExcludedModels));
+  const include500k = Boolean(
+    settings.routerInclude500k ?? settings.routerIncludeLongContext,
+  );
   const updateExcludeSummary = (): void => {
-    const n = excludedModelKeys.size;
+    const n = excludedModelKeys.size + excludedVendors.size;
     excludeSummary.textContent =
-      n > 0 ? `Per-model exclusions (${n} excluded)` : 'Per-model exclusions';
+      n > 0 ? `Per-model exclusions (${excludedModelKeys.size} listed)` : 'Per-model exclusions';
   };
   updateExcludeSummary();
   excludeDetails.appendChild(excludeSummary);
@@ -1657,44 +1724,81 @@ function renderSettingsPanel(): void {
       const hay = `${model.label || ''} ${model.id}`.toLowerCase();
       if (q && !hay.includes(q)) continue;
       const key = normalizeModelId(model.id);
-      const isExcluded = excludedModelKeys.has(key);
+      const vendor = exclusionVendorForModel(model);
+      const vendorExcluded = vendor !== 'other' && excludedVendors.has(vendor);
+      const modelExcluded = excludedModelKeys.has(key);
+      const effectivelyExcluded = modelExcluded || vendorExcluded;
+      const prism = isPrismModel(model.id, model.label);
+      const longCtx = isLongContextModel(model.id, model.label);
+
       const row = el('label', 'router-exclude-row');
-      row.classList.toggle('is-excluded', isExcluded);
+      row.classList.toggle('is-excluded', effectivelyExcluded);
+      row.classList.toggle('via-vendor', vendorExcluded && !modelExcluded);
       const cb = document.createElement('input');
       cb.type = 'checkbox';
-      cb.checked = isExcluded;
+      // Checked means "excluded". Vendor-level exclusion shows checked+disabled look.
+      cb.checked = effectivelyExcluded;
       cb.dataset.modelId = key;
       cb.setAttribute('aria-label', `Exclude ${model.label || model.id}`);
       cb.addEventListener('change', () => {
-        if (cb.checked) excludedModelKeys.add(key);
-        else excludedModelKeys.delete(key);
-        const list = normalizeExcludedModels([...excludedModelKeys]);
-        modelExclusionUi.pendingModels = list;
+        const enabling = !cb.checked; // unchecked → enable model
+        const next = enabling
+          ? applyEnableModel(
+              key,
+              [...excludedVendors],
+              [...excludedModelKeys],
+              catalogModels,
+            )
+          : applyDisableModel(key, [...excludedVendors], [...excludedModelKeys]);
+        excludedModelKeys.clear();
+        for (const k of next.excludedModels) excludedModelKeys.add(k);
+        excludedVendors.clear();
+        for (const v of next.excludedVendors) excludedVendors.add(v);
+        modelExclusionUi.pendingModels = next.excludedModels;
+        modelExclusionUi.pendingVendors = next.excludedVendors;
         modelExclusionUi.dropdownOpen = true;
         modelExclusionUi.scrollTop = excludeList.scrollTop;
         if (state.settings) {
-          state.settings = { ...state.settings, routerExcludedModels: list };
+          state.settings = {
+            ...state.settings,
+            routerExcludedModels: next.excludedModels,
+            routerExcludedVendors: next.excludedVendors,
+          };
         }
         updateExcludeSummary();
-        row.classList.toggle('is-excluded', cb.checked);
-        const badge = row.querySelector('.router-excl-badge, .router-enabled-badge');
-        if (badge) {
-          badge.className = cb.checked ? 'router-excl-badge' : 'router-enabled-badge';
-          badge.textContent = cb.checked ? 'Excluded' : 'Enabled';
-        }
-        // Keep <details> open — do NOT rebuild the Settings panel on checkbox toggle.
-        post({ type: 'settings:action', op: 'setRouterExcludedModels', value: list });
+        post({
+          type: 'settings:action',
+          op: 'toggleRouterExcludedModel',
+          modelId: key,
+          excluded: !enabling,
+        });
+        // Full Settings refresh keeps vendor pills in sync when parent vendor unblocks.
+        modelExclusionUi.dropdownOpen = true;
+        modelExclusionUi.scrollTop = excludeList.scrollTop;
+        renderSettingsPanel();
         renderModelOptions();
       });
       row.appendChild(cb);
       const name = document.createElement('span');
       name.className = 'router-exclude-name';
       name.textContent = model.label || model.id;
-      if (isExcluded) name.classList.add('struck');
+      if (effectivelyExcluded) name.classList.add('struck');
       row.appendChild(name);
+
+      const meta = document.createElement('span');
+      meta.className = 'router-exclude-meta';
+      if (vendorExcluded && !modelExcluded) {
+        meta.textContent = `Excluded via ${vendorLabel(vendor)}`;
+      } else if (prism) {
+        meta.textContent = 'Manual only (not used by Auto)';
+      } else if (longCtx && !include500k) {
+        meta.textContent = 'Requires "Include 500k" toggle';
+      }
+      if (meta.textContent) row.appendChild(meta);
+
       const badge = document.createElement('span');
-      badge.className = isExcluded ? 'router-excl-badge' : 'router-enabled-badge';
-      badge.textContent = isExcluded ? 'Excluded' : 'Enabled';
+      badge.className = effectivelyExcluded ? 'router-excl-badge' : 'router-enabled-badge';
+      badge.textContent = effectivelyExcluded ? 'Excluded' : 'Enabled';
       row.appendChild(badge);
       excludeList.appendChild(row);
     }
@@ -1910,9 +2014,10 @@ function renderPanels(): void {
 
 function showBanner(
   message: string,
-  opts?: { openSettings?: boolean },
+  opts?: { openSettings?: boolean; resetExclusions?: boolean },
 ): void {
   bannerHost.innerHTML = '';
+  if (!message.trim()) return;
   const soft =
     /native session resume failed|ui history is unchanged|started a fresh acp session/i.test(
       message,
@@ -1931,6 +2036,26 @@ function showBanner(
       post({ type: 'settings:action', op: 'get' });
     });
     banner.appendChild(open);
+  }
+  if (opts?.resetExclusions) {
+    const reset = el('button', 'text-btn', 'Reset Exclusions') as HTMLButtonElement;
+    reset.type = 'button';
+    reset.addEventListener('click', () => {
+      bannerHost.innerHTML = '';
+      modelExclusionUi.pendingModels = [];
+      modelExclusionUi.pendingVendors = [];
+      if (state.settings) {
+        state.settings = {
+          ...state.settings,
+          routerExcludedModels: [],
+          routerExcludedVendors: [],
+        };
+      }
+      post({ type: 'settings:action', op: 'resetRouterExclusions' });
+      if (state.settingsOpen) renderSettingsPanel();
+      renderModelOptions();
+    });
+    banner.appendChild(reset);
   }
   const dismiss = el('button', '', '✕') as HTMLButtonElement;
   dismiss.type = 'button';
@@ -2185,6 +2310,9 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       // Preserve model-exclusion dropdown open/scroll across this sync re-render.
       modelExclusionUi.dropdownOpen = merged.dropdownOpen;
       modelExclusionUi.scrollTop = merged.scrollTop;
+      if ((state.settings.allowedAutoCandidateCount ?? 0) > 0) {
+        bannerHost.innerHTML = '';
+      }
       if (state.settingsOpen) renderSettingsPanel();
       renderModelOptions();
       break;
@@ -2256,7 +2384,13 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       if (msg.restoreComposerText) {
         restoreComposerAfterAbort(msg.restoreComposerText);
       }
-      showBanner(msg.message, { openSettings: Boolean(msg.openSettings) });
+      showBanner(msg.message, {
+        openSettings: Boolean(msg.openSettings),
+        resetExclusions: Boolean(msg.resetExclusions),
+      });
+      break;
+    case 'error:clear':
+      bannerHost.innerHTML = '';
       break;
     case 'feed:divider':
       appendDivider(msg.text, msg.reason);

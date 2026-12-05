@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  ALL_MODELS_EXCLUDED_ERROR,
+  ONLY_500K_AUTO_ERROR,
+  PRISM_ONLY_AUTO_ERROR,
+  applyEnableModel,
+  applyEnableVendor,
   applySettingsSyncExclusions,
   catalogHasPrism,
+  countAllowedAutoCandidates,
   createModelExclusionUiState,
   detectPrismKind,
+  diagnoseEmptyAutoCandidates,
   filterModelsForComposer,
   isModelAllowed,
   isPrismModel,
@@ -18,6 +25,7 @@ import {
   classifyOneModel,
   filterCatalogForAuto,
   routeTurn,
+  shortModelId,
 } from './modelRouter';
 
 const PRISM_CATALOG = [
@@ -185,4 +193,122 @@ test('settings:sync helper keeps modelExclusionDropdownOpen and pending lists', 
   assert.equal(ui.pendingModels, null);
   assert.deepEqual(caught.routerExcludedModels, ['claude-sonnet-5-5', 'gpt-6-luna']);
   assert.equal(caught.dropdownOpen, true);
+});
+
+test('enabling one model unblocks parent vendor and keeps sibling models excluded', () => {
+  const catalog = classifyModelCatalog(PRISM_CATALOG, PRISM_LABELS);
+  const allVendors = ['anthropic', 'openai', 'google', 'xai', 'prism'];
+  const next = applyEnableModel(
+    'augment/grok-4-7',
+    allVendors,
+    [],
+    catalog,
+  );
+  assert.ok(!next.excludedVendors.includes('xai'));
+  assert.ok(next.excludedVendors.includes('anthropic'));
+  assert.ok(!next.excludedModels.includes('grok-4-7'));
+  // No other xai models in this fixture — still routes to grok.
+  const routed = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'Implement a medium coding change with unit tests',
+    attachedFileCount: 1,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    exclusions: {
+      excludedVendors: next.excludedVendors,
+      excludedModels: next.excludedModels,
+    },
+  });
+  assert.equal(routed.blocked, undefined);
+  assert.equal(shortModelId(routed.resolvedModelId), 'grok-4-7');
+});
+
+test('enabling one vendor clears all-model lock for that vendor', () => {
+  const catalog = classifyModelCatalog(PRISM_CATALOG, PRISM_LABELS);
+  const allModelKeys = catalog.map((m) => normalizeModelId(m.id));
+  const next = applyEnableVendor(
+    'openai',
+    ['anthropic', 'openai', 'google', 'xai', 'prism'],
+    allModelKeys,
+    catalog,
+  );
+  assert.ok(!next.excludedVendors.includes('openai'));
+  // OpenAI model keys cleared because every openai model was previously excluded.
+  assert.ok(!next.excludedModels.includes('gpt-6-luna'));
+  assert.ok(!next.excludedModels.includes('gpt-6-2-sol'));
+  // Other vendors' model keys remain excluded.
+  assert.ok(next.excludedModels.includes('claude-sonnet-5-5'));
+
+  const routed = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'what is a changelog?',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    exclusions: {
+      excludedVendors: next.excludedVendors,
+      excludedModels: next.excludedModels,
+    },
+  });
+  assert.equal(routed.blocked, undefined);
+  assert.equal(classifyOneModel(routed.resolvedModelId).vendor, 'openai');
+});
+
+test('specific blocked messages for Prism-only and 500k-only Auto pools', () => {
+  const catalog = classifyModelCatalog(
+    [...PRISM_CATALOG, 'augment/claude-sonnet-5-5-500k', 'augment/gpt-6-2-sol-500k'],
+    {
+      ...PRISM_LABELS,
+      'augment/claude-sonnet-5-5-500k': 'Claude Sonnet 5.5 500k',
+      'augment/gpt-6-2-sol-500k': 'GPT 6.2 Sol 500k',
+    },
+  );
+
+  const prismOnly = diagnoseEmptyAutoCandidates(catalog, {
+    excludedVendors: ['anthropic', 'openai', 'google', 'xai'],
+  });
+  assert.equal(prismOnly, PRISM_ONLY_AUTO_ERROR);
+
+  const only500k = diagnoseEmptyAutoCandidates(catalog, {
+    excludedModels: catalog
+      .filter((m) => !m.isLongContext && !m.isPrism)
+      .map((m) => m.id),
+    includeLongContext: false,
+  });
+  assert.equal(only500k, ONLY_500K_AUTO_ERROR);
+
+  const allGone = diagnoseEmptyAutoCandidates(catalog, {
+    excludedVendors: ['anthropic', 'openai', 'google', 'xai', 'prism'],
+  });
+  assert.equal(allGone, ALL_MODELS_EXCLUDED_ERROR);
+});
+
+test('reset exclusions clears both arrays and immediately unblocks Auto', () => {
+  const catalog = classifyModelCatalog(PRISM_CATALOG, PRISM_LABELS);
+  const blocked = countAllowedAutoCandidates(catalog, {
+    excludedVendors: ['anthropic', 'openai', 'google', 'xai', 'prism'],
+    excludedModels: catalog.map((m) => m.id),
+  });
+  assert.equal(blocked.count, 0);
+  assert.ok(blocked.reason);
+
+  const reset = { excludedVendors: [] as string[], excludedModels: [] as string[] };
+  const open = countAllowedAutoCandidates(catalog, reset);
+  assert.ok(open.count > 0);
+  assert.equal(open.reason, undefined);
+
+  const routed = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'Implement a medium coding change with unit tests',
+    attachedFileCount: 1,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    exclusions: reset,
+  });
+  assert.equal(routed.blocked, undefined);
+  assert.ok(routed.resolvedModelId);
+  assert.ok(!/butler_|prism/i.test(routed.resolvedModelId));
 });

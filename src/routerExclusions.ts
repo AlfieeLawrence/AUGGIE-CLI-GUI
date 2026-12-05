@@ -248,6 +248,215 @@ export function catalogHasPrism(
   return models.some((m) => isPrismModel(m.id, m.label));
 }
 
+export function vendorLabel(vendorId: string): string {
+  return ROUTER_VENDOR_PILLS.find((v) => v.id === vendorId)?.label || vendorId;
+}
+
+/** Parent exclusion vendor for a catalog row (prism stays its own bucket). */
+export function exclusionVendorForModel(
+  model: ExclusionModelRef,
+): RouterVendorId | 'other' {
+  if (model.isPrism ?? isPrismModel(model.id, model.label)) {
+    return 'prism';
+  }
+  const underlying =
+    (model.vendor as RouterVendorId | 'other' | undefined) ||
+    underlyingVendorId(model.id, model.label);
+  return underlying;
+}
+
+export function modelsForExclusionVendor<T extends ExclusionModelRef>(
+  catalog: T[],
+  vendorId: string,
+): T[] {
+  const v = String(vendorId || '')
+    .trim()
+    .toLowerCase();
+  if (!v) return [];
+  return catalog.filter((m) => exclusionVendorForModel(m) === v);
+}
+
+export function isLongContextModel(id: string, label?: string): boolean {
+  return /-500k\b/i.test(`${id} ${label || ''}`);
+}
+
+/**
+ * Enabling a vendor pill: drop it from excludedVendors, and if every model of that
+ * vendor was individually excluded, clear those model exclusions too.
+ */
+export function applyEnableVendor(
+  vendorId: string,
+  excludedVendors: unknown,
+  excludedModels: unknown,
+  catalog: ExclusionModelRef[],
+): { excludedVendors: string[]; excludedModels: string[] } {
+  const vendors = new Set(normalizeExcludedVendors(excludedVendors));
+  const id = String(vendorId || '')
+    .trim()
+    .toLowerCase();
+  vendors.delete(id);
+
+  let models = normalizeExcludedModels(excludedModels);
+  const vendorKeys = modelsForExclusionVendor(catalog, id).map((m) =>
+    normalizeModelId(m.id),
+  );
+  if (vendorKeys.length > 0 && vendorKeys.every((k) => models.includes(k))) {
+    const drop = new Set(vendorKeys);
+    models = models.filter((k) => !drop.has(k));
+  }
+  return {
+    excludedVendors: [...vendors].sort(),
+    excludedModels: models,
+  };
+}
+
+/** Excluding a vendor: add vendor id; model list unchanged. */
+export function applyDisableVendor(
+  vendorId: string,
+  excludedVendors: unknown,
+  excludedModels: unknown,
+): { excludedVendors: string[]; excludedModels: string[] } {
+  const vendors = new Set(normalizeExcludedVendors(excludedVendors));
+  const id = String(vendorId || '')
+    .trim()
+    .toLowerCase();
+  if (id) vendors.add(id);
+  return {
+    excludedVendors: [...vendors].sort(),
+    excludedModels: normalizeExcludedModels(excludedModels),
+  };
+}
+
+/**
+ * Enabling one model: remove it from excludedModels. If its parent vendor is
+ * excluded, re-enable that vendor and exclude every other model of the vendor.
+ */
+export function applyEnableModel(
+  modelId: string,
+  excludedVendors: unknown,
+  excludedModels: unknown,
+  catalog: ExclusionModelRef[],
+): { excludedVendors: string[]; excludedModels: string[] } {
+  const key = normalizeModelId(modelId);
+  const row =
+    catalog.find((m) => normalizeModelId(m.id) === key) ||
+    ({ id: modelId } as ExclusionModelRef);
+  const vendor = exclusionVendorForModel(row);
+
+  let vendors = normalizeExcludedVendors(excludedVendors);
+  const models = new Set(normalizeExcludedModels(excludedModels));
+  models.delete(key);
+
+  if (vendor !== 'other' && vendors.includes(vendor)) {
+    vendors = vendors.filter((v) => v !== vendor);
+    for (const m of modelsForExclusionVendor(catalog, vendor)) {
+      const k = normalizeModelId(m.id);
+      if (k && k !== key) models.add(k);
+    }
+  }
+
+  return {
+    excludedVendors: vendors,
+    excludedModels: [...models].sort(),
+  };
+}
+
+/** Excluding one model: add its canonical id. */
+export function applyDisableModel(
+  modelId: string,
+  excludedVendors: unknown,
+  excludedModels: unknown,
+): { excludedVendors: string[]; excludedModels: string[] } {
+  const models = new Set(normalizeExcludedModels(excludedModels));
+  const key = normalizeModelId(modelId);
+  if (key) models.add(key);
+  return {
+    excludedVendors: normalizeExcludedVendors(excludedVendors),
+    excludedModels: [...models].sort(),
+  };
+}
+
+export const PRISM_ONLY_AUTO_ERROR =
+  'Auto routing cannot use Augment Prism. Enable at least one direct model (Anthropic, OpenAI, Google, or xAI) or select Prism manually.';
+
+export const ONLY_500K_AUTO_ERROR =
+  'Only 500k models are enabled, but "Include 500k variants in Auto" is off in Settings.';
+
+export const ALL_MODELS_EXCLUDED_ERROR =
+  'All models are excluded in Model Router Settings. Enable at least one vendor or model.';
+
+export const ALL_AVAILABLE_EXCLUDED_ERROR =
+  'All available models are excluded in Settings. Enable at least one vendor or model to continue.';
+
+/**
+ * Why Auto has zero candidates. Call only when filterModelsForAuto is empty
+ * and catalog.length > 0.
+ */
+export function diagnoseEmptyAutoCandidates(
+  catalog: ExclusionModelRef[],
+  exclusions?: ExclusionLists,
+): string {
+  // Models still "on" for the picker (vendor/model exclusions only; Prism allowed).
+  const pickerSurvivors = catalog.filter((m) =>
+    isModelAllowed(m, { ...exclusions, includeLongContext: true }, { forAuto: false }),
+  );
+  const nonPrismSurvivors = pickerSurvivors.filter(
+    (m) => !(m.isPrism ?? isPrismModel(m.id, m.label)),
+  );
+
+  if (nonPrismSurvivors.length === 0) {
+    // Prism-only when Prism entries are the *only* models still enabled in the picker,
+    // or the user left Prism on while excluding every direct vendor (Anthropic/OpenAI
+    // coupling also hides butler_* — still surface the Prism-specific guidance).
+    const anyPrismOn = pickerSurvivors.some(
+      (m) => m.isPrism ?? isPrismModel(m.id, m.label),
+    );
+    const vendors = new Set(normalizeExcludedVendors(exclusions?.excludedVendors));
+    const directVendorsExcluded = (['anthropic', 'openai', 'google', 'xai'] as const).every(
+      (v) => vendors.has(v),
+    );
+    const prismVendorEnabled = !vendors.has('prism');
+    if (
+      anyPrismOn ||
+      (directVendorsExcluded &&
+        prismVendorEnabled &&
+        catalog.some((m) => isPrismModel(m.id, m.label)))
+    ) {
+      return PRISM_ONLY_AUTO_ERROR;
+    }
+    return ALL_MODELS_EXCLUDED_ERROR;
+  }
+
+  // Non-Prism models survive vendor/model filters but all are 500k while toggle is off.
+  if (!exclusions?.includeLongContext) {
+    const nonLong = nonPrismSurvivors.filter(
+      (m) => !(m.isLongContext ?? isLongContextModel(m.id, m.label)),
+    );
+    if (nonLong.length === 0) {
+      return ONLY_500K_AUTO_ERROR;
+    }
+  }
+
+  return ALL_MODELS_EXCLUDED_ERROR;
+}
+
+export function countAllowedAutoCandidates(
+  catalog: ExclusionModelRef[],
+  exclusions?: ExclusionLists,
+): { count: number; reason?: string } {
+  const allowed = filterModelsForAuto(catalog, exclusions);
+  if (allowed.length > 0) {
+    return { count: allowed.length };
+  }
+  if (!catalog.length) {
+    return { count: 0 };
+  }
+  return {
+    count: 0,
+    reason: diagnoseEmptyAutoCandidates(catalog, exclusions),
+  };
+}
+
 /**
  * Webview helper: preserve exclusion dropdown open/scroll + pending optimistic lists
  * across settings:sync snapshots so rapid checkbox clicks don't collapse or revert.
