@@ -36,6 +36,7 @@ import { classifyStepKind, isSyntheticApprovalEcho, type StepKind } from './step
 import type { TaskTerminalService } from './taskTerminal';
 import { ToolCallCache, type MergedToolCall } from './toolCallCache';
 import { canonicalToolName, workspaceAllowedToolSet } from './toolIdentity';
+import { isVirtualAutoModel } from './modelRouter';
 import type { PendingApproval, StepStatus } from './types';
 import {
   extractDetailFromApprovalTitle,
@@ -114,11 +115,7 @@ interface PendingPermission {
 }
 
 /** Virtual Auto picker ids — never pass these to ACP `--model` (closes the session). */
-const VIRTUAL_AUTO_MODELS = new Set(['auto', 'auto:efficient', 'auto:max']);
-
-export function isVirtualAutoModel(modelId: string | undefined): boolean {
-  return Boolean(modelId && VIRTUAL_AUTO_MODELS.has(modelId));
-}
+export { isVirtualAutoModel };
 
 /**
  * Warm `auggie --acp` bridge.

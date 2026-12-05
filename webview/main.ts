@@ -48,6 +48,27 @@ interface StepState extends StepSummary {
 
 const SETTINGS_EFFORT_OPTIONS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const;
 
+const AUTO_PROFILE_OPTIONS = [
+  { id: 'auto:efficient', label: 'Auto Efficient' },
+  { id: 'auto:regular', label: 'Auto Regular' },
+  { id: 'auto:max', label: 'Auto Max' },
+] as const;
+
+const ROUTER_VENDORS = [
+  { id: 'anthropic', label: 'Anthropic' },
+  { id: 'openai', label: 'OpenAI' },
+  { id: 'google', label: 'Google' },
+  { id: 'xai', label: 'xAI' },
+] as const;
+
+function isAutoProfileId(id: string | undefined): boolean {
+  return Boolean(id && AUTO_PROFILE_OPTIONS.some((p) => p.id === id));
+}
+
+function autoLabel(id: string | undefined): string {
+  return AUTO_PROFILE_OPTIONS.find((p) => p.id === id)?.label || 'Auto';
+}
+
 interface McpServer {
   name: string;
   status: string;
@@ -115,6 +136,7 @@ const state = {
   streamModel: '' as string | undefined,
   streamEffort: '' as string | undefined,
   streamRouteReason: '' as string | undefined,
+  streamRouteProfile: '' as string | undefined,
 };
 
 const app = document.getElementById('app')!;
@@ -424,14 +446,16 @@ function onSendOrStop(): void {
   state.streamTurnId = '';
   assistantEl = null;
   beginLiveTurn();
-  state.streamModel = modelSelect.value || state.manualModel || state.activeModel;
+  const selectedModel = modelSelect.value || state.manualModel || state.activeModel;
+  state.streamModel = isAutoProfileId(selectedModel) ? undefined : selectedModel;
   state.streamEffort = state.thinkingEffort;
   state.streamRouteReason = undefined;
+  state.streamRouteProfile = isAutoProfileId(selectedModel) ? autoLabel(selectedModel) : undefined;
   post({
     type: 'turn:send',
     text,
     attachedFiles,
-    manualModel: modelSelect.value || state.manualModel || undefined,
+    manualModel: selectedModel || undefined,
     thinkingEffort: state.thinkingEffort,
   });
 }
@@ -477,6 +501,7 @@ function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
           model: message.model,
           effort: message.effort,
           routeReason: message.routeReason,
+          routeProfile: message.routeProfile,
           steps: message.steps,
         });
       }
@@ -522,10 +547,22 @@ function modelLabelFor(id: string | undefined): string {
 
 function setAssistantBadge(
   node: HTMLElement,
-  meta?: { model?: string; effort?: string; routeReason?: string },
+  meta?: {
+    model?: string;
+    effort?: string;
+    routeReason?: string;
+    routeProfile?: string;
+  },
 ): void {
   let badge = node.querySelector('.msg-model-badge') as HTMLDivElement | null;
-  const text = formatModelEffortBadge(modelLabelFor(meta?.model), meta?.effort);
+  const modelBit = modelLabelFor(meta?.model);
+  const profile = (meta?.routeProfile || '').trim();
+  const base = profile
+    ? `${profile} → ${modelBit}`
+    : formatModelEffortBadge(modelBit, meta?.effort);
+  const text = profile
+    ? formatModelEffortBadge(base, meta?.effort)
+    : base;
   if (!text || text === 'Model') {
     badge?.remove();
     return;
@@ -544,6 +581,7 @@ function appendAssistantMessage(
     model?: string;
     effort?: string;
     routeReason?: string;
+    routeProfile?: string;
     steps?: StepSummary[];
   },
 ): HTMLDivElement {
@@ -626,6 +664,7 @@ function finalizeStreamBadge(): void {
     model: state.streamModel || state.activeModel,
     effort: state.streamEffort || state.activeEffort || state.thinkingEffort,
     routeReason: state.streamRouteReason,
+    routeProfile: state.streamRouteProfile,
   });
 }
 
@@ -665,30 +704,51 @@ function renderModelOptions(): void {
     return;
   }
   modelSelect.disabled = false;
+
+  const autoGroup = document.createElement('optgroup');
+  autoGroup.label = 'Auto';
+  for (const profile of AUTO_PROFILE_OPTIONS) {
+    const opt = el('option', '', profile.label) as HTMLOptionElement;
+    opt.value = profile.id;
+    autoGroup.appendChild(opt);
+  }
+  modelSelect.appendChild(autoGroup);
+
+  const manualGroup = document.createElement('optgroup');
+  manualGroup.label = 'Models';
   for (const model of state.models) {
     const opt = el('option', '', model.label || model.id) as HTMLOptionElement;
     opt.value = model.id;
-    modelSelect.appendChild(opt);
+    manualGroup.appendChild(opt);
   }
+  modelSelect.appendChild(manualGroup);
+
+  const known =
+    isAutoProfileId(previous) ||
+    state.models.some((m) => m.id === previous);
   const preferred =
-    (previous && state.models.some((m) => m.id === previous) && previous) ||
+    (previous && known && previous) ||
+    (isAutoProfileId(state.defaultModelId) && state.defaultModelId) ||
     (state.defaultModelId &&
       state.models.some((m) => m.id === state.defaultModelId) &&
       state.defaultModelId) ||
+    (isAutoProfileId(state.activeModel) && state.activeModel) ||
     (state.activeModel && state.models.some((m) => m.id === state.activeModel) && state.activeModel) ||
-    state.models[0]?.id ||
-    '';
+    'auto:regular';
   modelSelect.value = preferred;
   state.manualModel = preferred;
   renderEffortOptions();
 }
 
 function renderEffortOptions(): void {
-  const model = state.models.find((m) => m.id === modelSelect.value);
+  const selected = modelSelect.value;
+  const model = state.models.find((m) => m.id === selected);
   const levels =
-    model?.effortLevels?.filter(Boolean).length
-      ? model.effortLevels!
-      : ['low', 'medium', 'high', 'max'];
+    isAutoProfileId(selected)
+      ? ['low', 'medium', 'high', 'max']
+      : model?.effortLevels?.filter(Boolean).length
+        ? model.effortLevels!
+        : ['low', 'medium', 'high', 'max'];
   const previous = state.thinkingEffort || state.activeEffort || 'medium';
   effortSelect.innerHTML = '';
   // Empty = account/model default when settings allow it.
@@ -1173,27 +1233,55 @@ function renderSettingsPanel(): void {
     modelSel.appendChild(opt);
     modelSel.disabled = true;
   } else {
+    const autoGroup = document.createElement('optgroup');
+    autoGroup.label = 'Auto';
+    for (const profile of AUTO_PROFILE_OPTIONS) {
+      const opt = el('option', '', profile.label) as HTMLOptionElement;
+      opt.value = profile.id;
+      autoGroup.appendChild(opt);
+    }
+    modelSel.appendChild(autoGroup);
+    const manualGroup = document.createElement('optgroup');
+    manualGroup.label = 'Models';
     for (const model of state.models) {
       const opt = el('option', '', model.label || model.id) as HTMLOptionElement;
       opt.value = model.id;
-      modelSel.appendChild(opt);
+      manualGroup.appendChild(opt);
     }
+    modelSel.appendChild(manualGroup);
+    const want = settings.autoRouterDefault || settings.defaultModel || '';
     const preferred =
-      (settings.defaultModel &&
-        state.models.some((m) => m.id === settings.defaultModel) &&
-        settings.defaultModel) ||
-      state.defaultModelId ||
+      (want && (isAutoProfileId(want) || state.models.some((m) => m.id === want)) && want) ||
+      (state.defaultModelId &&
+        (isAutoProfileId(state.defaultModelId) ||
+          state.models.some((m) => m.id === state.defaultModelId)) &&
+        state.defaultModelId) ||
       state.models[0]?.id ||
       '';
     modelSel.value = preferred;
   }
   modelSel.addEventListener('change', () => {
-    if (state.settings) state.settings = { ...state.settings, defaultModel: modelSel.value };
+    if (state.settings) {
+      state.settings = {
+        ...state.settings,
+        defaultModel: modelSel.value,
+        autoRouterDefault: isAutoProfileId(modelSel.value) ? modelSel.value : '',
+      };
+    }
     post({ type: 'settings:action', op: 'setDefaultModel', value: modelSel.value });
     renderSettingsPanel();
   });
   modelRow.appendChild(modelSel);
   body.appendChild(modelRow);
+  if (isAutoProfileId(modelSel.value)) {
+    body.appendChild(
+      el(
+        'div',
+        'settings-note',
+        'Auto defaults stay in VS Code settings only — never written to ~/.augment/settings.json.',
+      ),
+    );
+  }
 
   const effortRow = el('div', 'settings-row');
   effortRow.appendChild(el('label', 'settings-label', 'Default Thinking / Effort'));
@@ -1265,6 +1353,110 @@ function renderSettingsPanel(): void {
   });
   compactRow.appendChild(compactToggle);
   body.appendChild(compactRow);
+
+  body.appendChild(el('div', 'settings-section-title', 'Model Router & Exclusions'));
+  body.appendChild(
+    el(
+      'div',
+      'settings-note',
+      'Auto picks a concrete model per turn from the live ACP catalog. Exclusions never block manual picks.',
+    ),
+  );
+
+  const vendorRow = el('div', 'settings-row');
+  vendorRow.appendChild(el('label', 'settings-label', 'Excluded vendors'));
+  const vendorPills = el('div', 'router-vendor-pills');
+  const excludedVendors = new Set(
+    (settings.routerExcludedVendors || []).map((v) => v.toLowerCase()),
+  );
+  for (const vendor of ROUTER_VENDORS) {
+    const pill = el('button', 'router-vendor-pill', vendor.label) as HTMLButtonElement;
+    pill.type = 'button';
+    pill.classList.toggle('excluded', excludedVendors.has(vendor.id));
+    pill.title = excludedVendors.has(vendor.id)
+      ? `Include ${vendor.label} in Auto`
+      : `Exclude ${vendor.label} from Auto`;
+    pill.addEventListener('click', () => {
+      const next = new Set(excludedVendors);
+      if (next.has(vendor.id)) next.delete(vendor.id);
+      else next.add(vendor.id);
+      const list = [...next];
+      if (state.settings) state.settings = { ...state.settings, routerExcludedVendors: list };
+      post({ type: 'settings:action', op: 'setRouterExcludedVendors', value: list });
+      renderSettingsPanel();
+    });
+    vendorPills.appendChild(pill);
+  }
+  vendorRow.appendChild(vendorPills);
+  body.appendChild(vendorRow);
+
+  const longCtxRow = el('div', 'settings-row settings-row-toggle');
+  longCtxRow.appendChild(el('label', 'settings-label', 'Include 500k long-context in Auto'));
+  const longCtxToggle = document.createElement('input');
+  longCtxToggle.type = 'checkbox';
+  longCtxToggle.checked = Boolean(settings.routerIncludeLongContext);
+  longCtxToggle.addEventListener('change', () => {
+    post({
+      type: 'settings:action',
+      op: 'setRouterIncludeLongContext',
+      value: longCtxToggle.checked,
+    });
+  });
+  longCtxRow.appendChild(longCtxToggle);
+  body.appendChild(longCtxRow);
+
+  const stickyRow = el('div', 'settings-row settings-row-toggle');
+  stickyRow.appendChild(el('label', 'settings-label', 'Follow-up cache stickiness'));
+  const stickyToggle = document.createElement('input');
+  stickyToggle.type = 'checkbox';
+  stickyToggle.checked = settings.routerStickiness !== false;
+  stickyToggle.addEventListener('change', () => {
+    post({
+      type: 'settings:action',
+      op: 'setRouterStickiness',
+      value: stickyToggle.checked,
+    });
+  });
+  stickyRow.appendChild(stickyToggle);
+  body.appendChild(stickyRow);
+
+  const excludeDetails = document.createElement('details');
+  excludeDetails.className = 'router-model-exclude';
+  const excludeSummary = document.createElement('summary');
+  excludeSummary.textContent = 'Per-model Auto exclusions';
+  excludeDetails.appendChild(excludeSummary);
+  const excludeSearch = el('input', 'settings-select') as HTMLInputElement;
+  excludeSearch.type = 'search';
+  excludeSearch.placeholder = 'Filter models…';
+  excludeDetails.appendChild(excludeSearch);
+  const excludeList = el('div', 'router-exclude-list');
+  const excludedModels = new Set(settings.routerExcludedModels || []);
+  const renderExcludeList = (): void => {
+    excludeList.innerHTML = '';
+    const q = excludeSearch.value.trim().toLowerCase();
+    for (const model of state.models) {
+      const hay = `${model.label || ''} ${model.id}`.toLowerCase();
+      if (q && !hay.includes(q)) continue;
+      const row = el('label', 'router-exclude-row');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = excludedModels.has(model.id);
+      cb.addEventListener('change', () => {
+        if (cb.checked) excludedModels.add(model.id);
+        else excludedModels.delete(model.id);
+        const list = [...excludedModels];
+        if (state.settings) state.settings = { ...state.settings, routerExcludedModels: list };
+        post({ type: 'settings:action', op: 'setRouterExcludedModels', value: list });
+      });
+      row.appendChild(cb);
+      row.appendChild(document.createTextNode(` ${model.label || model.id}`));
+      excludeList.appendChild(row);
+    }
+  };
+  excludeSearch.addEventListener('input', renderExcludeList);
+  renderExcludeList();
+  excludeDetails.appendChild(excludeList);
+  body.appendChild(excludeDetails);
 
   body.appendChild(el('div', 'settings-section-title', 'Tool Permissions Overview'));
   if (!settings.toolPermissions.length) {
@@ -1607,8 +1799,16 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     case 'turn:state':
       state.running = msg.status === 'running';
       state.activeModel = msg.activeModel;
+      // Keep composer on Auto when the tab selection is an Auto profile.
+      if (isAutoProfileId(msg.activeModel)) {
+        state.manualModel = msg.activeModel;
+        if (modelSelect.value !== msg.activeModel) {
+          modelSelect.value = msg.activeModel;
+        }
+      }
       if (msg.activeEffort != null) state.activeEffort = msg.activeEffort as ThinkingEffort;
       if (msg.routeReason != null) state.streamRouteReason = msg.routeReason;
+      if (msg.routeProfile != null) state.streamRouteProfile = msg.routeProfile;
       state.contextPct = msg.contextPct;
       state.cost = msg.cost;
       if (msg.freshContext != null) state.freshContext = msg.freshContext;
@@ -1616,8 +1816,9 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       if (msg.status === 'running') {
         state.runningThreadId =
           msg.runningThreadId || state.runningThreadId || msg.activeThreadId || state.activeThreadId;
-        state.streamModel = msg.activeModel;
+        state.streamModel = msg.resolvedModel || msg.activeModel;
         state.streamEffort = msg.activeEffort || state.thinkingEffort;
+        state.streamRouteProfile = msg.routeProfile || state.streamRouteProfile;
       } else {
         state.runningThreadId = undefined;
       }

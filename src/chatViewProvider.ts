@@ -29,7 +29,15 @@ import {
   type ThinkingEffort,
 } from './defaults';
 import { ModelCatalog } from './modelCatalog';
-import { PassthroughModelRouter, type ModelRouter } from './modelRouter';
+import {
+  CrossVendorModelRouter,
+  detectHasImages,
+  normalizeAutoProfile,
+  type ModelRouter,
+  type ModelVendor,
+  type RouterExclusions,
+  type RouterRuntimeConfig,
+} from './modelRouter';
 import { formatApprovalDisplay } from './approvalDisplay';
 import type { PermissionPreset, ToolDecision } from './permissions';
 import { ThreadApprovalsRegistry } from './pendingApprovals';
@@ -106,6 +114,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private activeModel = '';
   private activeEffort: ThinkingEffort = 'medium';
   private lastRouteReason?: string;
+  /** Concrete model that answered the in-flight Auto turn (badge); tab stays on Auto. */
+  private lastResolvedModelId?: string;
+  private lastRouteProfile?: string;
   private permissionPreset: PermissionPreset = 'assisted';
   /** In-memory composer selections per open tab — deleted when the tab closes. */
   private readonly openTabPrefs = new OpenTabPrefsStore();
@@ -126,7 +137,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.threads = new ThreadStore(context);
-    this.router = new PassthroughModelRouter(this.catalog);
+    this.router = new CrossVendorModelRouter(this.catalog, () => this.readRouterRuntimeConfig());
     this.terminals.setStopHandler(() => {
       void this.transport.stop();
     });
@@ -141,11 +152,47 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private readSettingsIntoState(): void {
     const cfg = vscode.workspace.getConfiguration('auggieChat');
+    const autoDefault = (cfg.get<string>('autoRouterDefault') || '').trim();
     const saved = (cfg.get<string>('defaultModel') || '').trim();
-    // Virtual Auto ids must never seed ACP startup.
-    this.activeModel = isVirtualAutoModel(saved) ? '' : saved;
+    // Composer may hold Auto profiles; ACP startup never receives them.
+    if (normalizeAutoProfile(autoDefault) || normalizeAutoProfile(saved)) {
+      this.activeModel = normalizeAutoProfile(autoDefault) || normalizeAutoProfile(saved) || 'auto:regular';
+    } else {
+      this.activeModel = saved;
+    }
     this.activeEffort = this.readConfiguredEffort();
     this.permissionPreset = this.readPermissionPreset();
+  }
+
+  private readRouterRuntimeConfig(): RouterRuntimeConfig {
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    const excludedModels = cfg.get<string[]>('routerExcludedModels') ?? [];
+    const excludedVendors = (cfg.get<string[]>('routerExcludedVendors') ?? []) as ModelVendor[];
+    const includeLongContext = Boolean(cfg.get<boolean>('routerIncludeLongContext'));
+    const stickinessEnabled = cfg.get<boolean>('routerStickiness') !== false;
+    const exclusions: RouterExclusions = {
+      excludedModels: Array.isArray(excludedModels) ? excludedModels.filter(Boolean) : [],
+      excludedVendors: Array.isArray(excludedVendors) ? excludedVendors.filter(Boolean) : [],
+      includeLongContext,
+    };
+    return {
+      exclusions,
+      stickinessEnabled,
+      fallbackModelId: this.catalog.defaultModelId,
+    };
+  }
+
+  private readExtensionDefaultModelSelection(): string {
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    const autoDefault = (cfg.get<string>('autoRouterDefault') || '').trim();
+    if (normalizeAutoProfile(autoDefault)) {
+      return normalizeAutoProfile(autoDefault)!;
+    }
+    const saved = (cfg.get<string>('defaultModel') || '').trim();
+    if (normalizeAutoProfile(saved)) {
+      return normalizeAutoProfile(saved)!;
+    }
+    return saved;
   }
 
   /** Global Settings default only — never the active tab's composer mode. */
@@ -206,21 +253,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    * 3) live catalog fallback
    */
   private applyDefaultsFromCatalog(): void {
-    const cfg = vscode.workspace.getConfiguration('auggieChat');
-    const vsCodeModel = (cfg.get<string>('defaultModel') || '').trim();
     const vsCodeEffort = this.readConfiguredEffort();
     const native = resolveNativeDefaults(loadAugmentSettings(this.workspaceRoot()));
+    const preferredSelection = this.readExtensionDefaultModelSelection() || native.model || '';
 
-    const preferredModel = vsCodeModel || native.model || '';
-    const resolvedModel = resolveDefaultModel(
-      this.catalog.models,
-      isVirtualAutoModel(preferredModel) ? undefined : preferredModel,
-      this.catalog.defaultModelId,
-    );
-    if (resolvedModel) {
-      this.activeModel = resolvedModel;
+    if (normalizeAutoProfile(preferredSelection)) {
+      this.activeModel = normalizeAutoProfile(preferredSelection)!;
+    } else {
+      const resolvedModel = resolveDefaultModel(
+        this.catalog.models,
+        preferredSelection,
+        this.catalog.defaultModelId,
+      );
+      if (resolvedModel) {
+        this.activeModel = resolvedModel;
+      }
     }
-    const modelInfo = this.catalog.models.find((m) => m.id === this.activeModel);
+    const concreteForEffort = isVirtualAutoModel(this.activeModel)
+      ? this.catalog.defaultModelId
+      : this.activeModel;
+    const modelInfo = this.catalog.models.find((m) => m.id === concreteForEffort);
     const preferredEffort = vsCodeEffort || native.effort || '';
     this.activeEffort = resolveDefaultEffort(modelInfo, preferredEffort);
   }
@@ -283,18 +335,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     const existing = this.openTabPrefs.get(id);
+    const keepRoute = isVirtualAutoModel(this.activeModel)
+      ? {
+          lastRoutedModelId: existing?.lastRoutedModelId,
+          autoTurnIndex: existing?.autoTurnIndex,
+        }
+      : { lastRoutedModelId: undefined, autoTurnIndex: undefined };
     if (!existing) {
       this.openTabPrefs.set(id, {
         model: this.activeModel,
         effort: this.activeEffort,
         permissionMode: this.permissionPreset,
         permissionModeOverridden: false,
+        ...keepRoute,
       });
       return;
     }
     this.openTabPrefs.update(id, {
       model: this.activeModel,
       effort: this.activeEffort,
+      ...keepRoute,
     });
   }
 
@@ -890,20 +950,30 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     // Prefer the active tab's stored prefs; webview payload can refine for this send.
-    if (msg.manualModel?.trim() && !isVirtualAutoModel(msg.manualModel)) {
+    // Auto profiles stay as the tab selection — never overwrite with a concrete id here.
+    if (msg.manualModel?.trim()) {
       this.activeModel = msg.manualModel.trim();
     }
     const effort = (msg.thinkingEffort ?? this.activeEffort ?? this.readConfiguredEffort()) as ThinkingEffort;
     this.activeEffort = effort;
     this.syncActiveTabPrefsFromComposer();
 
+    const tabPrefs = this.openTabPrefs.get(threadId);
+    const selection = (msg.manualModel || this.activeModel || '').trim();
+    const autoProfile = normalizeAutoProfile(selection);
     const decision = this.router.resolveBeforeTurn({
       prompt: msg.text,
       attachedFiles: msg.attachedFiles,
       currentModel: this.activeModel,
-      manualModel: msg.manualModel || this.activeModel,
+      manualModel: selection,
       thinkingEffort: effort,
       contextPercent: this.contextPct ?? 0,
+      turnIndex: autoProfile ? tabPrefs?.autoTurnIndex ?? 0 : 0,
+      previousRoutedModelId: autoProfile ? tabPrefs?.lastRoutedModelId : undefined,
+      hasImages: detectHasImages(msg.attachedFiles, msg.text),
+      stickinessEnabled: this.readRouterRuntimeConfig().stickinessEnabled,
+      exclusions: this.readRouterRuntimeConfig().exclusions,
+      fallbackModelId: this.catalog.defaultModelId,
     });
     if (!decision.thinking) {
       decision.thinking = effort;
@@ -918,14 +988,35 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
-    // Before session/prompt: apply this tab's model/effort via set_config_option.
+    // Before session/prompt: apply resolved concrete model via set_config_option.
+    // Auto model switches stay live-only (no ACP respawn).
     const switchResult = await this.transport.setModelBeforeTurn(
       decision.model,
       decision.thinking || undefined,
-      { allowRespawn: !decision.liveSwitchOnly },
+      { allowRespawn: autoProfile ? false : !decision.liveSwitchOnly },
     );
-    this.activeModel = decision.model;
-    if (decision.thinking != null) {
+    // Keep the tab on Auto when routing; only pin concrete picks into activeModel.
+    if (!autoProfile) {
+      this.activeModel = decision.model;
+    } else {
+      this.activeModel = autoProfile;
+      this.openTabPrefs.update(threadId, {
+        lastRoutedModelId: decision.model,
+        autoTurnIndex: (tabPrefs?.autoTurnIndex ?? 0) + 1,
+      });
+      acpLog.info('router.decision', {
+        profile: autoProfile,
+        resolvedModel: decision.model,
+        tier: decision.tier,
+        complexity: decision.complexity,
+        stickyReused: Boolean(decision.stickyReused),
+        reason: decision.reason,
+      });
+    }
+    if (decision.thinking != null && !autoProfile) {
+      this.activeEffort = decision.thinking;
+    } else if (decision.thinking != null && autoProfile && !(msg.thinkingEffort ?? '').trim()) {
+      // Advisory Auto effort only when the tab has no manual effort override.
       this.activeEffort = decision.thinking;
     }
     if (switchResult.respawned) {
@@ -935,6 +1026,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await this.transport.setPermissionPreset(this.permissionPreset);
 
     this.lastRouteReason = decision.reason;
+    this.lastResolvedModelId = decision.model;
+    this.lastRouteProfile = decision.profileLabel;
     const turnId = `turn-${Date.now()}`;
     this.currentTurnId = turnId;
     this.currentAssistant = '';
@@ -1034,10 +1127,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   ): Promise<void> {
     // Per-open-tab composer updates — never write Global Settings or respawn ACP.
     if (msg.manualModel != null && String(msg.manualModel).trim()) {
-      const model = String(msg.manualModel).trim();
-      if (!isVirtualAutoModel(model)) {
-        this.activeModel = model;
-      }
+      this.activeModel = String(msg.manualModel).trim();
     }
     if (msg.thinkingEffort != null) {
       this.activeEffort = msg.thinkingEffort as ThinkingEffort;
@@ -1152,9 +1242,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     this.threads.upsertAssistant(threadId, this.currentTurnId, this.currentAssistant, {
-      model: this.activeModel,
+      model:
+        this.lastResolvedModelId ||
+        (isVirtualAutoModel(this.activeModel) ? undefined : this.activeModel),
       effort: this.activeEffort || undefined,
       routeReason: this.lastRouteReason,
+      routeProfile: this.lastRouteProfile,
       steps: steps.length ? steps : undefined,
     });
     this.pushThreads();
@@ -2157,6 +2250,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.catalog.refresh(auggiePath, root);
       if (opts?.applyDefaults) {
         this.applyDefaultsFromCatalog();
+      } else if (isVirtualAutoModel(this.activeModel)) {
+        // Auto selection is not a catalog id — keep it; effort uses catalog default model levels.
+        const modelInfo = this.catalog.models.find((m) => m.id === this.catalog.defaultModelId);
+        this.activeEffort = resolveDefaultEffort(modelInfo, this.activeEffort);
       } else if (!this.catalog.validate(this.activeModel)) {
         // Mid-session: only fall back if the current selection vanished from the catalog.
         this.activeModel =
@@ -2337,9 +2434,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       });
     }
 
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    const autoRouterDefault =
+      normalizeAutoProfile(cfg.get<string>('autoRouterDefault')) ||
+      normalizeAutoProfile(cfg.get<string>('defaultModel')) ||
+      undefined;
+    const extensionDefault = this.readExtensionDefaultModelSelection();
     const risk = projectAugmentConfigRisk(root);
     return {
-      defaultModel: snap.defaultModel || this.activeModel || undefined,
+      // Prefer extension Auto default for Settings UI; never surface invalid auto:* from native file.
+      defaultModel:
+        autoRouterDefault ||
+        extensionDefault ||
+        snap.defaultModel ||
+        (isVirtualAutoModel(this.activeModel) ? undefined : this.activeModel) ||
+        undefined,
       defaultEffort: snap.defaultThinkingLevel || this.activeEffort || undefined,
       // Settings Default Permission Mode = Global config only (not active tab).
       permissionPreset: this.readGlobalPermissionPreset(),
@@ -2349,6 +2458,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       homeSettingsPath: snap.sources.homePath,
       localSettingsPath: snap.sources.localPath,
       projectConfigWarning: risk.warning,
+      autoRouterDefault,
+      routerExcludedModels: cfg.get<string[]>('routerExcludedModels') ?? [],
+      routerExcludedVendors: cfg.get<string[]>('routerExcludedVendors') ?? [],
+      routerIncludeLongContext: Boolean(cfg.get<boolean>('routerIncludeLongContext')),
+      routerStickiness: cfg.get<boolean>('routerStickiness') !== false,
     };
   }
 
@@ -2362,15 +2476,64 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return;
       case 'setDefaultModel': {
         const model = String(msg.value ?? '').trim();
-        if (!model || isVirtualAutoModel(model)) {
+        if (!model) {
           break;
         }
-        // Persist only — never overwrite model/effort on open tabs with messages.
+        const cfg = vscode.workspace.getConfiguration('auggieChat');
+        const auto = normalizeAutoProfile(model);
+        if (auto) {
+          // Extension-only Auto default — never write virtual ids into ~/.augment/settings.json.
+          await cfg.update('autoRouterDefault', auto, vscode.ConfigurationTarget.Global);
+          await cfg.update('defaultModel', auto, vscode.ConfigurationTarget.Global);
+          break;
+        }
+        // Concrete model: native Auggie settings + clear Auto preference.
         updateHomeAugmentSettings({ defaultModel: model });
-        // One source of truth: clear stale VS Code override.
+        await cfg.update('autoRouterDefault', '', vscode.ConfigurationTarget.Global);
+        // One source of truth for concrete defaults: clear stale VS Code override.
+        await cfg.update('defaultModel', '', vscode.ConfigurationTarget.Global);
+        break;
+      }
+      case 'setRouterExcludedModels': {
+        const raw = msg.value;
+        const list = Array.isArray(raw)
+          ? raw.map(String).map((s) => s.trim()).filter(Boolean)
+          : String(raw ?? '')
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean);
         await vscode.workspace
           .getConfiguration('auggieChat')
-          .update('defaultModel', '', vscode.ConfigurationTarget.Global);
+          .update('routerExcludedModels', list, vscode.ConfigurationTarget.Global);
+        break;
+      }
+      case 'setRouterExcludedVendors': {
+        const raw = msg.value;
+        const list = Array.isArray(raw)
+          ? raw.map(String).map((s) => s.trim().toLowerCase()).filter(Boolean)
+          : String(raw ?? '')
+              .split(',')
+              .map((s) => s.trim().toLowerCase())
+              .filter(Boolean);
+        await vscode.workspace
+          .getConfiguration('auggieChat')
+          .update('routerExcludedVendors', list, vscode.ConfigurationTarget.Global);
+        break;
+      }
+      case 'setRouterIncludeLongContext': {
+        await vscode.workspace
+          .getConfiguration('auggieChat')
+          .update(
+            'routerIncludeLongContext',
+            Boolean(msg.value),
+            vscode.ConfigurationTarget.Global,
+          );
+        break;
+      }
+      case 'setRouterStickiness': {
+        await vscode.workspace
+          .getConfiguration('auggieChat')
+          .update('routerStickiness', Boolean(msg.value), vscode.ConfigurationTarget.Global);
         break;
       }
       case 'setDefaultEffort': {
@@ -2559,6 +2722,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       activeModel: this.activeModel || '—',
       activeEffort: this.activeEffort || undefined,
       routeReason,
+      resolvedModel: this.lastResolvedModelId,
+      routeProfile: this.lastRouteProfile,
       contextPct: this.contextPct,
       cost: this.cost,
       freshContext: this.freshContext,

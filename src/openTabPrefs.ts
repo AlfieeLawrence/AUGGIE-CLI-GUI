@@ -11,6 +11,10 @@ export interface OpenTabComposerPrefs {
    * Settings Default Permission Mode must not overwrite overridden tabs.
    */
   permissionModeOverridden?: boolean;
+  /** Last concrete ACP model resolved while this tab was on an Auto profile. */
+  lastRoutedModelId?: string;
+  /** Auto turns completed on this tab (for cache-aware stickiness). */
+  autoTurnIndex?: number;
 }
 
 export type OpenTabControls = OpenTabPrefsStore;
@@ -40,6 +44,12 @@ export class OpenTabPrefsStore {
       permissionMode: value.permissionMode,
       permissionModeOverridden: Boolean(value.permissionModeOverridden),
     };
+    if (value.lastRoutedModelId) {
+      next.lastRoutedModelId = value.lastRoutedModelId;
+    }
+    if (typeof value.autoTurnIndex === 'number') {
+      next.autoTurnIndex = value.autoTurnIndex;
+    }
     this.prefs.set(id, next);
     return { ...next };
   }

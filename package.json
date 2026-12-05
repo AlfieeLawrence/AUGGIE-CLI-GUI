@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Fast, credit-efficient Cursor/Copilot-style GUI wrapper for the Auggie CLI 1.x. The extension owns UI + warm ACP transport; Auggie owns sessions, history, indexing, rules, and MCP.",
-  "version": "2.2.16",
+  "version": "2.3.0",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -176,7 +176,38 @@
         "auggieChat.defaultModel": {
           "type": "string",
           "default": "",
-          "description": "Default model id from `auggie model list`. Empty uses the CLI/account default from the live catalog. Never set to auto/auto:efficient/auto:max."
+          "description": "Extension default model selection: a concrete catalog id, or auto:efficient / auto:regular / auto:max. Concrete defaults are also written to ~/.augment/settings.json; Auto profiles stay extension-only."
+        },
+        "auggieChat.autoRouterDefault": {
+          "type": "string",
+          "default": "",
+          "enum": ["", "auto:efficient", "auto:regular", "auto:max"],
+          "description": "Extension-only Auto profile default. Never written to ~/.augment/settings.json (keeps standalone auggie CLI valid)."
+        },
+        "auggieChat.routerExcludedModels": {
+          "type": "array",
+          "default": [],
+          "items": { "type": "string" },
+          "description": "Model ids (full or short) excluded from Auto routing. Manual selection still works."
+        },
+        "auggieChat.routerExcludedVendors": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "enum": ["anthropic", "openai", "google", "xai"]
+          },
+          "description": "Vendors excluded from Auto routing."
+        },
+        "auggieChat.routerIncludeLongContext": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include -500k long-context catalog variants in Auto selection (off by default to avoid cost spikes)."
+        },
+        "auggieChat.routerStickiness": {
+          "type": "boolean",
+          "default": true,
+          "description": "Reuse the previous Auto-resolved model on short follow-ups to protect provider prompt caches."
         },
         "auggieChat.defaultEffort": {
           "type": "string",

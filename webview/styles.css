@@ -422,6 +422,51 @@ button, select, textarea, input {
   letter-spacing: 0.04em;
   opacity: 0.85;
 }
+.router-vendor-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.router-vendor-pill {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--soft);
+  color: inherit;
+  font-size: 11px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+.router-vendor-pill.excluded {
+  opacity: 0.55;
+  text-decoration: line-through;
+  background: transparent;
+}
+.router-model-exclude {
+  margin-top: 4px;
+  font-size: 12px;
+}
+.router-model-exclude summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 11px;
+}
+.router-exclude-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 160px;
+  overflow: auto;
+  margin-top: 6px;
+  padding: 4px 0;
+}
+.router-exclude-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+}
 .settings-perm-row {
   display: flex;
   align-items: flex-start;

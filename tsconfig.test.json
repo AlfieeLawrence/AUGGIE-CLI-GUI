@@ -40,6 +40,8 @@
     "src/taskTerminal.test.ts",
     "src/defaults.ts",
     "src/defaults.test.ts",
+    "src/modelRouter.ts",
+    "src/modelRouter.test.ts",
     "src/pendingApprovals.ts",
     "src/pendingApprovals.test.ts",
     "src/approvalDisplay.ts",

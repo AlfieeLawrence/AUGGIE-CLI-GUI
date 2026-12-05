@@ -11,6 +11,7 @@ export interface ThreadMessage {
   model?: string;
   effort?: string;
   routeReason?: string;
+  routeProfile?: string;
   /** Display-only steps; never reinjected into prompts. */
   steps?: StepSummary[];
 }
@@ -138,6 +139,7 @@ export class ThreadStore {
       model?: string;
       effort?: string;
       routeReason?: string;
+      routeProfile?: string;
       steps?: StepSummary[];
     },
   ): void {
@@ -150,6 +152,7 @@ export class ThreadStore {
         if (meta?.model) existing.model = meta.model;
         if (meta?.effort != null) existing.effort = meta.effort;
         if (meta?.routeReason != null) existing.routeReason = meta.routeReason;
+        if (meta?.routeProfile != null) existing.routeProfile = meta.routeProfile;
         if (meta?.steps) existing.steps = sanitizeSteps(meta.steps);
       } else {
         t.messages.push({
@@ -160,6 +163,7 @@ export class ThreadStore {
           model: meta?.model,
           effort: meta?.effort,
           routeReason: meta?.routeReason,
+          routeProfile: meta?.routeProfile,
           steps: meta?.steps ? sanitizeSteps(meta.steps) : undefined,
         });
       }

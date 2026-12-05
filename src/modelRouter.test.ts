@@ -1,0 +1,298 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  autoProfileLabel,
+  classifyModelCatalog,
+  classifyOneModel,
+  compareVersions,
+  filterCatalogForAuto,
+  isVirtualAutoModel,
+  normalizeAutoProfile,
+  routeTurn,
+  scoreTaskSignals,
+  shortModelId,
+  type ClassifiedModel,
+} from './modelRouter';
+
+/** Representative Auggie 1.2.3 ACP catalog (ids only). */
+const AUGGIE_123_CATALOG = [
+  'augment/claude-haiku-5-5',
+  'augment/claude-sonnet-5-5',
+  'augment/claude-sonnet-4-6',
+  'augment/claude-opus-4-8',
+  'augment/gpt-6-luna',
+  'augment/gpt-6-1-terra',
+  'augment/gpt-6-2-sol',
+  'augment/gemini-4-flash',
+  'augment/gemini-4-argon',
+  'augment/gemini-4-neon',
+  'augment/gemini-4-carbon',
+  'augment/grok-4-7',
+  'augment/claude-sonnet-5-5-500k',
+  'augment/gpt-6-2-sol-500k',
+  'butler_a',
+  'butler_b',
+];
+
+function classified(ids: string[] = AUGGIE_123_CATALOG): ClassifiedModel[] {
+  return classifyModelCatalog(ids);
+}
+
+/** Virtual Auto ids must never be written into ~/.augment/settings.json. */
+function isValidNativeDefaultModel(modelId: string | undefined): boolean {
+  const id = (modelId || '').trim();
+  return Boolean(id) && !isVirtualAutoModel(id);
+}
+
+test('isVirtualAutoModel recognizes all Auto profiles including auto:regular', () => {
+  assert.equal(isVirtualAutoModel('auto'), true);
+  assert.equal(isVirtualAutoModel('auto:efficient'), true);
+  assert.equal(isVirtualAutoModel('auto:regular'), true);
+  assert.equal(isVirtualAutoModel('auto:max'), true);
+  assert.equal(isVirtualAutoModel('augment/claude-sonnet-5-5'), false);
+  assert.equal(normalizeAutoProfile('auto'), 'auto:regular');
+  assert.equal(autoProfileLabel('auto:max'), 'Auto Max');
+});
+
+test('classifyModelCatalog tiers, vendors, internal, long-context, version ranking', () => {
+  const cat = classified();
+  const byId = Object.fromEntries(cat.map((m) => [m.id, m]));
+
+  assert.equal(byId['augment/claude-haiku-5-5']?.tier, 1);
+  assert.equal(byId['augment/claude-haiku-5-5']?.vendor, 'anthropic');
+  assert.equal(byId['augment/gpt-6-luna']?.tier, 1);
+  assert.equal(byId['augment/gpt-6-luna']?.vendor, 'openai');
+  assert.equal(byId['augment/gemini-4-flash']?.tier, 1);
+
+  assert.equal(byId['augment/grok-4-7']?.tier, 2);
+  assert.equal(byId['augment/grok-4-7']?.vendor, 'xai');
+  assert.equal(byId['augment/gpt-6-1-terra']?.tier, 2);
+  assert.equal(byId['augment/gemini-4-argon']?.tier, 2);
+  assert.equal(byId['augment/claude-sonnet-4-6']?.tier, 2);
+
+  assert.equal(byId['augment/claude-sonnet-5-5']?.tier, 3);
+  assert.equal(byId['augment/gpt-6-2-sol']?.tier, 3);
+  assert.equal(byId['augment/gemini-4-neon']?.tier, 3);
+
+  assert.equal(byId['augment/claude-opus-4-8']?.tier, 4);
+  assert.equal(byId['augment/gemini-4-carbon']?.tier, 4);
+
+  assert.equal(byId['butler_a']?.isInternal, true);
+  assert.equal(byId['butler_b']?.isInternal, true);
+  assert.equal(byId['augment/claude-sonnet-5-5-500k']?.isLongContext, true);
+
+  // Newer sonnet-5 outranks sonnet-4 in version compare.
+  assert.ok(
+    compareVersions(
+      byId['augment/claude-sonnet-5-5']!.version,
+      byId['augment/claude-sonnet-4-6']!.version,
+    ) > 0,
+  );
+});
+
+test('filterCatalogForAuto excludes butler and -500k by default', () => {
+  const eligible = filterCatalogForAuto(classified());
+  assert.ok(eligible.every((m) => !m.isInternal));
+  assert.ok(eligible.every((m) => !m.isLongContext));
+  assert.ok(eligible.some((m) => m.id === 'augment/claude-sonnet-5-5'));
+  assert.ok(!eligible.some((m) => m.id === 'butler_a'));
+
+  const withLong = filterCatalogForAuto(classified(), { includeLongContext: true });
+  assert.ok(withLong.some((m) => m.isLongContext));
+});
+
+test('scoreTaskSignals maps prompts to complexity / taskKind', () => {
+  const simple = scoreTaskSignals({
+    promptText: 'typo in readme — fix the one-liner',
+    attachedFileCount: 0,
+    hasImages: false,
+  });
+  assert.equal(simple.complexity, 'simple');
+
+  const debug = scoreTaskSignals({
+    promptText:
+      'Debug this stack trace root-cause\n```\nTraceback (most recent call last):\n  File "app.py", line 10\n```',
+    attachedFileCount: 2,
+    hasImages: false,
+  });
+  assert.ok(debug.complexity === 'complex' || debug.complexity === 'heavy');
+  assert.equal(debug.taskKind, 'debug');
+
+  const arch = scoreTaskSignals({
+    promptText: 'Design the architecture for a multi-service migration with concurrency controls',
+    attachedFileCount: 4,
+    hasImages: false,
+  });
+  assert.ok(arch.complexity === 'complex' || arch.complexity === 'heavy');
+  assert.equal(arch.taskKind, 'architecture');
+
+  const multi = scoreTaskSignals({
+    promptText: 'What does this screenshot show?',
+    attachedFileCount: 1,
+    hasImages: true,
+  });
+  assert.equal(multi.taskKind, 'multimodal');
+});
+
+test('routeTurn differs across auto:efficient / regular / max', () => {
+  const catalog = classified();
+  const simplePrompt = 'explain this typo';
+  const complexPrompt =
+    'Refactor the concurrency architecture and fix the race condition root-cause across these modules';
+
+  const effSimple = routeTurn({
+    profile: 'auto:efficient',
+    promptText: simplePrompt,
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+  });
+  const regSimple = routeTurn({
+    profile: 'auto:regular',
+    promptText: simplePrompt,
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+  });
+  const maxSimple = routeTurn({
+    profile: 'auto:max',
+    promptText: simplePrompt,
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+  });
+
+  assert.ok(effSimple.tier <= 2);
+  assert.ok(regSimple.tier <= 2);
+  assert.ok(maxSimple.tier >= regSimple.tier);
+
+  const effHeavy = routeTurn({
+    profile: 'auto:efficient',
+    promptText: complexPrompt,
+    attachedFileCount: 5,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+  });
+  const regHeavy = routeTurn({
+    profile: 'auto:regular',
+    promptText: complexPrompt,
+    attachedFileCount: 5,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+  });
+  const maxHeavy = routeTurn({
+    profile: 'auto:max',
+    promptText: complexPrompt,
+    attachedFileCount: 5,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+  });
+
+  assert.ok(effHeavy.tier >= 2);
+  assert.ok(regHeavy.tier >= 3);
+  assert.ok(maxHeavy.tier >= 3);
+  assert.ok(maxHeavy.tier >= regHeavy.tier);
+  assert.ok(!/butler_/i.test(effHeavy.resolvedModelId));
+  assert.ok(!/-500k/i.test(regHeavy.resolvedModelId));
+});
+
+test('vendor exclusion falls back within / across tiers', () => {
+  const catalog = classified();
+  const prompt = 'Implement a medium coding change across two files with tests';
+  const withoutAnthropic = routeTurn({
+    profile: 'auto:regular',
+    promptText: prompt,
+    attachedFileCount: 2,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    exclusions: { excludedVendors: ['anthropic'] },
+  });
+  assert.ok(withoutAnthropic.resolvedModelId);
+  assert.notEqual(classifyOneModel(withoutAnthropic.resolvedModelId).vendor, 'anthropic');
+
+  const excludeSonnet = routeTurn({
+    profile: 'auto:regular',
+    promptText: prompt,
+    attachedFileCount: 2,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    exclusions: { excludedModels: ['claude-sonnet-5-5', 'augment/claude-sonnet-5-5'] },
+  });
+  assert.ok(excludeSonnet.resolvedModelId);
+  assert.notEqual(shortModelId(excludeSonnet.resolvedModelId), 'claude-sonnet-5-5');
+});
+
+test('cache-aware stickiness reuses previous model on short follow-ups', () => {
+  const catalog = classified();
+  const first = routeTurn({
+    profile: 'auto:regular',
+    promptText: 'Implement a helper to parse ISO dates in utils.ts',
+    attachedFileCount: 1,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+  });
+  assert.ok(first.resolvedModelId);
+  assert.equal(first.stickyReused, false);
+
+  const sticky = routeTurn({
+    profile: 'auto:regular',
+    promptText: 'looks good, now tweak line 3',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 1,
+    previousRoutedModelId: first.resolvedModelId,
+    catalog,
+    stickinessEnabled: true,
+  });
+  assert.equal(sticky.stickyReused, true);
+  assert.equal(sticky.resolvedModelId, first.resolvedModelId);
+
+  const escalate = routeTurn({
+    profile: 'auto:regular',
+    promptText:
+      'Actually debug the production race condition and redesign the concurrency architecture root-cause',
+    attachedFileCount: 4,
+    hasImages: false,
+    turnIndex: 2,
+    previousRoutedModelId: first.resolvedModelId,
+    catalog,
+    stickinessEnabled: true,
+  });
+  assert.equal(escalate.stickyReused, false);
+  assert.ok(
+    escalate.complexity === 'complex' || escalate.complexity === 'heavy',
+    escalate.complexity,
+  );
+});
+
+test('empty catalog falls back without throwing', () => {
+  const result = routeTurn({
+    profile: 'auto:regular',
+    promptText: 'hello',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog: [],
+    fallbackModelId: 'augment/gpt-6-luna',
+  });
+  assert.equal(result.resolvedModelId, 'augment/gpt-6-luna');
+  assert.equal(result.tier, 0);
+});
+
+test('native ~/.augment defaultModel never accepts virtual auto:* ids', () => {
+  assert.equal(isValidNativeDefaultModel('auto'), false);
+  assert.equal(isValidNativeDefaultModel('auto:efficient'), false);
+  assert.equal(isValidNativeDefaultModel('auto:regular'), false);
+  assert.equal(isValidNativeDefaultModel('auto:max'), false);
+  assert.equal(isValidNativeDefaultModel('augment/claude-sonnet-5-5'), true);
+  assert.equal(isValidNativeDefaultModel(''), false);
+});

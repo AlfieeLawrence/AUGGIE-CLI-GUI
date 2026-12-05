@@ -33,7 +33,11 @@ export type SettingsOp =
   | 'setCompaction'
   | 'deleteLocalPermission'
   | 'openHomeSettings'
-  | 'openLocalSettings';
+  | 'openLocalSettings'
+  | 'setRouterExcludedModels'
+  | 'setRouterExcludedVendors'
+  | 'setRouterIncludeLongContext'
+  | 'setRouterStickiness';
 
 export interface ReviewFile {
   path: string;
@@ -74,6 +78,8 @@ export interface ThreadMessageView {
   /** Assistant-turn effort (persisted for badges). */
   effort?: string;
   routeReason?: string;
+  /** Auto profile label when routed via Auto (e.g. "Auto Regular"). */
+  routeProfile?: string;
   /** Display-only tool/command steps for this assistant turn (never sent to Auggie). */
   steps?: StepSummary[];
 }
@@ -106,6 +112,12 @@ export interface SettingsView {
   localSettingsPath?: string;
   /** Muted warning when committed project settings define mcpServers / shellCommandPrefix. */
   projectConfigWarning?: string;
+  /** Extension-only Auto default (`auto:efficient` / `auto:regular` / `auto:max`). */
+  autoRouterDefault?: string;
+  routerExcludedModels?: string[];
+  routerExcludedVendors?: string[];
+  routerIncludeLongContext?: boolean;
+  routerStickiness?: boolean;
 }
 
 /** Interactive approval prompt — independent of step-card classification. */
@@ -174,7 +186,7 @@ export type WebviewToHostMessage =
   | {
       type: 'settings:action';
       op: SettingsOp;
-      value?: string | boolean;
+      value?: string | boolean | string[];
       toolName?: string;
     }
   | {
@@ -246,6 +258,9 @@ export type HostToWebviewMessage =
       activeModel: string;
       activeEffort?: string;
       routeReason?: string;
+      /** Concrete model answering this turn when activeModel is an Auto profile. */
+      resolvedModel?: string;
+      routeProfile?: string;
       contextPct?: number;
       cost?: string;
       freshContext?: boolean;

@@ -2,9 +2,121 @@ import type { ModelCatalog } from './modelCatalog';
 import type { ThinkingEffort } from './defaults';
 
 /**
- * Isolated model selection layer (pre-turn only).
- * Phase 2 Auto routing stays here when added — Auto UI is intentionally removed for now.
+ * Cross-vendor deterministic model router (v2.3).
+ * Catalog-driven classification + signal scoring — no extra LLM calls,
+ * no prompt assembly/mutation, no history reinjection.
  */
+
+// ─── Public types ────────────────────────────────────────────────────────────
+
+export type AutoProfileId = 'auto:efficient' | 'auto:regular' | 'auto:max';
+
+/** Legacy `auto` is treated as Auto Regular. */
+export type AutoSelection = AutoProfileId | 'auto';
+
+export type ModelVendor = 'anthropic' | 'openai' | 'google' | 'xai' | 'other';
+
+export type ModelTier = 1 | 2 | 3 | 4;
+
+export type Complexity = 'simple' | 'standard' | 'complex' | 'heavy';
+
+export type TaskKind =
+  | 'qa'
+  | 'quick-edit'
+  | 'coding'
+  | 'debug'
+  | 'refactor'
+  | 'architecture'
+  | 'multimodal';
+
+export type RouterEffort = 'low' | 'medium' | 'high';
+
+export const AUTO_PROFILES: ReadonlyArray<{
+  id: AutoProfileId;
+  label: string;
+  /** Legacy alias accepted as the same profile. */
+  aliases?: readonly string[];
+}> = [
+  { id: 'auto:efficient', label: 'Auto Efficient' },
+  { id: 'auto:regular', label: 'Auto Regular', aliases: ['auto'] },
+  { id: 'auto:max', label: 'Auto Max' },
+];
+
+export const AUTO_PROFILE_IDS: readonly AutoProfileId[] = AUTO_PROFILES.map((p) => p.id);
+
+const VIRTUAL_AUTO = new Set<string>([
+  'auto',
+  'auto:efficient',
+  'auto:regular',
+  'auto:max',
+]);
+
+export function isVirtualAutoModel(modelId: string | undefined): boolean {
+  return Boolean(modelId && VIRTUAL_AUTO.has(modelId.trim()));
+}
+
+export function normalizeAutoProfile(modelId: string | undefined): AutoProfileId | undefined {
+  const id = (modelId || '').trim();
+  if (!id || !VIRTUAL_AUTO.has(id)) {
+    return undefined;
+  }
+  if (id === 'auto' || id === 'auto:regular') {
+    return 'auto:regular';
+  }
+  if (id === 'auto:efficient' || id === 'auto:max') {
+    return id;
+  }
+  return undefined;
+}
+
+export function autoProfileLabel(profile: AutoSelection | string | undefined): string {
+  const normalized = normalizeAutoProfile(profile) ?? (profile as string | undefined);
+  const hit = AUTO_PROFILES.find((p) => p.id === normalized);
+  return hit?.label ?? 'Auto';
+}
+
+export interface ClassifiedModel {
+  id: string;
+  shortId: string;
+  vendor: ModelVendor;
+  tier: ModelTier;
+  isLongContext: boolean;
+  isInternal: boolean;
+  version: number[];
+  label?: string;
+}
+
+export interface RouterExclusions {
+  excludedModels?: string[];
+  excludedVendors?: Array<ModelVendor | string>;
+  includeLongContext?: boolean;
+  /** Internal butler_* models stay out of Auto unless explicitly enabled. */
+  includeInternal?: boolean;
+}
+
+export interface RouteTurnInput {
+  profile: AutoSelection;
+  promptText: string;
+  attachedFileCount: number;
+  hasImages: boolean;
+  turnIndex: number;
+  previousRoutedModelId?: string;
+  catalog: ClassifiedModel[];
+  exclusions?: RouterExclusions;
+  fallbackModelId?: string;
+  /** Default true — keep previous model on short non-escalating follow-ups. */
+  stickinessEnabled?: boolean;
+}
+
+export interface RouteTurnResult {
+  resolvedModelId: string;
+  resolvedEffort: RouterEffort;
+  tier: ModelTier | 0;
+  complexity: Complexity;
+  taskKind: TaskKind;
+  reason: string;
+  stickyReused: boolean;
+}
 
 export interface TurnRouteRequest {
   prompt: string;
@@ -13,27 +125,569 @@ export interface TurnRouteRequest {
   manualModel?: string;
   thinkingEffort?: ThinkingEffort;
   contextPercent: number;
+  turnIndex?: number;
+  previousRoutedModelId?: string;
+  hasImages?: boolean;
+  stickinessEnabled?: boolean;
+  exclusions?: RouterExclusions;
+  fallbackModelId?: string;
 }
 
 export interface TurnRouteDecision {
   model: string;
   thinking?: ThinkingEffort;
   reason?: string;
+  /** Prefer live set_config_option; avoid ACP respawn for Auto model switches. */
   liveSwitchOnly?: boolean;
+  autoProfile?: AutoProfileId;
+  profileLabel?: string;
+  tier?: ModelTier | 0;
+  complexity?: Complexity;
+  taskKind?: TaskKind;
+  stickyReused?: boolean;
 }
 
 export interface ModelRouter {
   resolveBeforeTurn(req: TurnRouteRequest): TurnRouteDecision;
 }
 
-const VIRTUAL_AUTO = new Set(['auto', 'auto:efficient', 'auto:max']);
+export interface RouterRuntimeConfig {
+  exclusions?: RouterExclusions;
+  stickinessEnabled?: boolean;
+  fallbackModelId?: string;
+}
+
+// ─── Classification ──────────────────────────────────────────────────────────
+
+export function shortModelId(modelId: string): string {
+  const id = modelId.trim();
+  const slash = id.lastIndexOf('/');
+  return slash >= 0 ? id.slice(slash + 1) : id;
+}
+
+export function parseModelVendor(modelId: string): ModelVendor {
+  const s = modelId.toLowerCase();
+  if (
+    /claude|anthropic|haiku|sonnet|opus/.test(s) ||
+    s.includes('anthropic')
+  ) {
+    return 'anthropic';
+  }
+  if (/gpt|openai|\bluna\b|\bterra\b|\bsol\b|o[1-9]/.test(s) || s.includes('openai')) {
+    return 'openai';
+  }
+  if (/gemini|google|\bflash\b|\bargon\b|\bneon\b|\bcarbon\b/.test(s) || s.includes('google')) {
+    return 'google';
+  }
+  if (/grok|xai|x-ai/.test(s)) {
+    return 'xai';
+  }
+  return 'other';
+}
+
+/** Extract numeric version tuple so newer releases outrank older ones in-family. */
+export function parseModelVersion(modelId: string): number[] {
+  const short = shortModelId(modelId).toLowerCase();
+  const cleaned = short
+    .replace(/-500k\b/g, '')
+    .replace(/butler_[a-z0-9_]+/g, '');
+  const parts: number[] = [];
+  // Prefer dotted / dashed numeric runs after a family token (e.g. sonnet-5-5, gpt-6-2).
+  const runs = cleaned.match(/\d+(?:\.\d+)*/g) ?? [];
+  for (const run of runs) {
+    for (const piece of run.split('.')) {
+      const n = Number(piece);
+      if (Number.isFinite(n)) {
+        parts.push(n);
+      }
+    }
+  }
+  return parts;
+}
+
+export function classifyModelTier(modelId: string): ModelTier {
+  const s = shortModelId(modelId).toLowerCase();
+
+  // Tier 4 — flagship / heavy (check before broader family matches).
+  if (/\bopus\b|opus-|\bcarbon\b|carbon-/.test(s) || /claude-opus|gemini-4-carbon/.test(s)) {
+    return 4;
+  }
+
+  // Tier 1 — fast / economy.
+  if (
+    /\bhaiku\b|haiku-|luna|\bflash\b|flash-/.test(s) ||
+    /claude-haiku|gpt-.*luna|gemini-.*flash/.test(s)
+  ) {
+    return 1;
+  }
+
+  // Tier 3 — strong engineering (sonnet-5 / sol / neon / pro before tier-2 sonnet-4).
+  if (
+    /sonnet-5|sonnet5|\bsol\b|sol-|\bneon\b|neon-|\bpro\b|pro-/.test(s) ||
+    /claude-sonnet-5|gpt-.*sol|gemini-.*neon|gemini-.*pro/.test(s)
+  ) {
+    return 3;
+  }
+
+  // Tier 2 — workhorse.
+  if (
+    /\bgrok\b|grok-|\bterra\b|terra-|\bargon\b|argon-|gpt-5-5|claude-sonnet-4/.test(s) ||
+    /sonnet-4/.test(s)
+  ) {
+    return 2;
+  }
+
+  // Heuristic fallback by vendor naming when patterns miss.
+  if (/sonnet/.test(s)) {
+    return 3;
+  }
+  if (/gpt-6|gpt-5/.test(s)) {
+    return 3;
+  }
+  if (/gemini-4/.test(s)) {
+    return 3;
+  }
+
+  return 2;
+}
+
+export function classifyOneModel(modelId: string, label?: string): ClassifiedModel {
+  const id = modelId.trim();
+  const shortId = shortModelId(id);
+  const lower = shortId.toLowerCase();
+  return {
+    id,
+    shortId,
+    vendor: parseModelVendor(id),
+    tier: classifyModelTier(id),
+    isLongContext: /-500k\b/i.test(id),
+    isInternal: /^butler_/i.test(shortId) || /\/butler_/i.test(id),
+    version: parseModelVersion(id),
+    label: label || shortId,
+  };
+}
+
+export function classifyModelCatalog(
+  modelValues: string[],
+  labels?: Record<string, string>,
+): ClassifiedModel[] {
+  const out: ClassifiedModel[] = [];
+  const seen = new Set<string>();
+  for (const raw of modelValues) {
+    const id = String(raw || '').trim();
+    if (!id || seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    out.push(classifyOneModel(id, labels?.[id]));
+  }
+  return out;
+}
+
+/** Compare version tuples: positive if a is newer. */
+export function compareVersions(a: number[], b: number[]): number {
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (av !== bv) {
+      return av - bv;
+    }
+  }
+  return 0;
+}
+
+function isExcludedModel(model: ClassifiedModel, excluded: string[] | undefined): boolean {
+  if (!excluded?.length) {
+    return false;
+  }
+  for (const raw of excluded) {
+    const ex = String(raw || '').trim();
+    if (!ex) continue;
+    if (model.id === ex || model.shortId === ex) {
+      return true;
+    }
+    const exShort = shortModelId(ex);
+    if (model.shortId === exShort || model.id.endsWith(`/${exShort}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function filterCatalogForAuto(
+  catalog: ClassifiedModel[],
+  exclusions?: RouterExclusions,
+): ClassifiedModel[] {
+  const excludedVendors = new Set(
+    (exclusions?.excludedVendors ?? [])
+      .map((v) => String(v).trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const includeLong = Boolean(exclusions?.includeLongContext);
+  const includeInternal = Boolean(exclusions?.includeInternal);
+
+  return catalog.filter((m) => {
+    if (!includeInternal && m.isInternal) {
+      return false;
+    }
+    if (!includeLong && m.isLongContext) {
+      return false;
+    }
+    if (excludedVendors.has(m.vendor)) {
+      return false;
+    }
+    if (isExcludedModel(m, exclusions?.excludedModels)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+// ─── Task scoring ────────────────────────────────────────────────────────────
+
+const ESCALATION_KEYWORDS =
+  /\b(architect(?:ure|ing)?|migrat(?:e|ion)|concurren(?:cy|t)|deadlock|race\s*condition|security|vulnerabilit(?:y|ies)|root[- ]?cause|multi[- ]?file|refactor(?:ing)?|redesign|overhaul|investigate|debug(?:ging)?|production\s+outage)\b/i;
+
+const SIMPLE_KEYWORDS =
+  /\b(typo|rename|readme|explain|what\s+is|one[- ]?liner|format|comment|docstring|changelog)\b/i;
+
+const ARCH_KEYWORDS =
+  /\b(architect(?:ure|ing)?|system\s+design|design\s+doc|migration|scalability|multi[- ]?service)\b/i;
+
+const REFACTOR_KEYWORDS = /\b(refactor(?:ing)?|restructure|cleanup|dedupe|extract\s+module)\b/i;
+
+const DEBUG_KEYWORDS =
+  /\b(debug(?:ging)?|stack\s*trace|traceback|exception|segfault|root[- ]?cause|why\s+is|not\s+working|broken|regression)\b/i;
+
+const CODING_KEYWORDS =
+  /\b(implement|fix|add|write|create|build|code|function|class|component|test|patch|edit)\b/i;
+
+const QUICK_EDIT_KEYWORDS =
+  /\b(typo|rename|tweak|adjust|change\s+line|update\s+text|fix\s+string)\b/i;
+
+const CODE_BLOCK_RE = /```[\s\S]*?```|\b(?:function|class|const|let|var|import|export|def |async )\b/;
+
+function countCodeSignals(prompt: string): number {
+  let n = 0;
+  if (/```/.test(prompt)) n += 2;
+  if (CODE_BLOCK_RE.test(prompt)) n += 1;
+  if (
+    /\bat\s+\S+\s*\([^)]+\.(?:ts|js|tsx|jsx|py|go|rs):\d+/i.test(prompt) ||
+    /Traceback \(most recent call last\)/i.test(prompt)
+  ) {
+    n += 3;
+  }
+  if (/^\s*File ".*", line \d+/m.test(prompt)) n += 2;
+  return n;
+}
+
+export function scoreTaskSignals(input: {
+  promptText: string;
+  attachedFileCount: number;
+  hasImages: boolean;
+}): { complexity: Complexity; taskKind: TaskKind; score: number } {
+  const prompt = input.promptText || '';
+  const len = prompt.trim().length;
+  const files = Math.max(0, input.attachedFileCount | 0);
+  const codeSignals = countCodeSignals(prompt);
+
+  let score = 0;
+  if (len > 1200) score += 3;
+  else if (len > 400) score += 2;
+  else if (len > 120) score += 1;
+
+  score += Math.min(3, files);
+  score += codeSignals;
+  if (input.hasImages) score += 2;
+  if (ESCALATION_KEYWORDS.test(prompt)) score += 3;
+  if (ARCH_KEYWORDS.test(prompt)) score += 2;
+  if (DEBUG_KEYWORDS.test(prompt)) score += 2;
+  if (REFACTOR_KEYWORDS.test(prompt)) score += 2;
+  if (SIMPLE_KEYWORDS.test(prompt) && len < 200 && files <= 1) score -= 2;
+
+  let complexity: Complexity;
+  if (score <= 1) complexity = 'simple';
+  else if (score <= 4) complexity = 'standard';
+  else if (score <= 8) complexity = 'complex';
+  else complexity = 'heavy';
+
+  let taskKind: TaskKind = 'qa';
+  if (input.hasImages) {
+    taskKind = 'multimodal';
+  } else if (ARCH_KEYWORDS.test(prompt)) {
+    taskKind = 'architecture';
+  } else if (REFACTOR_KEYWORDS.test(prompt)) {
+    taskKind = 'refactor';
+  } else if (DEBUG_KEYWORDS.test(prompt) || codeSignals >= 3) {
+    taskKind = 'debug';
+  } else if (QUICK_EDIT_KEYWORDS.test(prompt) && len < 180) {
+    taskKind = 'quick-edit';
+  } else if (CODING_KEYWORDS.test(prompt) || files > 0 || codeSignals > 0) {
+    taskKind = 'coding';
+  } else {
+    taskKind = 'qa';
+  }
+
+  return { complexity, taskKind, score };
+}
+
+function targetForProfile(
+  profile: AutoProfileId,
+  complexity: Complexity,
+): { tier: ModelTier; effort: RouterEffort } {
+  const tables: Record<
+    AutoProfileId,
+    Record<Complexity, { tier: ModelTier; effort: RouterEffort }>
+  > = {
+    'auto:efficient': {
+      simple: { tier: 1, effort: 'low' },
+      standard: { tier: 1, effort: 'low' },
+      complex: { tier: 2, effort: 'medium' },
+      heavy: { tier: 3, effort: 'medium' },
+    },
+    'auto:regular': {
+      simple: { tier: 1, effort: 'low' },
+      standard: { tier: 2, effort: 'medium' },
+      complex: { tier: 3, effort: 'medium' },
+      heavy: { tier: 3, effort: 'high' },
+    },
+    'auto:max': {
+      simple: { tier: 2, effort: 'medium' },
+      standard: { tier: 3, effort: 'medium' },
+      complex: { tier: 3, effort: 'high' },
+      heavy: { tier: 4, effort: 'high' },
+    },
+  };
+  return tables[profile][complexity];
+}
+
+function vendorAffinityScore(model: ClassifiedModel, taskKind: TaskKind, hasImages: boolean): number {
+  let score = 0;
+  if (hasImages || taskKind === 'multimodal') {
+    if (model.vendor === 'google' || model.vendor === 'anthropic') score += 3;
+    if (model.vendor === 'openai') score += 1;
+  }
+  if (
+    taskKind === 'coding' ||
+    taskKind === 'refactor' ||
+    taskKind === 'architecture' ||
+    taskKind === 'debug'
+  ) {
+    if (model.vendor === 'anthropic') score += 2;
+    if (model.vendor === 'openai' && /\bsol\b/i.test(model.shortId)) score += 3;
+    if (model.vendor === 'openai') score += 1;
+    if (model.vendor === 'xai') score += 1;
+  }
+  if (taskKind === 'qa' || taskKind === 'quick-edit') {
+    if (model.tier === 1) score += 2;
+    if (model.vendor === 'openai' && /luna/i.test(model.shortId)) score += 1;
+    if (model.vendor === 'anthropic' && /haiku/i.test(model.shortId)) score += 1;
+    if (model.vendor === 'google' && /flash/i.test(model.shortId)) score += 1;
+  }
+  return score;
+}
+
+function pickBestInTier(
+  candidates: ClassifiedModel[],
+  taskKind: TaskKind,
+  hasImages: boolean,
+): ClassifiedModel | undefined {
+  if (!candidates.length) {
+    return undefined;
+  }
+  return [...candidates].sort((a, b) => {
+    const aff = vendorAffinityScore(b, taskKind, hasImages) - vendorAffinityScore(a, taskKind, hasImages);
+    if (aff !== 0) return aff;
+    const ver = compareVersions(b.version, a.version);
+    if (ver !== 0) return ver;
+    // Prefer shorter (non-500k already filtered) stable ids.
+    return a.id.localeCompare(b.id);
+  })[0];
+}
+
+function walkTiers(
+  profile: AutoProfileId,
+  targetTier: ModelTier,
+  byTier: Map<ModelTier, ClassifiedModel[]>,
+): ModelTier | undefined {
+  const present = ([1, 2, 3, 4] as ModelTier[]).filter((t) => (byTier.get(t)?.length ?? 0) > 0);
+  if (!present.length) {
+    return undefined;
+  }
+  if ((byTier.get(targetTier)?.length ?? 0) > 0) {
+    return targetTier;
+  }
+
+  const order: ModelTier[] = [];
+  if (profile === 'auto:efficient') {
+    for (let t = targetTier - 1; t >= 1; t--) order.push(t as ModelTier);
+    for (let t = targetTier + 1; t <= 4; t++) order.push(t as ModelTier);
+  } else if (profile === 'auto:max') {
+    for (let t = targetTier + 1; t <= 4; t++) order.push(t as ModelTier);
+    for (let t = targetTier - 1; t >= 1; t--) order.push(t as ModelTier);
+  } else {
+    // Closest first; on ties prefer downward (cheaper).
+    const dists = ([1, 2, 3, 4] as ModelTier[])
+      .map((t) => ({ t, d: Math.abs(t - targetTier), down: t <= targetTier ? 0 : 1 }))
+      .sort((a, b) => a.d - b.d || a.down - b.down || a.t - b.t);
+    for (const { t } of dists) {
+      if (t !== targetTier) order.push(t);
+    }
+  }
+
+  for (const t of order) {
+    if ((byTier.get(t)?.length ?? 0) > 0) {
+      return t;
+    }
+  }
+  return present[0];
+}
+
+function isStickyEligible(input: {
+  promptText: string;
+  turnIndex: number;
+  stickinessEnabled: boolean;
+  previous?: ClassifiedModel;
+  targetTier: ModelTier;
+  complexity: Complexity;
+}): boolean {
+  if (!input.stickinessEnabled || input.turnIndex <= 0 || !input.previous) {
+    return false;
+  }
+  const prompt = (input.promptText || '').trim();
+  if (prompt.length >= 120) {
+    return false;
+  }
+  if (ESCALATION_KEYWORDS.test(prompt)) {
+    return false;
+  }
+  // Escalate immediately when complexity jumps to complex/heavy above current model tier.
+  if (
+    (input.complexity === 'complex' || input.complexity === 'heavy') &&
+    input.previous.tier < input.targetTier
+  ) {
+    return false;
+  }
+  const delta = Math.abs(input.previous.tier - input.targetTier);
+  return delta <= 1;
+}
+
+/**
+ * Deterministic Auto routing for one turn.
+ * Never throws on empty catalog — returns fallbackModelId (possibly empty).
+ */
+export function routeTurn(input: RouteTurnInput): RouteTurnResult {
+  const profile = normalizeAutoProfile(input.profile) ?? 'auto:regular';
+  const { complexity, taskKind } = scoreTaskSignals({
+    promptText: input.promptText,
+    attachedFileCount: input.attachedFileCount,
+    hasImages: input.hasImages,
+  });
+  const { tier: targetTier, effort } = targetForProfile(profile, complexity);
+
+  const eligible = filterCatalogForAuto(input.catalog, input.exclusions);
+  const fallback = (input.fallbackModelId || '').trim();
+
+  if (!eligible.length) {
+    return {
+      resolvedModelId: fallback,
+      resolvedEffort: effort,
+      tier: 0,
+      complexity,
+      taskKind,
+      reason: fallback
+        ? `empty catalog after exclusions · fallback ${shortModelId(fallback)}`
+        : 'empty catalog after exclusions',
+      stickyReused: false,
+    };
+  }
+
+  const byTier = new Map<ModelTier, ClassifiedModel[]>();
+  for (const m of eligible) {
+    const list = byTier.get(m.tier) ?? [];
+    list.push(m);
+    byTier.set(m.tier, list);
+  }
+
+  const previous = input.previousRoutedModelId
+    ? eligible.find(
+        (m) =>
+          m.id === input.previousRoutedModelId ||
+          m.shortId === shortModelId(input.previousRoutedModelId!),
+      )
+    : undefined;
+
+  const stickinessEnabled = input.stickinessEnabled !== false;
+  if (
+    isStickyEligible({
+      promptText: input.promptText,
+      turnIndex: input.turnIndex,
+      stickinessEnabled,
+      previous,
+      targetTier,
+      complexity,
+    }) &&
+    previous
+  ) {
+    return {
+      resolvedModelId: previous.id,
+      resolvedEffort: effort,
+      tier: previous.tier,
+      complexity,
+      taskKind,
+      reason: `sticky follow-up · kept ${previous.label || previous.shortId} (tier ${previous.tier})`,
+      stickyReused: true,
+    };
+  }
+
+  const chosenTier = walkTiers(profile, targetTier, byTier) ?? targetTier;
+  const pool = byTier.get(chosenTier) ?? eligible;
+  const picked =
+    pickBestInTier(pool, taskKind, input.hasImages) ||
+    pickBestInTier(eligible, taskKind, input.hasImages);
+
+  if (!picked) {
+    return {
+      resolvedModelId: fallback,
+      resolvedEffort: effort,
+      tier: 0,
+      complexity,
+      taskKind,
+      reason: 'no eligible model',
+      stickyReused: false,
+    };
+  }
+
+  const tierNote =
+    chosenTier === targetTier
+      ? `tier ${chosenTier}`
+      : `tier ${chosenTier} (target ${targetTier} empty)`;
+
+  return {
+    resolvedModelId: picked.id,
+    resolvedEffort: effort,
+    tier: picked.tier,
+    complexity,
+    taskKind,
+    reason: `${autoProfileLabel(profile)} · ${complexity} ${taskKind} · ${tierNote} · ${picked.label || picked.shortId}`,
+    stickyReused: false,
+  };
+}
+
+/** Map router effort onto a ThinkingEffort the catalog understands. */
+export function routerEffortToThinking(effort: RouterEffort): ThinkingEffort {
+  return effort;
+}
+
+// ─── Router implementations ──────────────────────────────────────────────────
 
 export class PassthroughModelRouter implements ModelRouter {
   constructor(private readonly catalog: ModelCatalog) {}
 
   resolveBeforeTurn(req: TurnRouteRequest): TurnRouteDecision {
     const preferred = (req.manualModel ?? req.currentModel).trim();
-    const withoutVirtual = VIRTUAL_AUTO.has(preferred) ? undefined : preferred;
+    const withoutVirtual = isVirtualAutoModel(preferred) ? undefined : preferred;
     const model = this.catalog.resolveOrDefault(withoutVirtual);
 
     if (!model) {
@@ -52,4 +706,94 @@ export class PassthroughModelRouter implements ModelRouter {
       reason: this.catalog.validate(withoutVirtual) ? undefined : `Fell back to ${validated}`,
     };
   }
+}
+
+/**
+ * Catalog-driven Auto router. Non-Auto selections pass through unchanged.
+ * Auto selections resolve a concrete ACP model id without mutating the tab's Auto profile.
+ */
+export class CrossVendorModelRouter implements ModelRouter {
+  constructor(
+    private readonly catalog: ModelCatalog,
+    private readonly getConfig: () => RouterRuntimeConfig = () => ({}),
+  ) {}
+
+  resolveBeforeTurn(req: TurnRouteRequest): TurnRouteDecision {
+    const selection = (req.manualModel ?? req.currentModel).trim();
+    const profile = normalizeAutoProfile(selection);
+
+    if (!profile) {
+      return new PassthroughModelRouter(this.catalog).resolveBeforeTurn(req);
+    }
+
+    const cfg = this.getConfig();
+    const exclusions: RouterExclusions = {
+      ...cfg.exclusions,
+      ...req.exclusions,
+      excludedModels: req.exclusions?.excludedModels ?? cfg.exclusions?.excludedModels,
+      excludedVendors: req.exclusions?.excludedVendors ?? cfg.exclusions?.excludedVendors,
+      includeLongContext:
+        req.exclusions?.includeLongContext ?? cfg.exclusions?.includeLongContext,
+      includeInternal: req.exclusions?.includeInternal ?? cfg.exclusions?.includeInternal,
+    };
+
+    const classified = classifyModelCatalog(
+      this.catalog.models.map((m) => m.id),
+      Object.fromEntries(this.catalog.models.map((m) => [m.id, m.label])),
+    );
+
+    const hasImages =
+      req.hasImages ??
+      req.attachedFiles.some((f) => /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(f));
+
+    const routed = routeTurn({
+      profile,
+      promptText: req.prompt,
+      attachedFileCount: req.attachedFiles.length,
+      hasImages,
+      turnIndex: req.turnIndex ?? 0,
+      previousRoutedModelId: req.previousRoutedModelId,
+      catalog: classified,
+      exclusions,
+      fallbackModelId:
+        req.fallbackModelId ||
+        cfg.fallbackModelId ||
+        this.catalog.defaultModelId ||
+        this.catalog.models.find((m) => !/butler_|prism/i.test(m.id))?.id ||
+        this.catalog.models[0]?.id,
+      stickinessEnabled: req.stickinessEnabled ?? cfg.stickinessEnabled ?? true,
+    });
+
+    const model =
+      this.catalog.validate(routed.resolvedModelId) ||
+      this.catalog.resolveOrDefault(routed.resolvedModelId) ||
+      routed.resolvedModelId;
+
+    // Auto owns effort unless the tab already has a manual effort override (non-empty).
+    const manualEffort = (req.thinkingEffort ?? '').trim() as ThinkingEffort;
+    const thinking: ThinkingEffort = manualEffort
+      ? manualEffort
+      : routerEffortToThinking(routed.resolvedEffort);
+
+    return {
+      model: model || '',
+      thinking,
+      reason: routed.reason,
+      liveSwitchOnly: true,
+      autoProfile: profile,
+      profileLabel: autoProfileLabel(profile),
+      tier: routed.tier,
+      complexity: routed.complexity,
+      taskKind: routed.taskKind,
+      stickyReused: routed.stickyReused,
+    };
+  }
+}
+
+/** Detect image attachments from @-paths / file names. */
+export function detectHasImages(attachedFiles: string[], promptText = ''): boolean {
+  if (attachedFiles.some((f) => /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(f))) {
+    return true;
+  }
+  return /\b(screenshot|image|photo|png|jpe?g|webp)\b/i.test(promptText);
 }
