@@ -547,11 +547,18 @@ export function formatApprovalDisplay(input: ApprovalDisplayInput): ApprovalDisp
     detail: titleDetail || input.detail,
   };
   const structuredBody = pickBody(enriched) || titleDetail;
+  const isPathlessEditOrWrite =
+    !pathHint?.trim() &&
+    (verb === 'edit' ||
+      /^(edit|write)$/i.test(kind) ||
+      /^(edit|write|str_replace|write_file|apply_patch)$/i.test(toolName));
   const body =
     structuredBody ||
-    (toolName || parsedName
-      ? `Auggie requested permission for tool "${toolName || parsedName}" (no target path included by CLI)`
-      : formatFallbackApprovalBody(enriched));
+    (isPathlessEditOrWrite
+      ? 'Auggie CLI 1.2.3 did not include the target file path in this permission request'
+      : toolName || parsedName
+        ? `Auggie requested permission for tool "${toolName || parsedName}" (no target path included by CLI)`
+        : formatFallbackApprovalBody(enriched));
 
   if (canonicalHeadline) {
     return {

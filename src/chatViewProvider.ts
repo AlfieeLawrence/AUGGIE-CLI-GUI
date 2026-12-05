@@ -18,9 +18,9 @@ import {
 } from './augmentSettings';
 import {
   isExecuteToolMeta,
-  isGitIgnored,
   localSettingsRelPath,
   projectAugmentConfigRisk,
+  shouldWarnLocalSettingsNotGitignored,
 } from './mcpGuardrails';
 import {
   resolveDefaultEffort,
@@ -33,8 +33,13 @@ import { PassthroughModelRouter, type ModelRouter } from './modelRouter';
 import { formatApprovalDisplay } from './approvalDisplay';
 import type { PermissionPreset, ToolDecision } from './permissions';
 import { ThreadApprovalsRegistry } from './pendingApprovals';
+import {
+  OpenTabPrefsStore,
+  type OpenTabComposerPrefs,
+} from './openTabPrefs';
 import { resumeTargetForThread } from './sessionFiles';
 import { SessionService } from './sessionService';
+import { setActivePermissionModeGetter } from './sdkPermissionBridge';
 import type { TrackedChange } from './reviewTracker';
 import { sanitizeStepSummary, upsertStep, type StepSummary } from './stepSummary';
 import { TaskTerminalService } from './taskTerminal';
@@ -85,10 +90,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private router: ModelRouter;
   private activeSessionId?: string;
   private activeThreadId?: string;
+  /** Mirrors the active open tab's prefs (source of truth is openTabPrefs). */
   private activeModel = '';
   private activeEffort: ThinkingEffort = 'medium';
   private lastRouteReason?: string;
   private permissionPreset: PermissionPreset = 'assisted';
+  /** In-memory composer selections per open tab — deleted when the tab closes. */
+  private readonly openTabPrefs = new OpenTabPrefsStore();
   private contextPct?: number;
   private cost?: string;
   private ready = false;
@@ -112,6 +120,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
     this.transport.setTerminalService(this.terminals);
     this.readSettingsIntoState();
+    // Permission policy reads the running/active tab's mode without respawning ACP.
+    setActivePermissionModeGetter(() => this.permissionModeForPolicy());
   }
 
   private readSettingsIntoState(): void {
@@ -192,6 +202,88 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private closeTab(threadId: string): void {
     this.setOpenTabIds(this.getOpenTabIds().filter((id) => id !== threadId));
+    // Drop per-tab composer prefs so History reopen / new draft reseeds from defaults.
+    this.openTabPrefs.delete(threadId);
+  }
+
+  /** Fresh defaults from settings/catalog — used only when seeding a new/reopened tab. */
+  private computeFreshDefaultComposerPrefs(): OpenTabComposerPrefs {
+    this.applyDefaultsFromCatalog();
+    return {
+      model: this.activeModel || '',
+      effort: this.activeEffort,
+      permissionMode: this.readPermissionPreset(),
+    };
+  }
+
+  /** Mirror store → active* fields used by turn routing / postTurnState. */
+  private applyComposerPrefs(prefs: OpenTabComposerPrefs): void {
+    this.activeModel = prefs.model;
+    this.activeEffort = prefs.effort;
+    this.permissionPreset = prefs.permissionMode;
+  }
+
+  private syncActiveTabPrefsFromComposer(): void {
+    const id = this.activeThreadId;
+    if (!id) {
+      return;
+    }
+    if (!this.openTabPrefs.has(id)) {
+      this.openTabPrefs.set(id, {
+        model: this.activeModel,
+        effort: this.activeEffort,
+        permissionMode: this.permissionPreset,
+      });
+      return;
+    }
+    this.openTabPrefs.update(id, {
+      model: this.activeModel,
+      effort: this.activeEffort,
+      permissionMode: this.permissionPreset,
+    });
+  }
+
+  /**
+   * Activate composer prefs for a tab: restore existing open-tab map entry, or
+   * seed from ~/.augment defaults when the tab was closed / newly created.
+   */
+  private activateTabComposer(threadId: string, opts?: { forceDefaults?: boolean }): void {
+    if (opts?.forceDefaults) {
+      this.openTabPrefs.delete(threadId);
+    }
+    const prefs =
+      this.openTabPrefs.get(threadId) ??
+      this.openTabPrefs.set(threadId, this.computeFreshDefaultComposerPrefs());
+    this.applyComposerPrefs(prefs);
+    void this.transport.setPermissionPreset(prefs.permissionMode);
+  }
+
+  /** Running tab owns in-flight permission prompts when the UI is view-only elsewhere. */
+  private permissionModeForPolicy(): PermissionPreset {
+    const id = this.runningThreadId || this.activeThreadId;
+    if (id) {
+      const prefs = this.openTabPrefs.get(id);
+      if (prefs) {
+        return prefs.permissionMode;
+      }
+    }
+    return this.permissionPreset;
+  }
+
+  private pushComposerPrefsToWebview(): void {
+    this.post({
+      type: 'models:catalog',
+      models: this.catalog.models.map((m) => ({
+        id: m.id,
+        label: m.label,
+        provider: m.provider,
+        effortLevels: m.effortLevels,
+      })),
+      defaultModelId: this.activeModel || this.catalog.defaultModelId,
+      thinkingEffort: this.activeEffort,
+      permissionPreset: this.permissionPreset,
+      applyDefaults: true,
+    });
   }
 
   private get extensionUri(): vscode.Uri {
@@ -262,10 +354,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.approvalsByThread.threadIdsWithPending().length > 0;
     const { draft, created } = focusOrCreateDraft(this.draftThread, () => createDraftThread());
     this.draftThread = draft;
+    // Persist outgoing tab composer before switching to the draft.
+    this.syncActiveTabPrefsFromComposer();
     this.activeThreadId = draft.id;
     this.ensureTabOpen(draft.id);
     if (created) {
       this.reviewByThread.set(draft.id, new Map());
+      // New draft always seeds from current Settings defaults.
+      this.activateTabComposer(draft.id, { forceDefaults: true });
+    } else {
+      this.activateTabComposer(draft.id);
     }
     this.review?.setActiveThreadId(draft.id);
     this.review?.importSnapshots(this.reviewByThread.get(draft.id) ?? new Map());
@@ -292,10 +390,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       2500,
     );
 
-    // New / focused draft tab always adopts Settings default model + effort.
+    // Push this draft's composer prefs (defaults when newly created).
     try {
       await this.ensureStarted();
-      await this.refreshModels({ applyDefaults: true });
+      await this.refreshModels({ applyDefaults: false });
+      this.pushComposerPrefsToWebview();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.post({
@@ -343,6 +442,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   dispose(): void {
+    setActivePermissionModeGetter(undefined);
+    this.openTabPrefs.clear();
     this.approvalsByThread.clearAll();
     this.transport.cancelAllPendingPermissions();
     void this.transport.dispose();
@@ -661,13 +762,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.refreshModels();
     }
 
+    // Prefer the active tab's stored prefs; webview payload can refine for this send.
+    if (msg.manualModel?.trim() && !isVirtualAutoModel(msg.manualModel)) {
+      this.activeModel = msg.manualModel.trim();
+    }
     const effort = (msg.thinkingEffort ?? this.activeEffort ?? this.readConfiguredEffort()) as ThinkingEffort;
+    this.activeEffort = effort;
+    this.syncActiveTabPrefsFromComposer();
 
     const decision = this.router.resolveBeforeTurn({
       prompt: msg.text,
       attachedFiles: msg.attachedFiles,
       currentModel: this.activeModel,
-      manualModel: msg.manualModel,
+      manualModel: msg.manualModel || this.activeModel,
       thinkingEffort: effort,
       contextPercent: this.contextPct ?? 0,
     });
@@ -684,28 +791,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
-    if (decision.model && (decision.model !== this.activeModel || decision.thinking !== this.activeEffort)) {
-      const switchResult = await this.transport.setModelBeforeTurn(
-        decision.model,
-        decision.thinking || undefined,
-        { allowRespawn: !decision.liveSwitchOnly },
-      );
-      if (switchResult.switched || !decision.liveSwitchOnly) {
-        this.activeModel = decision.model;
-        if (decision.thinking != null) {
-          this.activeEffort = decision.thinking;
-        }
-      }
-      if (switchResult.respawned) {
-        // onContextBreak already fires Fresh context + divider from transport.
-        acpLog.warn('model switch used ACP respawn', switchResult);
-      }
-    } else if (decision.model) {
-      this.activeModel = decision.model;
-      if (decision.thinking != null) {
-        this.activeEffort = decision.thinking;
-      }
+    // Before session/prompt: apply this tab's model/effort via set_config_option.
+    const switchResult = await this.transport.setModelBeforeTurn(
+      decision.model,
+      decision.thinking || undefined,
+      { allowRespawn: !decision.liveSwitchOnly },
+    );
+    this.activeModel = decision.model;
+    if (decision.thinking != null) {
+      this.activeEffort = decision.thinking;
     }
+    if (switchResult.respawned) {
+      acpLog.warn('model switch used ACP respawn', switchResult);
+    }
+    this.syncActiveTabPrefsFromComposer();
+    await this.transport.setPermissionPreset(this.permissionPreset);
 
     this.lastRouteReason = decision.reason;
     const turnId = `turn-${Date.now()}`;
@@ -805,6 +905,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private async handleConfigSet(
     msg: Extract<WebviewToHostMessage, { type: 'config:set' }>,
   ): Promise<void> {
+    // Per-open-tab composer updates — never write global defaults or respawn ACP.
+    if (msg.manualModel != null && String(msg.manualModel).trim()) {
+      const model = String(msg.manualModel).trim();
+      if (!isVirtualAutoModel(model)) {
+        this.activeModel = model;
+      }
+    }
+    if (msg.thinkingEffort != null) {
+      this.activeEffort = msg.thinkingEffort as ThinkingEffort;
+    }
     if (msg.permissionPreset) {
       const next: PermissionPreset =
         msg.permissionPreset === 'strict'
@@ -813,25 +923,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             ? 'autopilot'
             : 'assisted';
       this.permissionPreset = next;
-      await vscode.workspace
-        .getConfiguration('auggieChat')
-        .update('permissionPreset', next, vscode.ConfigurationTarget.Global);
-      // Permission flags are CLI argv — require an ACP respawn to take effect.
-      if (this.ready) {
-        try {
-          await this.transport.setPermissionPreset(next);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.post({
-            type: 'error:banner',
-            message: `Permission preset saved, but ACP reload failed: ${message}`,
-            recoverable: true,
-          });
-        }
-      }
-      await this.refreshModels();
-      this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
+      // In-process only — warm ACP argv stays ask-user for edit/write/bash.
+      await this.transport.setPermissionPreset(next);
     }
+    this.syncActiveTabPrefsFromComposer();
+    this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
   }
 
   private async handleToolApprove(
@@ -876,11 +972,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (already) {
       return;
     }
-    const rel = localSettingsRelPath();
-    const ignored = await isGitIgnored(workspaceRoot, rel);
-    if (ignored) {
+    // Non-git folders never warn; git repos warn only when the file is not ignored.
+    if (!(await shouldWarnLocalSettingsNotGitignored(workspaceRoot))) {
       return;
     }
+    const rel = localSettingsRelPath();
     await this.context.workspaceState.update(LOCAL_GITIGNORE_WARN_KEY, true);
     this.post({
       type: 'error:banner',
@@ -1032,8 +1128,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     this.freshContext = false;
     if (thread) {
+      // Save outgoing tab prefs, then restore or re-seed the incoming tab.
+      this.syncActiveTabPrefsFromComposer();
       this.activeThreadId = thread.id;
       this.ensureTabOpen(thread.id);
+      // Closed → History reopen: no map entry → seed defaults. Still-open: restore.
+      this.activateTabComposer(thread.id);
       if (!viewOnly) {
         this.currentTurnSteps.clear();
       }
@@ -1046,6 +1146,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         thread: this.toThreadSummary(thread),
         freshContext: false,
       });
+      this.pushComposerPrefsToWebview();
       this.pushThreads();
       this.pushReviewForActiveThread();
       this.syncApprovalsForActiveThread();
@@ -1596,23 +1697,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       }
       case 'setPermissionPreset': {
+        // Settings default only — do not mutate open tabs or respawn ACP.
         const raw = String(msg.value ?? 'assisted').toLowerCase();
         const next: PermissionPreset =
           raw === 'strict' ? 'strict' : raw === 'autopilot' ? 'autopilot' : 'assisted';
-        this.permissionPreset = next;
         await vscode.workspace
           .getConfiguration('auggieChat')
           .update('permissionPreset', next, vscode.ConfigurationTarget.Global);
-        try {
-          await this.transport.setPermissionPreset(next);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.post({
-            type: 'error:banner',
-            message: `Permission preset saved, but ACP reload failed: ${message}`,
-            recoverable: true,
-          });
-        }
         break;
       }
       case 'setCompaction':

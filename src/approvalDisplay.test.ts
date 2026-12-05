@@ -144,6 +144,19 @@ test('Auggie 1.2.x title Tool "read" requires approval parses to Read file (neve
   assert.ok(!/unknown/i.test(display.headline));
 });
 
+test('pathless edit/write in Strict notes CLI omitted the target path', () => {
+  const display = formatApprovalDisplay({
+    title: '⚠️ Tool "edit" requires approval:\n\nAllow?',
+    kind: 'edit',
+    toolName: 'edit',
+  });
+  assert.match(display.headline, /edit/i);
+  assert.equal(
+    display.body,
+    'Auggie CLI 1.2.3 did not include the target file path in this permission request',
+  );
+});
+
 test('extracts command/path text between requires approval: and Allow?', () => {
   assert.equal(
     extractDetailFromApprovalTitle(

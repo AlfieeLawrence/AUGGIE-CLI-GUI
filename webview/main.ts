@@ -280,6 +280,11 @@ modelSelect.setAttribute('aria-label', 'Model');
 modelSelect.addEventListener('change', () => {
   state.manualModel = modelSelect.value;
   renderEffortOptions();
+  post({
+    type: 'config:set',
+    manualModel: state.manualModel,
+    thinkingEffort: state.thinkingEffort,
+  });
 });
 const effortDot = el('span', 'model-effort-dot', '·');
 const effortSelect = el('select', 'pill-select effort-select') as HTMLSelectElement;
@@ -287,13 +292,18 @@ effortSelect.setAttribute('aria-label', 'Thinking effort');
 effortSelect.title = 'Thinking effort';
 effortSelect.addEventListener('change', () => {
   state.thinkingEffort = effortSelect.value as ThinkingEffort;
+  post({
+    type: 'config:set',
+    manualModel: state.manualModel || modelSelect.value,
+    thinkingEffort: state.thinkingEffort,
+  });
 });
 modelEffort.append(modelSelect, effortDot, effortSelect);
 
 const permSelect = el('select', 'pill-select perm-select') as HTMLSelectElement;
 permSelect.setAttribute('aria-label', 'Permission preset');
 permSelect.title =
-  'Assisted: Auggie allows workspace file ops; asks on bash & MCP (clear prompt if Auggie still asks). Strict also asks on edit & write. Autopilot auto-answers ACP asks. Hard deny rules in Augment settings always apply.';
+  'Per-tab mode (instant). Assisted: auto-allows workspace file ops (incl. pathless edit); asks on bash & MCP. Strict also asks on edit & write. Autopilot auto-answers ACP asks. Hard deny rules in Augment settings always apply.';
 permSelect.innerHTML = `<option value="assisted">Assisted</option><option value="strict">Strict</option><option value="autopilot">Autopilot</option>`;
 permSelect.value = state.permissionPreset;
 permSelect.addEventListener('change', () => {

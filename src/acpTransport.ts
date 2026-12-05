@@ -13,6 +13,7 @@ import {
 } from './configOptions';
 import {
   createAuggieWithPermissionHandler,
+  getActivePermissionMode,
   getLastBootstrapMode,
   getLastSessionConfigOptions,
   resumeSessionOnClient,
@@ -327,18 +328,18 @@ export class AcpTransport {
     this.sessionAllowedTools.clear();
   }
 
-  /** Apply CLI-native --permission preset and respawn ACP so argv takes effect. */
+  /**
+   * Record the active tab's permission preset for in-process policy.
+   * Warm ACP is always spawned with edit/write/bash ask-user argv — switching
+   * Assisted/Strict/Autopilot must NOT respawn auggie --acp.
+   */
   async setPermissionPreset(preset: PermissionPreset): Promise<void> {
-    await this.enqueueLifecycle(async () => {
-      if (!this.options) {
-        throw new Error('ACP transport has not been started.');
-      }
+    if (this.options) {
       this.options = {
         ...this.options,
         permissionPreset: preset,
       };
-      await this.respawnUnlocked({ reason: 'permissionPreset' });
-    });
+    }
   }
 
   /**
@@ -1053,12 +1054,16 @@ export class AcpTransport {
       stepKind,
     } = built;
 
+    // Prefer the active open-tab permissionMode from sdkPermissionBridge.
+    const liveMode = getActivePermissionMode();
     const preset: PermissionPreset =
-      this.options?.permissionPreset === 'strict'
-        ? 'strict'
-        : this.options?.permissionPreset === 'autopilot'
-          ? 'autopilot'
-          : 'assisted';
+      liveMode === 'strict' || liveMode === 'autopilot' || liveMode === 'assisted'
+        ? liveMode
+        : this.options?.permissionPreset === 'strict'
+          ? 'strict'
+          : this.options?.permissionPreset === 'autopilot'
+            ? 'autopilot'
+            : 'assisted';
 
     const workspaceAllowed = this.options?.workspaceRoot
       ? workspaceAllowedToolSet(listLocalToolPermissions(this.options.workspaceRoot))

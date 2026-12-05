@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import * as path from 'path';
 import test from 'node:test';
 import {
+  isAssistedAutoAllowPath,
   isAssistedFileOp,
   isMcpTool,
   isSafeWorkspaceToolPath,
@@ -13,30 +14,19 @@ import {
 
 const WS = path.resolve('/workspace/proj');
 
-test('permissionCliArgs Assisted lets Auggie allow workspace file ops; asks on bash/MCP', () => {
-  const args = permissionCliArgs('assisted');
-  assert.ok(args.includes('read:allow'));
-  assert.ok(args.includes('edit:allow'));
-  assert.ok(args.includes('write:allow'));
-  assert.ok(args.includes('grep:allow'));
-  assert.ok(args.includes('find:allow'));
-  assert.ok(args.includes('ls:allow'));
-  assert.ok(args.includes('bash:ask-user'));
-  assert.ok(args.includes('execute-tool:ask-user'));
-  assert.ok(!args.includes('read:ask-user'));
-});
-
-test('permissionCliArgs Strict asks on edit/write', () => {
-  const args = permissionCliArgs('strict');
-  assert.ok(args.includes('edit:ask-user'));
-  assert.ok(args.includes('write:ask-user'));
-  assert.ok(args.includes('bash:ask-user'));
-});
-
-test('permissionCliArgs Autopilot still asks at CLI for bash (ACP auto-answers)', () => {
-  const args = permissionCliArgs('autopilot');
-  assert.ok(args.includes('bash:ask-user'));
-  assert.ok(args.includes('edit:allow'));
+test('permissionCliArgs warm ACP always asks edit/write/bash; allows read-only tools', () => {
+  for (const preset of ['assisted', 'strict', 'autopilot'] as const) {
+    const args = permissionCliArgs(preset);
+    assert.ok(args.includes('edit:ask-user'), preset);
+    assert.ok(args.includes('write:ask-user'), preset);
+    assert.ok(args.includes('bash:ask-user'), preset);
+    assert.ok(args.includes('execute-tool:ask-user'), preset);
+    assert.ok(args.includes('read:allow'), preset);
+    assert.ok(args.includes('grep:allow'), preset);
+    assert.ok(args.includes('find:allow'), preset);
+    assert.ok(args.includes('ls:allow'), preset);
+    assert.ok(!args.includes('edit:allow'), preset);
+  }
 });
 
 test('isSafeWorkspaceToolPath rejects outside workspace and .augment/', () => {
@@ -87,13 +77,66 @@ test('Assisted auto-allows only safe in-workspace file ops', () => {
     }),
     undefined,
   );
+  // Pathless edit (Auggie CLI 1.2.3) → auto-approve in Assisted.
   assert.equal(
     shouldAutoAllowPermission({
       preset: 'assisted',
       kind: 'edit',
-      toolName: 'str_replace',
+      toolName: 'edit',
+      title: 'Tool "edit" requires approval',
+      workspaceRoot: WS,
+      sessionAllowed: new Set(),
+    }),
+    'allow_once',
+  );
+  assert.equal(isAssistedAutoAllowPath(undefined, WS), true);
+  assert.equal(isAssistedAutoAllowPath('.augment/settings.json', WS), false);
+  assert.equal(isAssistedAutoAllowPath('/tmp/outside.ts', WS), false);
+});
+
+test('Assisted prompts on explicit .augment/ / outside paths and bash; Strict prompts on edit', () => {
+  assert.equal(
+    shouldAutoAllowPermission({
+      preset: 'assisted',
+      kind: 'edit',
+      toolName: 'edit',
       title: 'Edit',
-      // Missing path → prompt
+      filePath: '.augment/rules.md',
+      workspaceRoot: WS,
+      sessionAllowed: new Set(),
+    }),
+    undefined,
+  );
+  assert.equal(
+    shouldAutoAllowPermission({
+      preset: 'assisted',
+      kind: 'edit',
+      toolName: 'edit',
+      title: 'Edit',
+      filePath: '../outside.ts',
+      workspaceRoot: WS,
+      sessionAllowed: new Set(),
+    }),
+    undefined,
+  );
+  assert.equal(
+    shouldAutoAllowPermission({
+      preset: 'assisted',
+      kind: 'execute',
+      toolName: 'bash',
+      title: 'Run',
+      workspaceRoot: WS,
+      sessionAllowed: new Set(),
+    }),
+    undefined,
+  );
+  assert.equal(
+    shouldAutoAllowPermission({
+      preset: 'strict',
+      kind: 'edit',
+      toolName: 'edit',
+      title: 'Edit',
+      // Pathless still prompts in Strict
       workspaceRoot: WS,
       sessionAllowed: new Set(),
     }),

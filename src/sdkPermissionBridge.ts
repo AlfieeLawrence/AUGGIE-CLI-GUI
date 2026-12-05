@@ -2,7 +2,29 @@ import { PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
 import type { Auggie } from '@augmentcode/auggie-sdk';
 import { acpLog } from './acpLog';
 import type { SessionConfigOption } from './configOptions';
+import type { PermissionPreset } from './permissions';
 import type { TaskTerminalService } from './taskTerminal';
+
+/** Active open-tab permission mode — set by ChatViewProvider (running tab wins). */
+let activePermissionModeGetter: (() => PermissionPreset) | undefined;
+
+/** Register the getter used for Assisted/Strict/Autopilot without respawning ACP. */
+export function setActivePermissionModeGetter(getter: (() => PermissionPreset) | undefined): void {
+  activePermissionModeGetter = getter;
+}
+
+/** Read the active tab's permissionMode directly (defaults to assisted). */
+export function getActivePermissionMode(): PermissionPreset {
+  try {
+    const mode = activePermissionModeGetter?.();
+    if (mode === 'strict' || mode === 'autopilot' || mode === 'assisted') {
+      return mode;
+    }
+  } catch {
+    // ignore
+  }
+  return 'assisted';
+}
 
 export interface PermissionOption {
   optionId: string;
@@ -136,8 +158,8 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
     const capturedHandler = handlerForNextClient;
     const terminals = terminalServiceForNextClient;
     if (capturedHandler) {
-      // Assisted/Strict/Autopilot policy (path-gated file ops, MCP ask-user) is enforced
-      // inside AcpTransport.handlePermissionRequest → permissions.shouldAutoAllowPermission.
+      // Assisted/Strict/Autopilot come from getActivePermissionMode() (per open tab).
+      // Path-gated file ops / MCP ask-user are enforced in AcpTransport → shouldAutoAllowPermission.
       client.requestPermission = capturedHandler;
     }
     if (terminals) {

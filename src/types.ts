@@ -191,6 +191,8 @@ export type WebviewToHostMessage =
   | {
       type: 'config:set';
       permissionPreset?: PermissionPreset;
+      manualModel?: string;
+      thinkingEffort?: ThinkingEffort;
     };
 
 // ─── Host → Webview ──────────────────────────────────────────────────────────

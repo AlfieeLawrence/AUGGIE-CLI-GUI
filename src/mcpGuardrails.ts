@@ -147,6 +147,25 @@ export function formatToolArgsPreview(rawInput: unknown, maxChars = 2000): strin
   }
 }
 
+/** `git rev-parse --is-inside-work-tree` — false for non-git folders. */
+export function isInsideGitWorkTree(cwd: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = spawn('git', ['rev-parse', '--is-inside-work-tree'], {
+      cwd,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    let out = '';
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      out += String(chunk);
+    });
+    child.on('close', (code) => {
+      resolve(code === 0 && out.trim().toLowerCase() === 'true');
+    });
+    child.on('error', () => resolve(false));
+  });
+}
+
 /** `git check-ignore` — true when path is ignored. */
 export function isGitIgnored(cwd: string, relOrAbsPath: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -158,6 +177,25 @@ export function isGitIgnored(cwd: string, relOrAbsPath: string): Promise<boolean
     child.on('close', (code) => resolve(code === 0));
     child.on('error', () => resolve(false));
   });
+}
+
+/**
+ * Whether to show the `.augment/settings.local.json is not gitignored` warning.
+ * Suppress outside git work trees; in git repos warn when the file is not ignored.
+ */
+export async function shouldWarnLocalSettingsNotGitignored(
+  workspaceRoot: string,
+  deps?: {
+    isInsideGit?: (cwd: string) => Promise<boolean>;
+    isIgnored?: (cwd: string, rel: string) => Promise<boolean>;
+  },
+): Promise<boolean> {
+  const insideGit = deps?.isInsideGit ?? isInsideGitWorkTree;
+  const ignored = deps?.isIgnored ?? isGitIgnored;
+  if (!(await insideGit(workspaceRoot))) {
+    return false;
+  }
+  return !(await ignored(workspaceRoot, localSettingsRelPath()));
 }
 
 export function localSettingsRelPath(): string {

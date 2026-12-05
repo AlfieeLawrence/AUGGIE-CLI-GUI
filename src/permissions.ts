@@ -23,46 +23,46 @@ const ASSISTED_FILE_TOOL_NAMES = new Set([
   'list-dir',
 ]);
 
-/** Native CLI `--permission` argv for a preset (never prompt-stuffed). */
-export function permissionCliArgs(preset: PermissionPreset): string[] {
+/**
+ * Warm ACP `--permission` argv — identical for every preset.
+ * Assisted / Strict / Autopilot switch instantly per open tab in-process
+ * (`shouldAutoAllowPermission` + active-tab permissionMode). Hard deny rules in
+ * Augment settings remain enforced upstream by Auggie.
+ *
+ * `preset` is accepted for call-site compatibility but does not change argv.
+ */
+export function permissionCliArgs(_preset?: PermissionPreset): string[] {
   const args: string[] = [];
   const push = (rule: string) => {
     args.push('--permission', rule);
   };
-
-  if (preset === 'autopilot') {
-    // Still surface ACP requests (auto-answered in-process). Native deny rules still apply.
-    push('bash:ask-user');
-    push('execute-tool:ask-user');
-    push('read:allow');
-    push('edit:allow');
-    push('write:allow');
-    push('grep:allow');
-    push('find:allow');
-    push('ls:allow');
-    return args;
-  }
-
-  if (preset === 'strict') {
-    push('bash:ask-user');
-    push('execute-tool:ask-user');
-    push('edit:ask-user');
-    push('write:ask-user');
-    return args;
-  }
-
-  // Assisted: let Auggie 1.x natively allow safe workspace file ops; still ask on bash/MCP.
-  // When Auggie still raises ACP request_permission (e.g. outside workspace / unknown path),
-  // the host shows a clear card and must NOT auto-approve without a safe path.
+  // Mutating file ops ask at CLI so Assisted can path-gate (incl. pathless 1.2.3).
+  push('edit:ask-user');
+  push('write:ask-user');
   push('bash:ask-user');
   push('execute-tool:ask-user');
+  // Read-only workspace tools stay allowed natively.
   push('read:allow');
-  push('edit:allow');
-  push('write:allow');
   push('grep:allow');
   push('find:allow');
   push('ls:allow');
   return args;
+}
+
+/**
+ * Assisted path policy for file ops:
+ * - Path omitted by Auggie CLI 1.2.3 → treat as safe (auto-approve)
+ * - Path present inside workspace (not `.augment/`) → safe
+ * - Path present under `.augment/` or outside workspace → unsafe (prompt)
+ */
+export function isAssistedAutoAllowPath(
+  filePath: string | undefined,
+  workspaceRoot: string | undefined,
+): boolean {
+  if (!filePath?.trim()) {
+    return true;
+  }
+  return isSafeWorkspaceToolPath(filePath, workspaceRoot);
 }
 
 export function isBashOrShellTool(kind: string, toolName: string, title: string): boolean {
@@ -163,7 +163,8 @@ export function isSafeWorkspaceToolPath(
 /**
  * Decide whether Assisted/Autopilot should auto-allow without showing a card.
  * - Autopilot: allow_once (native deny still enforced by Auggie before ACP asks)
- * - Assisted: ONLY closed file-ops with a safe in-workspace path (never `.augment/`, never outside)
+ * - Assisted: closed file-ops when path is safe OR omitted by CLI 1.2.3
+ *   (still prompt for explicit `.augment/` / outside-workspace paths; bash/MCP always ask)
  * - Strict: never auto (except in-memory session allow set)
  * - MCP / execute-tool / unrecognized: never auto in Assisted or Strict
  */
@@ -204,8 +205,8 @@ export function shouldAutoAllowPermission(input: {
     // Unrecognized tool → ask-user
     return undefined;
   }
-  if (!isSafeWorkspaceToolPath(input.filePath, input.workspaceRoot)) {
-    // Outside workspace, under .augment/, or missing path → always prompt
+  // Path omitted by CLI → auto-approve; explicit .augment/ / outside → prompt.
+  if (!isAssistedAutoAllowPath(input.filePath, input.workspaceRoot)) {
     return undefined;
   }
   return 'allow_once';
