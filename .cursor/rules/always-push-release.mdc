@@ -1,0 +1,15 @@
+---
+description: After every versioned build/package, commit, push, and publish a GitHub release as AlfieeLawrence
+alwaysApply: true
+---
+
+# Always push the release after a build
+
+When a version bump is packaged (`npm run package` / a new `.vsix`):
+
+1. Commit the ship changes on `main` (message style: `Ship vX.Y.Z: …`).
+2. Push to `origin` as **AlfieeLawrence** (`https://github.com/AlfieeLawrence/AUGGIE-CLI-GUI.git`).
+3. Create/update tag `vX.Y.Z` and push it.
+4. Publish a GitHub Release with the VSIX attached (`gh release create … auggie-local-chat-X.Y.Z.vsix`).
+
+Do this automatically after a successful package — do not wait for a separate “push the release” ask.
