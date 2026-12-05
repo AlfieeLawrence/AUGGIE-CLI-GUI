@@ -44,7 +44,6 @@ import {
 import { resumeTargetForThread } from './sessionFiles';
 import { SessionService } from './sessionService';
 import { setActivePermissionModeGetter } from './sdkPermissionBridge';
-import type { TrackedChange } from './reviewTracker';
 import { sanitizeStepSummary, upsertStep, type StepSummary } from './stepSummary';
 import { TaskTerminalService } from './taskTerminal';
 import {
@@ -61,7 +60,18 @@ import type {
   ToolPermissionView,
   WebviewToHostMessage,
 } from './types';
-import { normalizeRel } from './reviewTracker';
+import {
+  StaleHunkError,
+  applyKeepHunkToBefore,
+  applyKeepSelectedLinesToBefore,
+  applyUndoHunkToAfter,
+  applyUndoSelectedLinesToAfter,
+  assertHunkFresh,
+  computeDiffHunks,
+  findHunkAtModifiedLine,
+  type DiffHunk,
+} from './diffHunks';
+import { normalizeRel, toWorkspaceRel, type TrackedChange } from './reviewTracker';
 import { WorkspaceReview } from './workspaceReview';
 
 function normalizeReviewRel(uriPath: string): string {
@@ -513,6 +523,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.openTabPrefs.clear();
     this.approvalsByThread.clearAll();
     this.transport.cancelAllPendingPermissions();
+    for (const timer of this.reviewLiveSyncTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.reviewLiveSyncTimers.clear();
+    this._onReviewFilesChanged.dispose();
     void this.transport.dispose();
     this.terminals.dispose();
     this.review?.dispose();
@@ -549,7 +564,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return stamped;
   }
 
-  private workspaceRoot(): string | undefined {
+  workspaceRoot(): string | undefined {
     return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   }
 
@@ -1445,44 +1460,171 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!this.review) {
       return;
     }
-    this.review.setActiveThreadId(this.activeThreadId);
-    if (op === 'keep') {
-      await this.review.keep(paths);
-      if (paths?.[0]) {
-        await this.closeReviewDiffIfActive(paths[0]);
-      }
-    } else if (op === 'undo') {
-      await this.review.undo(paths);
-      if (paths?.[0]) {
-        await this.closeReviewDiffIfActive(paths[0]);
-      }
-    } else if (op === 'diff' && paths?.[0]) {
+    if (op === 'diff' && paths?.[0]) {
+      this.review.setActiveThreadId(this.activeThreadId);
       await this.review.openDiff(paths[0], this.activeThreadId);
-    }
-  }
-
-  /** Keep/Undo from the Diff Editor title menu for the file currently under review. */
-  async resolveActiveReviewDiff(op: 'keep' | 'undo'): Promise<void> {
-    const rel = await this.readReviewDiffPathContext();
-    if (!rel) {
+      await this.refreshPendingReviewContext();
       return;
     }
-    await this.handleReview(op, [rel]);
+    if ((op === 'keep' || op === 'undo') && paths?.[0]) {
+      await this.applyReviewFileAction(op, paths[0], this.activeThreadId);
+      return;
+    }
+    if (op === 'keep' || op === 'undo') {
+      this.review.setActiveThreadId(this.activeThreadId);
+      if (op === 'keep') {
+        await this.review.keep(paths);
+      } else {
+        await this.review.undo(paths);
+      }
+      this.persistActiveReview();
+      this.pushReviewForActiveThread();
+      await this.refreshPendingReviewContext();
+    }
   }
 
-  private async readReviewDiffPathContext(): Promise<string | undefined> {
-    try {
-      // Context key set when openDiff runs; also infer from visible auggie-before editors.
-      const fromEditor = vscode.window.visibleTextEditors.find(
-        (e) => e.document.uri.scheme === 'auggie-before',
+  /**
+   * Keep/Undo File from the Diff Editor title menu — resolve (threadId, filePath)
+   * from the active diff tab, update that thread's pending map, close the diff,
+   * and emit review:files immediately.
+   */
+  async resolveActiveReviewDiff(op: 'keep' | 'undo'): Promise<void> {
+    const target = this.resolveReviewDiffTarget();
+    if (!target) {
+      void vscode.window.showWarningMessage(
+        'Auggie: could not resolve the active review diff file.',
       );
-      if (fromEditor) {
-        return normalizeReviewRel(fromEditor.document.uri.path);
+      return;
+    }
+    await this.applyReviewFileAction(op, target.relPath, target.threadId);
+  }
+
+  /** Resolve (threadId, filePath) from the active/visible auggie-before diff tab. */
+  resolveReviewDiffTarget(): { relPath: string; threadId?: string } | undefined {
+    const activeTab = vscode.window.tabGroups.activeTabGroup.activeTab;
+    const fromTab = this.parseDiffTabInput(activeTab?.input);
+    if (fromTab) {
+      return fromTab;
+    }
+    for (const group of vscode.window.tabGroups.all) {
+      for (const tab of group.tabs) {
+        const parsed = this.parseDiffTabInput(tab.input);
+        if (parsed) {
+          return parsed;
+        }
       }
-    } catch {
-      // ignore
+    }
+    const beforeEditor = vscode.window.visibleTextEditors.find(
+      (e) => e.document.uri.scheme === 'auggie-before',
+    );
+    if (beforeEditor) {
+      return this.parseBeforeUri(beforeEditor.document.uri);
+    }
+    const fileEditor = vscode.window.activeTextEditor;
+    if (fileEditor?.document.uri.scheme === 'file') {
+      const root = this.workspaceRoot();
+      const rel = root
+        ? toWorkspaceRel(root, fileEditor.document.uri.fsPath)
+        : undefined;
+      if (rel) {
+        const owner = this.findPendingOwner(rel);
+        if (owner) {
+          return { relPath: rel, threadId: owner.threadId };
+        }
+      }
     }
     return undefined;
+  }
+
+  private parseDiffTabInput(
+    input: unknown,
+  ): { relPath: string; threadId?: string } | undefined {
+    if (!input || typeof input !== 'object') {
+      return undefined;
+    }
+    const diff = input as { original?: vscode.Uri; modified?: vscode.Uri };
+    if (diff.original?.scheme === 'auggie-before') {
+      return this.parseBeforeUri(diff.original);
+    }
+    if (diff.modified?.scheme === 'file') {
+      const root = this.workspaceRoot();
+      const rel = root ? toWorkspaceRel(root, diff.modified.fsPath) : undefined;
+      if (!rel) {
+        return undefined;
+      }
+      const owner = this.findPendingOwner(rel);
+      return { relPath: rel, threadId: owner?.threadId };
+    }
+    return undefined;
+  }
+
+  private parseBeforeUri(uri: vscode.Uri): { relPath: string; threadId?: string } {
+    const relPath = normalizeReviewRel(uri.path);
+    let threadId: string | undefined;
+    try {
+      threadId = new URLSearchParams(uri.query).get('thread') || undefined;
+    } catch {
+      threadId = undefined;
+    }
+    return { relPath, threadId };
+  }
+
+  private findPendingOwner(
+    relPath: string,
+  ): { threadId: string; change: TrackedChange } | undefined {
+    const key = normalizeRel(relPath);
+    if (this.activeThreadId) {
+      const activeMap = this.reviewByThread.get(this.activeThreadId);
+      const activeChange = activeMap?.get(key) ?? this.review?.getChange(key);
+      if (activeChange) {
+        return { threadId: this.activeThreadId, change: activeChange };
+      }
+    }
+    for (const [threadId, snapshots] of this.reviewByThread) {
+      const change = snapshots.get(key);
+      if (change) {
+        return { threadId, change };
+      }
+    }
+    return undefined;
+  }
+
+  private async applyReviewFileAction(
+    op: 'keep' | 'undo',
+    relPath: string,
+    threadId?: string,
+  ): Promise<void> {
+    await this.ensureStarted();
+    if (!this.review) {
+      return;
+    }
+    const thread = (threadId || this.activeThreadId || '').trim();
+    if (!thread) {
+      return;
+    }
+    const prevActive = this.activeThreadId;
+    this.persistActiveReview();
+    this.review.setActiveThreadId(thread);
+    this.review.importSnapshots(this.reviewByThread.get(thread) ?? new Map());
+
+    if (op === 'keep') {
+      await this.review.keep([relPath]);
+    } else {
+      await this.review.undo([relPath]);
+    }
+
+    this.reviewByThread.set(thread, this.review.exportSnapshots());
+    await this.closeReviewDiffIfActive(relPath);
+
+    if (prevActive && prevActive !== thread) {
+      this.review.setActiveThreadId(prevActive);
+      this.review.importSnapshots(this.reviewByThread.get(prevActive) ?? new Map());
+    } else {
+      this.review.setActiveThreadId(thread);
+    }
+    // Always emit so the Change Tracker dock updates immediately after Keep/Undo File.
+    this.pushReviewForActiveThread();
+    await this.refreshPendingReviewContext();
   }
 
   private async closeReviewDiffIfActive(relPath: string): Promise<void> {
@@ -1492,17 +1634,388 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         const input = tab.input as
           | { original?: vscode.Uri; modified?: vscode.Uri }
           | undefined;
-        if (!input?.original || input.original.scheme !== 'auggie-before') {
-          continue;
-        }
-        const tabRel = normalizeReviewRel(input.original.path);
-        if (tabRel === key) {
+        const original = input?.original;
+        const modified = input?.modified;
+        const matchOriginal =
+          original?.scheme === 'auggie-before' &&
+          normalizeReviewRel(original.path) === key;
+        const root = this.workspaceRoot();
+        const matchModified =
+          modified?.scheme === 'file' &&
+          root &&
+          toWorkspaceRel(root, modified.fsPath) === key;
+        if (matchOriginal || matchModified) {
           await vscode.window.tabGroups.close(tab);
         }
       }
     }
     await vscode.commands.executeCommand('setContext', 'auggieChat.isReviewDiff', false);
     await vscode.commands.executeCommand('setContext', 'auggieChat.reviewDiffPath', undefined);
+  }
+
+  // ─── Live sync + granular hunk/line review ─────────────────────────────────
+
+  private reviewLiveSyncTimers = new Map<string, NodeJS.Timeout>();
+
+  /** Call once after activate — debounced live sync for pending review files. */
+  startReviewLiveSync(disposables: { push: (...d: vscode.Disposable[]) => void }): void {
+    disposables.push(
+      vscode.workspace.onDidChangeTextDocument((e) => {
+        if (e.document.uri.scheme !== 'file') {
+          return;
+        }
+        this.scheduleReviewLiveSync(e.document.uri.fsPath);
+      }),
+      vscode.workspace.onDidSaveTextDocument((doc) => {
+        if (doc.uri.scheme !== 'file') {
+          return;
+        }
+        void this.syncPendingReviewFromLivePath(doc.uri.fsPath);
+      }),
+      vscode.window.onDidChangeActiveTextEditor(() => {
+        void this.refreshPendingReviewContext();
+      }),
+    );
+  }
+
+  private scheduleReviewLiveSync(absPath: string): void {
+    const prev = this.reviewLiveSyncTimers.get(absPath);
+    if (prev) {
+      clearTimeout(prev);
+    }
+    const timer = setTimeout(() => {
+      this.reviewLiveSyncTimers.delete(absPath);
+      void this.syncPendingReviewFromLivePath(absPath);
+    }, 250);
+    this.reviewLiveSyncTimers.set(absPath, timer);
+  }
+
+  private async syncPendingReviewFromLivePath(absPath: string): Promise<void> {
+    const root = this.workspaceRoot();
+    if (!root || !this.review) {
+      return;
+    }
+    const rel = toWorkspaceRel(root, absPath);
+    if (!rel) {
+      return;
+    }
+    const owners: string[] = [];
+    for (const [threadId, snapshots] of this.reviewByThread) {
+      if (snapshots.has(normalizeRel(rel))) {
+        owners.push(threadId);
+      }
+    }
+    if (this.activeThreadId && this.review.getChange(rel)) {
+      if (!owners.includes(this.activeThreadId)) {
+        owners.push(this.activeThreadId);
+      }
+    }
+    if (!owners.length) {
+      await this.refreshPendingReviewContext();
+      return;
+    }
+
+    const live =
+      vscode.workspace.textDocuments.find(
+        (d) => d.uri.scheme === 'file' && path.resolve(d.uri.fsPath) === path.resolve(absPath),
+      )?.getText() ??
+      (() => {
+        try {
+          return fs.readFileSync(absPath, 'utf8');
+        } catch {
+          return null;
+        }
+      })();
+
+    const prevActive = this.activeThreadId;
+    this.persistActiveReview();
+    for (const threadId of owners) {
+      this.review.setActiveThreadId(threadId);
+      this.review.importSnapshots(this.reviewByThread.get(threadId) ?? new Map());
+      this.review.refreshAfterFromLive(rel, live);
+      this.reviewByThread.set(threadId, this.review.exportSnapshots());
+    }
+    if (prevActive) {
+      this.review.setActiveThreadId(prevActive);
+      this.review.importSnapshots(this.reviewByThread.get(prevActive) ?? new Map());
+    }
+    this.pushReviewForActiveThread();
+    await this.refreshPendingReviewContext();
+  }
+
+  async refreshPendingReviewContext(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    let pending = false;
+    if (editor?.document.uri.scheme === 'file') {
+      const root = this.workspaceRoot();
+      const rel = root ? toWorkspaceRel(root, editor.document.uri.fsPath) : undefined;
+      pending = Boolean(rel && this.findPendingOwner(rel));
+    } else if (editor?.document.uri.scheme === 'auggie-before') {
+      pending = true;
+    }
+    await vscode.commands.executeCommand('setContext', 'auggie.hasPendingReview', pending);
+  }
+
+  /** Files currently pending review (any open thread) — for CodeLens. */
+  listAllPendingReviewPaths(): string[] {
+    const out = new Set<string>();
+    for (const snapshots of this.reviewByThread.values()) {
+      for (const key of snapshots.keys()) {
+        out.add(key);
+      }
+    }
+    if (this.review) {
+      for (const f of this.review.listPending()) {
+        out.add(f.path);
+      }
+    }
+    return [...out];
+  }
+
+  getPendingChangeForPath(relPath: string): TrackedChange | undefined {
+    return this.findPendingOwner(relPath)?.change;
+  }
+
+  async keepHunkAtLine(relPath: string, line: number, threadId?: string): Promise<void> {
+    const owner = threadId
+      ? { threadId, change: this.reviewByThread.get(threadId)?.get(normalizeRel(relPath)) }
+      : this.findPendingOwner(relPath);
+    if (!owner?.change || !this.review) {
+      return;
+    }
+    const before = owner.change.before ?? (owner.change.createdThisTurn ? '' : null);
+    const after = owner.change.after ?? '';
+    if (before == null) {
+      return;
+    }
+    const hunk = findHunkAtModifiedLine(computeDiffHunks(before, after), line);
+    if (!hunk) {
+      void vscode.window.showInformationMessage('Auggie: no pending hunk at this line.');
+      return;
+    }
+    await this.keepHunk(relPath, hunk, owner.threadId);
+  }
+
+  async undoHunkAtLine(relPath: string, line: number, threadId?: string): Promise<void> {
+    const owner = threadId
+      ? { threadId, change: this.reviewByThread.get(threadId)?.get(normalizeRel(relPath)) }
+      : this.findPendingOwner(relPath);
+    if (!owner?.change || !this.review) {
+      return;
+    }
+    const before = owner.change.before ?? (owner.change.createdThisTurn ? '' : null);
+    const after = owner.change.after ?? '';
+    if (before == null) {
+      return;
+    }
+    const hunk = findHunkAtModifiedLine(computeDiffHunks(before, after), line);
+    if (!hunk) {
+      void vscode.window.showInformationMessage('Auggie: no pending hunk at this line.');
+      return;
+    }
+    await this.undoHunk(relPath, hunk, owner.threadId);
+  }
+
+  async keepHunk(relPath: string, hunk: DiffHunk, threadId?: string): Promise<void> {
+    try {
+      await this.withReviewThread(threadId, relPath, async (change) => {
+        const before = change.before ?? (change.createdThisTurn ? '' : null);
+        const after = change.after ?? '';
+        if (before == null || !this.review) {
+          return;
+        }
+        assertHunkFresh(hunk, before, after);
+        const nextBefore = applyKeepHunkToBefore(before, hunk);
+        this.review.updateBeforeBaseline(relPath, nextBefore);
+      });
+    } catch (err) {
+      this.reportHunkError(err);
+    }
+  }
+
+  async undoHunk(relPath: string, hunk: DiffHunk, threadId?: string): Promise<void> {
+    try {
+      await this.withReviewThread(threadId, relPath, async (change) => {
+        const before = change.before ?? (change.createdThisTurn ? '' : null);
+        const after = change.after ?? '';
+        if (before == null || !this.review) {
+          return;
+        }
+        assertHunkFresh(hunk, before, after);
+        const nextAfter = applyUndoHunkToAfter(after, hunk);
+        const root = this.workspaceRoot();
+        if (!root) {
+          return;
+        }
+        const abs = path.join(root, normalizeRel(relPath));
+        const uri = vscode.Uri.file(abs);
+        const doc = await vscode.workspace.openTextDocument(uri);
+        const edit = new vscode.WorkspaceEdit();
+        const startLine = Math.max(0, hunk.modStart - 1);
+        const endLine = startLine + hunk.modCount;
+        const start = new vscode.Position(startLine, 0);
+        const end =
+          endLine >= doc.lineCount
+            ? doc.lineAt(Math.max(0, doc.lineCount - 1)).range.end
+            : new vscode.Position(endLine, 0);
+        const replacement =
+          hunk.origLines.length === 0
+            ? ''
+            : `${hunk.origLines.join('\n')}\n`;
+        edit.replace(uri, new vscode.Range(start, end), replacement);
+        await vscode.workspace.applyEdit(edit);
+        await doc.save();
+        this.review.refreshAfterFromLive(relPath, nextAfter);
+      });
+    } catch (err) {
+      this.reportHunkError(err);
+    }
+  }
+
+  async keepSelectedLines(): Promise<void> {
+    const ctx = this.activeSelectionReviewContext();
+    if (!ctx) {
+      return;
+    }
+    try {
+      await this.withReviewThread(ctx.threadId, ctx.relPath, async (change) => {
+        const before = change.before ?? (change.createdThisTurn ? '' : null);
+        const after = change.after ?? '';
+        if (before == null || !this.review) {
+          return;
+        }
+        const result = applyKeepSelectedLinesToBefore(
+          before,
+          after,
+          ctx.startLine,
+          ctx.endLine,
+        );
+        if (!result.touched) {
+          void vscode.window.showInformationMessage(
+            'Auggie: selection does not intersect a pending hunk.',
+          );
+          return;
+        }
+        this.review.updateBeforeBaseline(ctx.relPath, result.before);
+      });
+    } catch (err) {
+      this.reportHunkError(err);
+    }
+  }
+
+  async undoSelectedLines(): Promise<void> {
+    const ctx = this.activeSelectionReviewContext();
+    if (!ctx) {
+      return;
+    }
+    try {
+      await this.withReviewThread(ctx.threadId, ctx.relPath, async (change) => {
+        const before = change.before ?? (change.createdThisTurn ? '' : null);
+        const after = change.after ?? '';
+        if (before == null || !this.review) {
+          return;
+        }
+        const result = applyUndoSelectedLinesToAfter(
+          before,
+          after,
+          ctx.startLine,
+          ctx.endLine,
+        );
+        if (!result.touched) {
+          void vscode.window.showInformationMessage(
+            'Auggie: selection does not intersect a pending hunk.',
+          );
+          return;
+        }
+        const root = this.workspaceRoot();
+        if (!root) {
+          return;
+        }
+        const abs = path.join(root, normalizeRel(ctx.relPath));
+        const uri = vscode.Uri.file(abs);
+        const doc = await vscode.workspace.openTextDocument(uri);
+        const edit = new vscode.WorkspaceEdit();
+        const full = new vscode.Range(
+          doc.positionAt(0),
+          doc.lineAt(Math.max(0, doc.lineCount - 1)).range.end,
+        );
+        edit.replace(uri, full, result.after);
+        await vscode.workspace.applyEdit(edit);
+        await doc.save();
+        this.review.refreshAfterFromLive(ctx.relPath, result.after);
+      });
+    } catch (err) {
+      this.reportHunkError(err);
+    }
+  }
+
+  private activeSelectionReviewContext():
+    | { relPath: string; threadId: string; startLine: number; endLine: number }
+    | undefined {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document.uri.scheme !== 'file') {
+      void vscode.window.showWarningMessage('Auggie: open a tracked file to keep/undo lines.');
+      return undefined;
+    }
+    const root = this.workspaceRoot();
+    const rel = root ? toWorkspaceRel(root, editor.document.uri.fsPath) : undefined;
+    if (!rel) {
+      return undefined;
+    }
+    const owner = this.findPendingOwner(rel);
+    if (!owner) {
+      void vscode.window.showWarningMessage('Auggie: this file is not in the Change Tracker.');
+      return undefined;
+    }
+    const startLine = editor.selection.start.line + 1;
+    const endLine = editor.selection.end.line + 1;
+    return { relPath: rel, threadId: owner.threadId, startLine, endLine };
+  }
+
+  private async withReviewThread(
+    threadId: string | undefined,
+    relPath: string,
+    fn: (change: TrackedChange) => Promise<void>,
+  ): Promise<void> {
+    await this.ensureStarted();
+    if (!this.review) {
+      return;
+    }
+    const owner = threadId
+      ? {
+          threadId,
+          change:
+            this.reviewByThread.get(threadId)?.get(normalizeRel(relPath)) ??
+            (this.activeThreadId === threadId ? this.review.getChange(relPath) : undefined),
+        }
+      : this.findPendingOwner(relPath);
+    if (!owner?.change) {
+      return;
+    }
+    const prevActive = this.activeThreadId;
+    this.persistActiveReview();
+    this.review.setActiveThreadId(owner.threadId);
+    this.review.importSnapshots(this.reviewByThread.get(owner.threadId) ?? new Map());
+    const liveChange = this.review.getChange(relPath) ?? owner.change;
+    await fn(liveChange);
+    this.reviewByThread.set(owner.threadId, this.review.exportSnapshots());
+    if (prevActive) {
+      this.review.setActiveThreadId(prevActive);
+      this.review.importSnapshots(this.reviewByThread.get(prevActive) ?? new Map());
+    }
+    this.pushReviewForActiveThread();
+    await this.refreshPendingReviewContext();
+  }
+
+  private reportHunkError(err: unknown): void {
+    if (err instanceof StaleHunkError) {
+      void vscode.window.showWarningMessage(
+        'Auggie: that hunk is stale — the file changed. Re-open the diff and try again.',
+      );
+      return;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    void vscode.window.showErrorMessage(`Auggie review action failed: ${message}`);
   }
 
   private async handleMcp(op: 'refresh' | 'openConfig' | 'reloadSession'): Promise<void> {
@@ -1948,14 +2461,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.reviewByThread.set(this.activeThreadId, this.review.exportSnapshots());
   }
 
+  private readonly _onReviewFilesChanged = new vscode.EventEmitter<void>();
+  /** Fired whenever the Change Tracker dock payload is posted (Keep/Undo/live-sync/hunks). */
+  readonly onReviewFilesChanged = this._onReviewFilesChanged.event;
+
   /** Always emit this thread's dock — including `[]` so Session A never sticks on B. */
   private pushReviewForActiveThread(): void {
     if (!this.activeThreadId) {
       this.post({ type: 'review:files', files: [] });
+      this._onReviewFilesChanged.fire();
       return;
     }
     const files = this.review?.listPending() ?? [];
     this.post({ type: 'review:files', files });
+    this._onReviewFilesChanged.fire();
   }
 
   private async handleFilesPick(): Promise<void> {

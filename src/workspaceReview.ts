@@ -196,6 +196,57 @@ export class WorkspaceReview {
     return this.tracker.listPending();
   }
 
+  getChange(filePath: string): TrackedChange | undefined {
+    return this.tracker.get(filePath);
+  }
+
+  /**
+   * Refresh pending `after` from live editor/disk text. Returns cleared when
+   * current === before (net-zero auto-clear after gutter reverts).
+   */
+  refreshAfterFromLive(
+    filePath: string,
+    afterContent: string | null,
+  ): 'cleared' | 'updated' | 'missing' {
+    const key = normalizeRel(filePath);
+    const result = this.tracker.refreshAfter(key, afterContent);
+    if (result === 'cleared') {
+      clearBeforeBaseline(key, this.activeThreadId);
+    } else if (result === 'updated') {
+      const change = this.tracker.get(key);
+      if (change?.before != null) {
+        setBeforeBaseline(key, change.before, this.activeThreadId);
+      } else if (change?.createdThisTurn) {
+        setBeforeBaseline(key, '', this.activeThreadId);
+      }
+    }
+    if (result !== 'missing') {
+      this.emit();
+    }
+    return result;
+  }
+
+  /**
+   * Fold Keep Hunk / Keep Selected into the in-memory before baseline and refresh
+   * the auggie-before:// provider.
+   */
+  updateBeforeBaseline(
+    filePath: string,
+    beforeContent: string,
+  ): 'cleared' | 'updated' | 'missing' {
+    const key = normalizeRel(filePath);
+    const result = this.tracker.updateBefore(key, beforeContent);
+    if (result === 'cleared') {
+      clearBeforeBaseline(key, this.activeThreadId);
+    } else if (result === 'updated') {
+      setBeforeBaseline(key, beforeContent, this.activeThreadId);
+    }
+    if (result !== 'missing') {
+      this.emit();
+    }
+    return result;
+  }
+
   async keep(paths?: string[]): Promise<void> {
     const targets = paths?.length ? paths : this.listPending().map((f) => f.path);
     this.tracker.keep(paths);

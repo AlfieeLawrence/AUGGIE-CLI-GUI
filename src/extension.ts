@@ -1,9 +1,11 @@
 import * as vscode from 'vscode';
 import { acpLog } from './acpLog';
 import { ChatViewProvider } from './chatViewProvider';
+import { ReviewHunkCodeLensProvider, relFromUri } from './reviewCodeLens';
 import { BeforeBaselineContentProvider, ReviewContentProvider } from './workspaceReview';
 
 let provider: ChatViewProvider | undefined;
+let reviewCodeLens: ReviewHunkCodeLensProvider | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
   acpLog.info('extension activate');
@@ -23,6 +25,14 @@ export function activate(context: vscode.ExtensionContext): void {
     beforeProvider,
   );
 
+  reviewCodeLens = new ReviewHunkCodeLensProvider(provider);
+  context.subscriptions.push(
+    vscode.languages.registerCodeLensProvider({ scheme: 'file' }, reviewCodeLens),
+    provider.onReviewFilesChanged(() => reviewCodeLens?.refresh()),
+  );
+
+  provider.startReviewLiveSync(context.subscriptions);
+
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90);
   statusBar.name = 'Auggie';
   statusBar.text = '$(comment-discussion) Auggie';
@@ -33,7 +43,6 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('auggieChat.open', async () => {
-      // Toggle: if the view is already visible, hide its side bar; otherwise focus it.
       if (provider?.isViewVisible()) {
         await provider.hideView();
         return;
@@ -64,19 +73,65 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('auggieChat.reviewKeepFile', async () => {
-      if (!provider) {
-        return;
-      }
-      await provider.resolveActiveReviewDiff('keep');
+      await provider?.resolveActiveReviewDiff('keep');
+    }),
+    vscode.commands.registerCommand('auggieChat.reviewUndoFile', async () => {
+      await provider?.resolveActiveReviewDiff('undo');
+    }),
+    vscode.commands.registerCommand('auggie.keepFile', async () => {
+      await provider?.resolveActiveReviewDiff('keep');
+    }),
+    vscode.commands.registerCommand('auggie.undoFile', async () => {
+      await provider?.resolveActiveReviewDiff('undo');
     }),
   );
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('auggieChat.reviewUndoFile', async () => {
-      if (!provider) {
-        return;
-      }
-      await provider.resolveActiveReviewDiff('undo');
+    vscode.commands.registerCommand(
+      'auggie.keepHunk',
+      async (uri?: vscode.Uri, line?: number) => {
+        if (!provider) {
+          return;
+        }
+        const target = uri ?? vscode.window.activeTextEditor?.document.uri;
+        const root = provider.workspaceRoot();
+        const rel = target ? relFromUri(root, target) : undefined;
+        const at =
+          line ??
+          (vscode.window.activeTextEditor
+            ? vscode.window.activeTextEditor.selection.active.line + 1
+            : undefined);
+        if (!rel || at == null) {
+          return;
+        }
+        await provider.keepHunkAtLine(rel, at);
+      },
+    ),
+    vscode.commands.registerCommand(
+      'auggie.undoHunk',
+      async (uri?: vscode.Uri, line?: number) => {
+        if (!provider) {
+          return;
+        }
+        const target = uri ?? vscode.window.activeTextEditor?.document.uri;
+        const root = provider.workspaceRoot();
+        const rel = target ? relFromUri(root, target) : undefined;
+        const at =
+          line ??
+          (vscode.window.activeTextEditor
+            ? vscode.window.activeTextEditor.selection.active.line + 1
+            : undefined);
+        if (!rel || at == null) {
+          return;
+        }
+        await provider.undoHunkAtLine(rel, at);
+      },
+    ),
+    vscode.commands.registerCommand('auggie.keepSelectedLines', async () => {
+      await provider?.keepSelectedLines();
+    }),
+    vscode.commands.registerCommand('auggie.undoSelectedLines', async () => {
+      await provider?.undoSelectedLines();
     }),
   );
 
@@ -88,4 +143,5 @@ export function activate(context: vscode.ExtensionContext): void {
 export function deactivate(): void {
   provider?.dispose();
   provider = undefined;
+  reviewCodeLens = undefined;
 }

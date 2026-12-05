@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Fast, credit-efficient Cursor/Copilot-style GUI wrapper for the Auggie CLI 1.x. The extension owns UI + warm ACP transport; Auggie owns sessions, history, indexing, rules, and MCP.",
-  "version": "2.2.12",
+  "version": "2.2.13",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -64,6 +64,36 @@
         "command": "auggieChat.reviewUndoFile",
         "title": "Auggie: Undo File",
         "icon": "$(discard)"
+      },
+      {
+        "command": "auggie.keepFile",
+        "title": "Auggie: Keep File",
+        "icon": "$(check)"
+      },
+      {
+        "command": "auggie.undoFile",
+        "title": "Auggie: Undo File",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "auggie.keepHunk",
+        "title": "Auggie: Keep Hunk",
+        "icon": "$(check)"
+      },
+      {
+        "command": "auggie.undoHunk",
+        "title": "Auggie: Undo Hunk",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "auggie.keepSelectedLines",
+        "title": "Auggie: Keep Selected Lines",
+        "icon": "$(check)"
+      },
+      {
+        "command": "auggie.undoSelectedLines",
+        "title": "Auggie: Undo Selected Lines",
+        "icon": "$(discard)"
       }
     ],
     "keybindings": [
@@ -89,6 +119,38 @@
           "command": "auggieChat.reviewUndoFile",
           "group": "navigation@2",
           "when": "auggieChat.isReviewDiff"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "auggie.keepHunk",
+          "group": "auggieReview@1",
+          "when": "auggie.hasPendingReview && editorTextFocus"
+        },
+        {
+          "command": "auggie.undoHunk",
+          "group": "auggieReview@2",
+          "when": "auggie.hasPendingReview && editorTextFocus"
+        },
+        {
+          "command": "auggie.keepSelectedLines",
+          "group": "auggieReview@3",
+          "when": "auggie.hasPendingReview && editorTextFocus && editorHasSelection"
+        },
+        {
+          "command": "auggie.undoSelectedLines",
+          "group": "auggieReview@4",
+          "when": "auggie.hasPendingReview && editorTextFocus && editorHasSelection"
+        },
+        {
+          "command": "auggie.keepFile",
+          "group": "auggieReview@5",
+          "when": "auggie.hasPendingReview && editorTextFocus"
+        },
+        {
+          "command": "auggie.undoFile",
+          "group": "auggieReview@6",
+          "when": "auggie.hasPendingReview && editorTextFocus"
         }
       ]
     },

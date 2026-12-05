@@ -163,6 +163,65 @@ export class ReviewTracker {
     this.dropIfNetZero(key);
   }
 
+  /**
+   * Refresh live `after` text for a pending file (manual edits / gutter reverts).
+   * Returns whether the entry was removed (net-zero) or updated.
+   * Created files use an empty-string baseline for net-zero comparison.
+   */
+  refreshAfter(relPath: string, afterContent: string | null): 'cleared' | 'updated' | 'missing' {
+    const key = normalizeRel(relPath);
+    const change = this.changes.get(key);
+    if (!change) {
+      return 'missing';
+    }
+    if (afterContent == null) {
+      this.changes.set(key, {
+        ...change,
+        after: null,
+        status: change.createdThisTurn ? 'added' : 'deleted',
+        deletedThisTurn: true,
+      });
+      return 'updated';
+    }
+    const baseline = change.before ?? (change.createdThisTurn ? '' : null);
+    if (baseline != null && afterContent === baseline) {
+      this.changes.delete(key);
+      return 'cleared';
+    }
+    this.changes.set(key, {
+      ...change,
+      after: afterContent,
+      deletedThisTurn: false,
+      status:
+        change.createdThisTurn || change.status === 'added'
+          ? 'added'
+          : change.status === 'deleted'
+            ? 'modified'
+            : change.status,
+    });
+    return 'updated';
+  }
+
+  /**
+   * Replace the recorded `before` baseline (Keep Hunk / Keep Selected Lines).
+   * Auto-clears when before === after.
+   */
+  updateBefore(relPath: string, beforeContent: string): 'cleared' | 'updated' | 'missing' {
+    const key = normalizeRel(relPath);
+    const change = this.changes.get(key);
+    if (!change) {
+      return 'missing';
+    }
+    this.changes.set(key, {
+      ...change,
+      before: beforeContent,
+      createdThisTurn: false,
+      status: change.deletedThisTurn ? 'deleted' : 'modified',
+    });
+    this.dropIfNetZero(key);
+    return this.changes.has(key) ? 'updated' : 'cleared';
+  }
+
   /** Drop pending entry when working tree matches the recorded baseline again. */
   private dropIfNetZero(key: string): void {
     const change = this.changes.get(key);

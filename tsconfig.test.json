@@ -7,6 +7,8 @@
     "src/diskReview.test.ts",
     "src/beforeBaseline.ts",
     "src/beforeBaseline.test.ts",
+    "src/diffHunks.ts",
+    "src/diffHunks.test.ts",
     "src/stepSummary.ts",
     "src/stepSummary.test.ts",
     "src/augmentSettings.ts",
