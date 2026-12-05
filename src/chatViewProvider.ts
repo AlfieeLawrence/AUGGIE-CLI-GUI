@@ -62,14 +62,10 @@ import type {
 } from './types';
 import {
   StaleHunkError,
-  applyKeepHunkToBefore,
+  applyKeepChangeAtLine,
   applyKeepSelectedLinesToBefore,
-  applyUndoHunkToAfter,
+  applyUndoChangeAtLine,
   applyUndoSelectedLinesToAfter,
-  assertHunkFresh,
-  computeDiffHunks,
-  findHunkAtModifiedLine,
-  type DiffHunk,
 } from './diffHunks';
 import { normalizeRel, toWorkspaceRel, type TrackedChange } from './reviewTracker';
 import { WorkspaceReview } from './workspaceReview';
@@ -1776,96 +1772,53 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return this.findPendingOwner(relPath)?.change;
   }
 
+  /**
+   * Keep Change at `anchorLine` — recomputes a fresh DiffOp stream from the current
+   * baselineText + live text (never trusts stale CodeLens ranges).
+   */
   async keepHunkAtLine(relPath: string, line: number, threadId?: string): Promise<void> {
-    const owner = threadId
-      ? { threadId, change: this.reviewByThread.get(threadId)?.get(normalizeRel(relPath)) }
-      : this.findPendingOwner(relPath);
-    if (!owner?.change || !this.review) {
-      return;
-    }
-    const before = owner.change.before ?? (owner.change.createdThisTurn ? '' : null);
-    const after = owner.change.after ?? '';
-    if (before == null) {
-      return;
-    }
-    const hunk = findHunkAtModifiedLine(computeDiffHunks(before, after), line);
-    if (!hunk) {
-      void vscode.window.showInformationMessage('Auggie: no pending hunk at this line.');
-      return;
-    }
-    await this.keepHunk(relPath, hunk, owner.threadId);
-  }
-
-  async undoHunkAtLine(relPath: string, line: number, threadId?: string): Promise<void> {
-    const owner = threadId
-      ? { threadId, change: this.reviewByThread.get(threadId)?.get(normalizeRel(relPath)) }
-      : this.findPendingOwner(relPath);
-    if (!owner?.change || !this.review) {
-      return;
-    }
-    const before = owner.change.before ?? (owner.change.createdThisTurn ? '' : null);
-    const after = owner.change.after ?? '';
-    if (before == null) {
-      return;
-    }
-    const hunk = findHunkAtModifiedLine(computeDiffHunks(before, after), line);
-    if (!hunk) {
-      void vscode.window.showInformationMessage('Auggie: no pending hunk at this line.');
-      return;
-    }
-    await this.undoHunk(relPath, hunk, owner.threadId);
-  }
-
-  async keepHunk(relPath: string, hunk: DiffHunk, threadId?: string): Promise<void> {
     try {
       await this.withReviewThread(threadId, relPath, async (change) => {
-        const before = change.before ?? (change.createdThisTurn ? '' : null);
-        const after = change.after ?? '';
-        if (before == null || !this.review) {
+        const baseline = change.before ?? (change.createdThisTurn ? '' : null);
+        if (baseline == null || !this.review) {
           return;
         }
-        assertHunkFresh(hunk, before, after);
-        const nextBefore = applyKeepHunkToBefore(before, hunk);
-        this.review.updateBeforeBaseline(relPath, nextBefore);
+        const live = this.readLiveReviewText(relPath) ?? change.after ?? '';
+        const result = applyKeepChangeAtLine(baseline, live, line);
+        if (!result.touched) {
+          void vscode.window.showInformationMessage(
+            'Auggie: no pending change at this line.',
+          );
+          return;
+        }
+        this.review.updateBeforeBaseline(relPath, result.baseline);
       });
     } catch (err) {
       this.reportHunkError(err);
     }
   }
 
-  async undoHunk(relPath: string, hunk: DiffHunk, threadId?: string): Promise<void> {
+  /**
+   * Undo Change at `anchorLine` — rebuilds live from DiffOp[] so already-kept
+   * (equal) lines stay untouched.
+   */
+  async undoHunkAtLine(relPath: string, line: number, threadId?: string): Promise<void> {
     try {
       await this.withReviewThread(threadId, relPath, async (change) => {
-        const before = change.before ?? (change.createdThisTurn ? '' : null);
-        const after = change.after ?? '';
-        if (before == null || !this.review) {
+        const baseline = change.before ?? (change.createdThisTurn ? '' : null);
+        if (baseline == null || !this.review) {
           return;
         }
-        assertHunkFresh(hunk, before, after);
-        const nextAfter = applyUndoHunkToAfter(after, hunk);
-        const root = this.workspaceRoot();
-        if (!root) {
+        const live = this.readLiveReviewText(relPath) ?? change.after ?? '';
+        const result = applyUndoChangeAtLine(baseline, live, line);
+        if (!result.touched) {
+          void vscode.window.showInformationMessage(
+            'Auggie: no pending change at this line.',
+          );
           return;
         }
-        const abs = path.join(root, normalizeRel(relPath));
-        const uri = vscode.Uri.file(abs);
-        const doc = await vscode.workspace.openTextDocument(uri);
-        const edit = new vscode.WorkspaceEdit();
-        const startLine = Math.max(0, hunk.modStart - 1);
-        const endLine = startLine + hunk.modCount;
-        const start = new vscode.Position(startLine, 0);
-        const end =
-          endLine >= doc.lineCount
-            ? doc.lineAt(Math.max(0, doc.lineCount - 1)).range.end
-            : new vscode.Position(endLine, 0);
-        const replacement =
-          hunk.origLines.length === 0
-            ? ''
-            : `${hunk.origLines.join('\n')}\n`;
-        edit.replace(uri, new vscode.Range(start, end), replacement);
-        await vscode.workspace.applyEdit(edit);
-        await doc.save();
-        this.review.refreshAfterFromLive(relPath, nextAfter);
+        await this.applyLiveReviewText(relPath, result.live);
+        this.review.refreshAfterFromLive(relPath, result.live);
       });
     } catch (err) {
       this.reportHunkError(err);
@@ -1879,24 +1832,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     try {
       await this.withReviewThread(ctx.threadId, ctx.relPath, async (change) => {
-        const before = change.before ?? (change.createdThisTurn ? '' : null);
-        const after = change.after ?? '';
-        if (before == null || !this.review) {
+        const baseline = change.before ?? (change.createdThisTurn ? '' : null);
+        if (baseline == null || !this.review) {
           return;
         }
+        const live = this.readLiveReviewText(ctx.relPath) ?? change.after ?? '';
         const result = applyKeepSelectedLinesToBefore(
-          before,
-          after,
+          baseline,
+          live,
           ctx.startLine,
           ctx.endLine,
         );
         if (!result.touched) {
           void vscode.window.showInformationMessage(
-            'Auggie: selection does not intersect a pending hunk.',
+            'Auggie: selection does not intersect a pending change.',
           );
           return;
         }
-        this.review.updateBeforeBaseline(ctx.relPath, result.before);
+        this.review.updateBeforeBaseline(ctx.relPath, result.baseline);
       });
     } catch (err) {
       this.reportHunkError(err);
@@ -1910,43 +1863,69 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     try {
       await this.withReviewThread(ctx.threadId, ctx.relPath, async (change) => {
-        const before = change.before ?? (change.createdThisTurn ? '' : null);
-        const after = change.after ?? '';
-        if (before == null || !this.review) {
+        const baseline = change.before ?? (change.createdThisTurn ? '' : null);
+        if (baseline == null || !this.review) {
           return;
         }
+        const live = this.readLiveReviewText(ctx.relPath) ?? change.after ?? '';
         const result = applyUndoSelectedLinesToAfter(
-          before,
-          after,
+          baseline,
+          live,
           ctx.startLine,
           ctx.endLine,
         );
         if (!result.touched) {
           void vscode.window.showInformationMessage(
-            'Auggie: selection does not intersect a pending hunk.',
+            'Auggie: selection does not intersect a pending change.',
           );
           return;
         }
-        const root = this.workspaceRoot();
-        if (!root) {
-          return;
-        }
-        const abs = path.join(root, normalizeRel(ctx.relPath));
-        const uri = vscode.Uri.file(abs);
-        const doc = await vscode.workspace.openTextDocument(uri);
-        const edit = new vscode.WorkspaceEdit();
-        const full = new vscode.Range(
-          doc.positionAt(0),
-          doc.lineAt(Math.max(0, doc.lineCount - 1)).range.end,
-        );
-        edit.replace(uri, full, result.after);
-        await vscode.workspace.applyEdit(edit);
-        await doc.save();
-        this.review.refreshAfterFromLive(ctx.relPath, result.after);
+        await this.applyLiveReviewText(ctx.relPath, result.live);
+        this.review.refreshAfterFromLive(ctx.relPath, result.live);
       });
     } catch (err) {
       this.reportHunkError(err);
     }
+  }
+
+  /** Current editor buffer or on-disk text for a tracked review path. */
+  private readLiveReviewText(relPath: string): string | null {
+    const root = this.workspaceRoot();
+    if (!root) {
+      return null;
+    }
+    const abs = path.join(root, normalizeRel(relPath));
+    const open = vscode.workspace.textDocuments.find(
+      (d) => d.uri.scheme === 'file' && path.resolve(d.uri.fsPath) === path.resolve(abs),
+    );
+    if (open) {
+      return open.getText();
+    }
+    try {
+      return fs.readFileSync(abs, 'utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  private async applyLiveReviewText(relPath: string, nextLive: string): Promise<void> {
+    const root = this.workspaceRoot();
+    if (!root) {
+      return;
+    }
+    const abs = path.join(root, normalizeRel(relPath));
+    const uri = vscode.Uri.file(abs);
+    const doc = await vscode.workspace.openTextDocument(uri);
+    const edit = new vscode.WorkspaceEdit();
+    const full = new vscode.Range(
+      doc.positionAt(0),
+      doc.lineCount > 0
+        ? doc.lineAt(doc.lineCount - 1).range.end
+        : new vscode.Position(0, 0),
+    );
+    edit.replace(uri, full, nextLive);
+    await vscode.workspace.applyEdit(edit);
+    await doc.save();
   }
 
   private activeSelectionReviewContext():
@@ -2010,7 +1989,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private reportHunkError(err: unknown): void {
     if (err instanceof StaleHunkError) {
       void vscode.window.showWarningMessage(
-        'Auggie: that hunk is stale — the file changed. Re-open the diff and try again.',
+        'Auggie: that change is stale — the file changed. Try again.',
       );
       return;
     }

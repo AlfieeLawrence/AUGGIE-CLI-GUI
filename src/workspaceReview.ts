@@ -18,6 +18,7 @@ import {
   type ReviewTrackerFs,
   type TrackedChange,
 } from './reviewTracker';
+import { maybePromptEnableDiffCodeLens } from './reviewCodeLens';
 import type { ReviewFile, ReviewFileStatus } from './types';
 
 export {
@@ -227,8 +228,8 @@ export class WorkspaceReview {
   }
 
   /**
-   * Fold Keep Hunk / Keep Selected into the in-memory before baseline and refresh
-   * the auggie-before:// provider.
+   * Fold Keep Change / Keep Selected into the single mutable baselineText and refresh
+   * the auggie-before:// provider. Live-sync never calls this — it only refreshes `after`.
    */
   updateBeforeBaseline(
     filePath: string,
@@ -318,6 +319,8 @@ export class WorkspaceReview {
       'auggieChat.reviewDiffPath',
       key,
     );
+    // Offer enabling Diff Editor CodeLens once per session (never auto-writes settings).
+    void maybePromptEnableDiffCodeLens();
   }
 
   /**

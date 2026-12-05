@@ -203,7 +203,8 @@ export class ReviewTracker {
   }
 
   /**
-   * Replace the recorded `before` baseline (Keep Hunk / Keep Selected Lines).
+   * Replace the recorded `before` baseline (Keep Change / Keep Selected).
+   * Live document listeners must never call this — only Keep actions advance baseline.
    * Auto-clears when before === after.
    */
   updateBefore(relPath: string, beforeContent: string): 'cleared' | 'updated' | 'missing' {

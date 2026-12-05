@@ -29,6 +29,13 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.languages.registerCodeLensProvider({ scheme: 'file' }, reviewCodeLens),
     provider.onReviewFilesChanged(() => reviewCodeLens?.refresh()),
+    vscode.window.tabGroups.onDidChangeTabs(() => reviewCodeLens?.refresh()),
+    vscode.window.onDidChangeActiveTextEditor(() => reviewCodeLens?.refresh()),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('diffEditor.codeLens')) {
+        reviewCodeLens?.refresh();
+      }
+    }),
   );
 
   provider.startReviewLiveSync(context.subscriptions);
@@ -89,7 +96,7 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.commands.registerCommand(
       'auggie.keepHunk',
-      async (uri?: vscode.Uri, line?: number) => {
+      async (uri?: vscode.Uri, anchorLine?: number) => {
         if (!provider) {
           return;
         }
@@ -97,7 +104,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const root = provider.workspaceRoot();
         const rel = target ? relFromUri(root, target) : undefined;
         const at =
-          line ??
+          anchorLine ??
           (vscode.window.activeTextEditor
             ? vscode.window.activeTextEditor.selection.active.line + 1
             : undefined);
@@ -109,7 +116,7 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand(
       'auggie.undoHunk',
-      async (uri?: vscode.Uri, line?: number) => {
+      async (uri?: vscode.Uri, anchorLine?: number) => {
         if (!provider) {
           return;
         }
@@ -117,7 +124,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const root = provider.workspaceRoot();
         const rel = target ? relFromUri(root, target) : undefined;
         const at =
-          line ??
+          anchorLine ??
           (vscode.window.activeTextEditor
             ? vscode.window.activeTextEditor.selection.active.line + 1
             : undefined);
