@@ -130,6 +130,14 @@ export interface RouteTurnInput {
   stickinessEnabled?: boolean;
 }
 
+/** User excluded every Auto-eligible model. */
+export const ALL_MODELS_EXCLUDED_ERROR =
+  'All models are excluded in Model Router Settings. Enable at least one vendor or model.';
+
+/** Empty/unavailable catalog and the only fallback is also excluded. */
+export const ALL_AVAILABLE_EXCLUDED_ERROR =
+  'All available models are excluded in Settings. Enable at least one vendor or model to continue.';
+
 export interface RouteTurnResult {
   resolvedModelId: string;
   resolvedEffort: RouterEffort;
@@ -138,6 +146,9 @@ export interface RouteTurnResult {
   taskKind: TaskKind;
   reason: string;
   stickyReused: boolean;
+  /** When true, host must NOT call session/set_config_option or session/prompt. */
+  blocked?: boolean;
+  error?: string;
 }
 
 export interface TurnRouteRequest {
@@ -168,6 +179,39 @@ export interface TurnRouteDecision {
   complexity?: Complexity;
   taskKind?: TaskKind;
   stickyReused?: boolean;
+  /** When true, host must abort before ACP prompt. */
+  blocked?: boolean;
+  error?: string;
+}
+
+/** Pure gate used by host send path + unit tests. */
+export function shouldAbortTurn(decision: TurnRouteDecision): boolean {
+  return Boolean(decision.blocked) || !String(decision.model || '').trim();
+}
+
+export function evaluateSendRouteDecision(decision: TurnRouteDecision): {
+  abort: boolean;
+  error?: string;
+  openSettings?: boolean;
+  /** True when abort is due to user exclusions (vs empty ACP catalog). */
+  allExcluded?: boolean;
+} {
+  if (decision.blocked) {
+    return {
+      abort: true,
+      error: decision.error || ALL_MODELS_EXCLUDED_ERROR,
+      openSettings: true,
+      allExcluded: true,
+    };
+  }
+  if (!String(decision.model || '').trim()) {
+    return {
+      abort: true,
+      error: 'No models available from Auggie. Run `auggie login`, then Reload Session.',
+      openSettings: false,
+    };
+  }
+  return { abort: false };
 }
 
 export interface ModelRouter {
@@ -597,9 +641,49 @@ function isStickyEligible(input: {
   return delta <= 1;
 }
 
+function blockedResult(input: {
+  effort: RouterEffort;
+  complexity: Complexity;
+  taskKind: TaskKind;
+  error: string;
+}): RouteTurnResult {
+  return {
+    resolvedModelId: '',
+    resolvedEffort: input.effort,
+    tier: 0,
+    complexity: input.complexity,
+    taskKind: input.taskKind,
+    reason: input.error,
+    stickyReused: false,
+    blocked: true,
+    error: input.error,
+  };
+}
+
+function fallbackAllowedForAuto(
+  fallbackId: string,
+  exclusions?: RouterExclusions,
+): boolean {
+  const id = fallbackId.trim();
+  if (!id) return false;
+  const m = classifyOneModel(id);
+  return isModelAllowed(
+    {
+      id: m.id,
+      label: m.label,
+      vendor: m.vendor,
+      isInternal: m.isInternal,
+      isLongContext: m.isLongContext,
+      isPrism: m.isPrism,
+    },
+    exclusions,
+    { forAuto: true },
+  );
+}
+
 /**
  * Deterministic Auto routing for one turn.
- * Never throws on empty catalog — returns fallbackModelId (possibly empty).
+ * Never throws. Distinguishes empty ACP catalog from "all models excluded".
  */
 export function routeTurn(input: RouteTurnInput): RouteTurnResult {
   const profile = normalizeAutoProfile(input.profile) ?? 'auto:regular';
@@ -614,17 +698,34 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
   const fallback = (input.fallbackModelId || '').trim();
 
   if (!eligible.length) {
-    return {
-      resolvedModelId: fallback,
-      resolvedEffort: effort,
-      tier: 0,
+    // Live catalog present but every Auto-eligible model is excluded → hard block.
+    // Never fall back to catalog[0], butler_a/Prism, previousRoutedModelId, or fallbackModelId.
+    if (input.catalog.length > 0) {
+      return blockedResult({
+        effort,
+        complexity,
+        taskKind,
+        error: ALL_MODELS_EXCLUDED_ERROR,
+      });
+    }
+    // ACP catalog not received yet — allow fallback ONLY when it itself is Auto-allowed.
+    if (fallback && fallbackAllowedForAuto(fallback, input.exclusions)) {
+      return {
+        resolvedModelId: fallback,
+        resolvedEffort: effort,
+        tier: 0,
+        complexity,
+        taskKind,
+        reason: `empty catalog · fallback ${shortModelId(fallback)}`,
+        stickyReused: false,
+      };
+    }
+    return blockedResult({
+      effort,
       complexity,
       taskKind,
-      reason: fallback
-        ? `empty catalog after exclusions · fallback ${shortModelId(fallback)}`
-        : 'empty catalog after exclusions',
-      stickyReused: false,
-    };
+      error: ALL_AVAILABLE_EXCLUDED_ERROR,
+    });
   }
 
   const byTier = new Map<ModelTier, ClassifiedModel[]>();
@@ -693,15 +794,24 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
     pickBestInTier(eligible, taskKind, input.hasImages);
 
   if (!picked) {
-    return {
-      resolvedModelId: fallback,
-      resolvedEffort: effort,
-      tier: 0,
+    // Eligible set was non-empty but pick failed — still never fall back to Prism/catalog[0].
+    if (fallback && fallbackAllowedForAuto(fallback, input.exclusions)) {
+      return {
+        resolvedModelId: fallback,
+        resolvedEffort: effort,
+        tier: 0,
+        complexity,
+        taskKind,
+        reason: 'no eligible pick · fallback',
+        stickyReused: false,
+      };
+    }
+    return blockedResult({
+      effort,
       complexity,
       taskKind,
-      reason: 'no eligible model',
-      stickyReused: false,
-    };
+      error: ALL_MODELS_EXCLUDED_ERROR,
+    });
   }
 
   const tierNote =
@@ -767,10 +877,6 @@ export class CrossVendorModelRouter implements ModelRouter {
     const selection = (req.manualModel ?? req.currentModel).trim();
     const profile = normalizeAutoProfile(selection);
 
-    if (!profile) {
-      return new PassthroughModelRouter(this.catalog).resolveBeforeTurn(req);
-    }
-
     const cfg = this.getConfig();
     const exclusions: RouterExclusions = {
       ...cfg.exclusions,
@@ -782,6 +888,31 @@ export class CrossVendorModelRouter implements ModelRouter {
       includeInternal: req.exclusions?.includeInternal ?? cfg.exclusions?.includeInternal,
     };
 
+    if (!profile) {
+      // Manual mode: never silently send an excluded pinned model.
+      const preferred = selection;
+      if (preferred && !isVirtualAutoModel(preferred)) {
+        const info = this.catalog.models.find((m) => m.id === preferred);
+        const allowed = isModelAllowed(
+          { id: preferred, label: info?.label },
+          exclusions,
+          { forAuto: false },
+        );
+        if (!allowed) {
+          const error =
+            'Selected model is excluded in Model Router Settings. Choose an allowed model or open Settings.';
+          return {
+            model: '',
+            thinking: req.thinkingEffort,
+            reason: error,
+            blocked: true,
+            error,
+          };
+        }
+      }
+      return new PassthroughModelRouter(this.catalog).resolveBeforeTurn(req);
+    }
+
     const classified = classifyModelCatalog(
       this.catalog.models.map((m) => m.id),
       Object.fromEntries(this.catalog.models.map((m) => [m.id, m.label])),
@@ -790,6 +921,15 @@ export class CrossVendorModelRouter implements ModelRouter {
     const hasImages =
       req.hasImages ??
       req.attachedFiles.some((f) => /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(f));
+
+    // Never seed fallback with catalog[0] / butler_a — empty catalog may use a
+    // non-Prism default only when that default itself is Auto-allowed.
+    const safeFallback =
+      [req.fallbackModelId, cfg.fallbackModelId, this.catalog.defaultModelId]
+        .map((id) => String(id || '').trim())
+        .find((id) => id && fallbackAllowedForAuto(id, exclusions)) ||
+      classified.find((m) => fallbackAllowedForAuto(m.id, exclusions))?.id ||
+      '';
 
     const routed = routeTurn({
       profile,
@@ -801,19 +941,31 @@ export class CrossVendorModelRouter implements ModelRouter {
       previousRoutedProfile: req.previousRoutedProfile,
       catalog: classified,
       exclusions,
-      fallbackModelId:
-        req.fallbackModelId ||
-        cfg.fallbackModelId ||
-        this.catalog.defaultModelId ||
-        this.catalog.models.find((m) => !/butler_|prism/i.test(m.id))?.id ||
-        this.catalog.models[0]?.id,
+      fallbackModelId: safeFallback || undefined,
       stickinessEnabled: req.stickinessEnabled ?? cfg.stickinessEnabled ?? true,
     });
 
+    if (routed.blocked || !routed.resolvedModelId.trim()) {
+      const error = routed.error || ALL_MODELS_EXCLUDED_ERROR;
+      return {
+        model: '',
+        thinking: req.thinkingEffort,
+        reason: error,
+        liveSwitchOnly: true,
+        autoProfile: profile,
+        profileLabel: autoProfileLabel(profile),
+        tier: routed.tier,
+        complexity: routed.complexity,
+        taskKind: routed.taskKind,
+        stickyReused: false,
+        blocked: true,
+        error,
+      };
+    }
+
+    // Validate only — never resolveOrDefault to catalog[0]/Prism after a concrete pick.
     const model =
-      this.catalog.validate(routed.resolvedModelId) ||
-      this.catalog.resolveOrDefault(routed.resolvedModelId) ||
-      routed.resolvedModelId;
+      this.catalog.validate(routed.resolvedModelId) || routed.resolvedModelId;
 
     // Auto owns effort unless the tab already has a manual effort override (non-empty).
     const manualEffort = (req.thinkingEffort ?? '').trim() as ThinkingEffort;

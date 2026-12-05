@@ -174,8 +174,8 @@ export interface ExclusionModelRef {
 
 /**
  * Whether a model may be used given live exclusions.
- * - Auto: Prism / butler / *prism* always blocked unless includeInternal.
- * - Vendor `prism` blocks all Prism entries.
+ * - Auto: Prism / butler / *prism* are ALWAYS filtered out (includeInternal is ignored).
+ * - Vendor `prism` blocks all Prism entries in the composer picker.
  * - Vendor `anthropic` / `openai` also block matching Prism (Claude)/(GPT) entries.
  */
 export function isModelAllowed(
@@ -188,8 +188,9 @@ export function isModelAllowed(
   const internal = model.isInternal ?? prism;
 
   if (forAuto) {
+    // Never Auto-route to Prism / butler_* / *prism*, even if Prism vendor is enabled.
     if (internal || prism) {
-      if (!exclusions?.includeInternal) return false;
+      return false;
     }
     if (!exclusions?.includeLongContext && model.isLongContext) {
       return false;

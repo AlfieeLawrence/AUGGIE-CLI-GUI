@@ -1908,7 +1908,10 @@ function renderPanels(): void {
   }
 }
 
-function showBanner(message: string): void {
+function showBanner(
+  message: string,
+  opts?: { openSettings?: boolean },
+): void {
   bannerHost.innerHTML = '';
   const soft =
     /native session resume failed|ui history is unchanged|started a fresh acp session/i.test(
@@ -1916,6 +1919,19 @@ function showBanner(message: string): void {
     );
   const banner = el('div', soft ? 'banner soft' : 'banner');
   banner.appendChild(el('span', '', message));
+  if (opts?.openSettings) {
+    const open = el('button', 'text-btn', 'Open Settings') as HTMLButtonElement;
+    open.type = 'button';
+    open.addEventListener('click', () => {
+      bannerHost.innerHTML = '';
+      state.settingsOpen = true;
+      state.historyOpen = false;
+      state.mcpOpen = false;
+      renderPanels();
+      post({ type: 'settings:action', op: 'get' });
+    });
+    banner.appendChild(open);
+  }
   const dismiss = el('button', '', '✕') as HTMLButtonElement;
   dismiss.type = 'button';
   dismiss.addEventListener('click', () => {
@@ -1923,6 +1939,27 @@ function showBanner(message: string): void {
   });
   banner.appendChild(dismiss);
   bannerHost.appendChild(banner);
+}
+
+/** Undo optimistic send UI when host aborts before ACP prompt. */
+function restoreComposerAfterAbort(text: string): void {
+  const last = transcript.querySelector('.msg.user:last-of-type') as HTMLElement | null;
+  if (last) {
+    const body = last.querySelector('.user-body');
+    if (body && body.textContent === text) {
+      last.remove();
+    }
+  }
+  if (!transcript.querySelector('.msg')) {
+    showEmptyState();
+  }
+  clearLiveTurn();
+  assistantEl = null;
+  state.streamPlain = '';
+  state.streamTurnId = '';
+  textarea.value = text;
+  autosize();
+  textarea.focus();
 }
 
 function closeSuggest(): void {
@@ -2216,7 +2253,10 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     }
     case 'error:banner':
-      showBanner(msg.message);
+      if (msg.restoreComposerText) {
+        restoreComposerAfterAbort(msg.restoreComposerText);
+      }
+      showBanner(msg.message, { openSettings: Boolean(msg.openSettings) });
       break;
     case 'feed:divider':
       appendDivider(msg.text, msg.reason);

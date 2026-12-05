@@ -38,6 +38,7 @@ import { updateExtConfigIfChanged } from './extensionConfig';
 import {
   CrossVendorModelRouter,
   detectHasImages,
+  evaluateSendRouteDecision,
   filterCatalogForAuto,
   normalizeAutoProfile,
   classifyModelCatalog,
@@ -46,6 +47,7 @@ import {
   type RouterRuntimeConfig,
 } from './modelRouter';
 import {
+  filterModelsForAuto,
   normalizeExcludedModels,
   normalizeExcludedVendors,
 } from './routerExclusions';
@@ -431,6 +433,37 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.runningThreadId || this.activeThreadId,
       this.readGlobalPermissionPreset(),
     );
+  }
+
+  /**
+   * Subtle composer banner when Auto is selected but every Auto candidate is excluded.
+   * Cleared automatically when exclusions allow at least one model (or selection is manual).
+   */
+  private pushComposerExclusionHint(): void {
+    const selection = (this.activeModel || '').trim();
+    if (!normalizeAutoProfile(selection)) {
+      // Do not clobber unrelated composer hints (e.g. unsaved editor) on manual tabs.
+      return;
+    }
+    const excl = this.readRouterRuntimeConfig().exclusions;
+    const catalog = this.catalog.models;
+    if (!catalog.length) {
+      this.post({ type: 'composer:hint', message: undefined });
+      return;
+    }
+    const allowed = filterModelsForAuto(
+      catalog.map((m) => ({ id: m.id, label: m.label })),
+      excl,
+    );
+    if (!allowed.length) {
+      this.post({
+        type: 'composer:hint',
+        message:
+          'No models available — all vendors/models are excluded in Settings',
+      });
+    } else {
+      this.post({ type: 'composer:hint', message: undefined });
+    }
   }
 
   private pushComposerPrefsToWebview(): void {
@@ -991,6 +1024,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.syncActiveTabPrefsFromComposer();
 
     const tabPrefs = this.openTabPrefs.get(threadId);
+    const runtimeCfg = this.readRouterRuntimeConfig();
     const decision = this.router.resolveBeforeTurn({
       prompt: msg.text,
       attachedFiles: msg.attachedFiles,
@@ -1003,17 +1037,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       previousRoutedModelId: autoProfile ? tabPrefs?.lastRoutedModelId : undefined,
       previousRoutedProfile: autoProfile ? tabPrefs?.lastRoutedProfile : undefined,
       hasImages: detectHasImages(msg.attachedFiles, msg.text),
-      stickinessEnabled: this.readRouterRuntimeConfig().stickinessEnabled,
-      exclusions: this.readRouterRuntimeConfig().exclusions,
+      stickinessEnabled: runtimeCfg.stickinessEnabled,
+      exclusions: runtimeCfg.exclusions,
       fallbackModelId: this.catalog.defaultModelId,
     });
 
-    if (!decision.model) {
+    const gate = evaluateSendRouteDecision(decision);
+    if (gate.abort) {
+      if (gate.allExcluded) {
+        acpLog.warn('router.blocked', {
+          excludedVendors: runtimeCfg.exclusions?.excludedVendors ?? [],
+          excludedModels: runtimeCfg.exclusions?.excludedModels ?? [],
+          catalogCount: this.catalog.models.length,
+          profile: autoProfile || selection,
+        });
+      }
       this.post({
         type: 'error:banner',
-        message: 'No models available from Auggie. Run `auggie login`, then Reload Session.',
+        message: gate.error || 'Unable to route this turn.',
         recoverable: true,
+        restoreComposerText: msg.text,
+        openSettings: Boolean(gate.openSettings),
       });
+      this.pushComposerExclusionHint();
       return;
     }
 
@@ -2352,6 +2398,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         permissionPreset: this.permissionPreset,
         applyDefaults: Boolean(opts?.applyDefaults),
       });
+      this.pushComposerExclusionHint();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.post({
@@ -2588,6 +2635,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           ),
           excludedModels: list,
         });
+        this.pushComposerExclusionHint();
         break;
       }
       case 'setRouterExcludedVendors': {
@@ -2599,6 +2647,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             vscode.workspace.getConfiguration('auggieChat').get<string[]>('routerExcludedModels'),
           ),
         });
+        this.pushComposerExclusionHint();
         break;
       }
       case 'setRouterInclude500k':

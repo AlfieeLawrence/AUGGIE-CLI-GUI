@@ -301,6 +301,10 @@ export type HostToWebviewMessage =
       type: 'error:banner';
       message: string;
       recoverable: boolean;
+      /** Restore composer draft after an aborted send (optimistic clear). */
+      restoreComposerText?: string;
+      /** Show an "Open Settings" action on the banner. */
+      openSettings?: boolean;
     }
   | {
       /** Subtle non-blocking hint above the composer (e.g. unsaved editor). */

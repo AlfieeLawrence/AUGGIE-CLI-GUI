@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  ALL_MODELS_EXCLUDED_ERROR,
   autoProfileLabel,
   classifyModelCatalog,
   classifyOneModel,
   compareVersions,
+  evaluateSendRouteDecision,
   filterCatalogForAuto,
   isVirtualAutoModel,
   normalizeAutoProfile,
   routeTurn,
   scoreTaskSignals,
   shortModelId,
+  shouldAbortTurn,
   type ClassifiedModel,
 } from './modelRouter';
 
@@ -398,7 +401,7 @@ test('code-writing prompts score standard coding across Auto profiles', () => {
   assert.equal(max.tier, 3, `max tier=${max.tier}`);
 });
 
-test('empty catalog falls back without throwing', () => {
+test('empty catalog falls back without throwing when fallback is Auto-allowed', () => {
   const result = routeTurn({
     profile: 'auto:regular',
     promptText: 'hello',
@@ -410,6 +413,138 @@ test('empty catalog falls back without throwing', () => {
   });
   assert.equal(result.resolvedModelId, 'augment/gpt-6-luna');
   assert.equal(result.tier, 0);
+  assert.equal(result.blocked, undefined);
+});
+
+test('empty catalog blocks when fallback is excluded or Prism', () => {
+  const excludedFallback = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'hello',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog: [],
+    fallbackModelId: 'augment/gpt-6-luna',
+    exclusions: { excludedVendors: ['openai', 'anthropic', 'google', 'xai', 'prism'] },
+  });
+  assert.equal(excludedFallback.blocked, true);
+  assert.equal(excludedFallback.resolvedModelId, '');
+  assert.ok(!/butler_|prism/i.test(excludedFallback.resolvedModelId));
+
+  const prismFallback = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'hello',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog: [],
+    fallbackModelId: 'augment/butler_a',
+  });
+  assert.equal(prismFallback.blocked, true);
+  assert.equal(prismFallback.resolvedModelId, '');
+});
+
+test('all vendors excluded never selects butler_a / Prism and blocks send', () => {
+  const labels: Record<string, string> = {
+    butler_a: 'Prism (Claude)',
+    butler_b: 'Prism (GPT)',
+  };
+  // Catalog intentionally starts with Prism entries like live ACP.
+  const ids = [
+    'augment/butler_a',
+    'augment/butler_b',
+    ...AUGGIE_123_CATALOG.filter((id) => !/^butler_/i.test(id)),
+  ];
+  const catalog = classifyModelCatalog(ids, {
+    ...labels,
+    'augment/butler_a': 'Prism (Claude)',
+    'augment/butler_b': 'Prism (GPT)',
+  });
+  assert.equal(catalog[0]?.id, 'augment/butler_a');
+
+  const allVendors = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'Implement a medium coding change with unit tests',
+    attachedFileCount: 1,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    previousRoutedModelId: 'augment/butler_a',
+    exclusions: { excludedVendors: ['anthropic', 'openai', 'google', 'xai', 'prism'] },
+    fallbackModelId: 'augment/butler_a',
+  });
+  assert.equal(allVendors.blocked, true);
+  assert.equal(allVendors.resolvedModelId, '');
+  assert.equal(allVendors.error, ALL_MODELS_EXCLUDED_ERROR);
+  assert.ok(!/butler_|prism/i.test(allVendors.resolvedModelId));
+
+  const allModels = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'Implement a medium coding change with unit tests',
+    attachedFileCount: 1,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    exclusions: {
+      excludedModels: catalog.map((m) => m.id),
+    },
+    fallbackModelId: catalog[0]?.id,
+  });
+  assert.equal(allModels.blocked, true);
+  assert.equal(allModels.resolvedModelId, '');
+
+  const gate = evaluateSendRouteDecision({
+    model: allVendors.resolvedModelId,
+    blocked: allVendors.blocked,
+    error: allVendors.error,
+    reason: allVendors.reason,
+  });
+  assert.equal(gate.abort, true);
+  assert.equal(gate.openSettings, true);
+  assert.equal(gate.allExcluded, true);
+  assert.equal(shouldAbortTurn({ model: '', blocked: true, error: ALL_MODELS_EXCLUDED_ERROR }), true);
+
+  // includeInternal must NOT resurrect Prism for Auto.
+  const withInternal = filterCatalogForAuto(catalog, { includeInternal: true });
+  assert.ok(!withInternal.some((m) => m.isPrism || /butler_/i.test(m.id)));
+});
+
+test('re-enabling a single vendor unblocks Auto and stays in that pool', () => {
+  const catalog = classified();
+  const onlyXai = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'Implement a medium coding change with unit tests',
+    attachedFileCount: 1,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    exclusions: { excludedVendors: ['anthropic', 'openai', 'google', 'prism'] },
+  });
+  assert.equal(onlyXai.blocked, undefined);
+  assert.ok(onlyXai.resolvedModelId);
+  assert.equal(classifyOneModel(onlyXai.resolvedModelId).vendor, 'xai');
+  assert.ok(!/butler_|prism/i.test(onlyXai.resolvedModelId));
+
+  const onlyLuna = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'what is a changelog?',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    exclusions: {
+      excludedModels: catalog
+        .map((m) => m.id)
+        .filter((id) => shortModelId(id) !== 'gpt-6-luna'),
+    },
+  });
+  assert.equal(onlyLuna.blocked, undefined);
+  assert.equal(shortModelId(onlyLuna.resolvedModelId), 'gpt-6-luna');
+
+  assert.equal(
+    evaluateSendRouteDecision({ model: onlyXai.resolvedModelId }).abort,
+    false,
+  );
 });
 
 test('native ~/.augment defaultModel never accepts virtual auto:* ids', () => {
