@@ -13,6 +13,7 @@ import {
   removeLocalToolPermission,
   resolveNativeDefaults,
   setHomeCompactionEnabled,
+  setHomeDefaultThinkingLevel,
   updateHomeAugmentSettings,
 } from './augmentSettings';
 import {
@@ -24,6 +25,7 @@ import {
 import {
   resolveDefaultEffort,
   resolveDefaultModel,
+  shouldSeedComposerFromSettingsDefaults,
   type ThinkingEffort,
 } from './defaults';
 import { ModelCatalog } from './modelCatalog';
@@ -1514,32 +1516,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (!model || isVirtualAutoModel(model)) {
           break;
         }
+        // Persist only — never overwrite model/effort on open tabs with messages.
         updateHomeAugmentSettings({ defaultModel: model });
         // One source of truth: clear stale VS Code override.
         await vscode.workspace
           .getConfiguration('auggieChat')
           .update('defaultModel', '', vscode.ConfigurationTarget.Global);
-        this.applyDefaultsFromCatalog();
-        if (this.activeModel) {
-          try {
-            await this.transport.setModelBeforeTurn(
-              this.activeModel,
-              this.activeEffort || undefined,
-              { allowRespawn: true },
-            );
-          } catch {
-            // best-effort live apply
-          }
-        }
         break;
       }
       case 'setDefaultEffort': {
-        const effort = String(msg.value ?? '').trim();
-        updateHomeAugmentSettings({ defaultThinkingLevel: effort || 'medium' });
+        const effort = String(msg.value ?? '').trim() || 'medium';
+        const snap = loadAugmentSettings(root);
+        // Write defaultThinkingLevel AND sync matching reasoningEffortPreferences
+        // so a stale per-model entry cannot shadow the new default on next + tab.
+        setHomeDefaultThinkingLevel(effort, snap.defaultModel);
         await vscode.workspace
           .getConfiguration('auggieChat')
           .update('defaultEffort', '', vscode.ConfigurationTarget.Global);
-        this.applyDefaultsFromCatalog();
         break;
       }
       case 'setPermissionPreset': {
@@ -1592,8 +1585,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
     }
     this.post({ type: 'settings:state', settings: this.buildSettingsView() });
-    await this.refreshModels({ applyDefaults: true });
+    // Seed only untouched empty drafts; tabs with messages keep their selection.
+    // Future `+` drafts always reseed via newTask → refreshModels({ applyDefaults: true }).
+    const seed = shouldSeedComposerFromSettingsDefaults(this.activeTabMessageCount());
+    await this.refreshModels({ applyDefaults: seed });
     this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
+  }
+
+  /** Message count for the focused tab (draft or persisted). */
+  private activeTabMessageCount(): number {
+    const id = this.activeThreadId;
+    if (!id) {
+      return 0;
+    }
+    if (this.draftThread?.id === id) {
+      return this.draftThread.messages.length;
+    }
+    return this.threads.get(id)?.messages.length ?? 0;
   }
 
   private async refreshSessions(): Promise<void> {

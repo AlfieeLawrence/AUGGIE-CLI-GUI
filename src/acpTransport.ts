@@ -391,7 +391,24 @@ export class AcpTransport {
 
       let effortOk = !thinkingChanged;
       if (thinkingChanged && thinking) {
-        effortOk = await this.trySetLiveThought(thinking);
+        const targets = resolveConfigTargets(this.configOptions);
+        const thoughtValues = flattenSelectValues(targets.thoughtOption);
+        if (!targets.thoughtOption || thoughtValues.length === 0) {
+          // No thought_level select values — try model:effort, else keep options.thinking
+          // for the next respawn which passes `--thinking <level>`.
+          const combined = `${concrete}:${thinking.trim()}`;
+          effortOk = await this.trySetLiveModel(combined);
+          if (!effortOk) {
+            acpLog.warn('thoughtValues empty; effort deferred to --thinking on respawn', {
+              model: concrete,
+              thinking,
+            });
+            // options.thinking already updated above; do not fail the live model switch.
+            effortOk = true;
+          }
+        } else {
+          effortOk = await this.trySetLiveThought(thinking);
+        }
       }
 
       // Effort-only failure must NOT tear down a live session that already has context.

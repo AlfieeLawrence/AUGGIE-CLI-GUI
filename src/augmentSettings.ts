@@ -295,6 +295,26 @@ function snapshotFromMerged(
 }
 
 /**
+ * True when a reasoningEffortPreferences key refers to the given model id.
+ * Keys may be plain ids or JSON-stringified ["provider","model"] pairs.
+ */
+export function preferenceKeyMatchesModel(key: string, modelId: string): boolean {
+  const id = modelId.trim();
+  if (!id || !key) {
+    return false;
+  }
+  if (key === id || key.includes(id)) {
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(key);
+    return Array.isArray(parsed) && parsed.some((p) => String(p) === id);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Resolve native default model + effort from merged Augment settings.
  * Effort prefers per-model reasoningEffortPreferences, else defaultThinkingLevel.
  */
@@ -306,20 +326,12 @@ export function resolveNativeDefaults(
   const id = (modelId || model || '').trim();
   let effort: string | undefined;
   if (id && settings.reasoningEffortPreferences) {
-    // Keys may be plain model ids or JSON-stringified ["provider","model"] pairs.
     const prefs = settings.reasoningEffortPreferences;
     effort =
       prefs[id] ||
-      Object.entries(prefs).find(([key, value]) => {
-        if (typeof value !== 'string') return false;
-        if (key.includes(id)) return true;
-        try {
-          const parsed = JSON.parse(key);
-          return Array.isArray(parsed) && parsed.some((p) => String(p) === id);
-        } catch {
-          return false;
-        }
-      })?.[1];
+      Object.entries(prefs).find(
+        ([key, value]) => typeof value === 'string' && preferenceKeyMatchesModel(key, id),
+      )?.[1];
   }
   if (!effort) {
     effort = settings.defaultThinkingLevel;
@@ -331,6 +343,50 @@ export function resolveNativeDefaults(
 export function updateHomeAugmentSettings(patch: Record<string, unknown>): string {
   const homePath = HOME_SETTINGS();
   writeJsoncMerged(homePath, patch);
+  return homePath;
+}
+
+/**
+ * Build the settings patch for a new Default Thinking Level.
+ * Updates matching reasoningEffortPreferences entries for `modelId` (or existing
+ * defaultModel) so a stale per-model value cannot shadow defaultThinkingLevel.
+ */
+export function buildDefaultThinkingLevelPatch(
+  existing: Record<string, unknown>,
+  level: string,
+  modelId?: string,
+): Record<string, unknown> {
+  const effort = (level || 'medium').trim() || 'medium';
+  const model = (modelId || asString(existing.defaultModel) || '').trim();
+
+  const prefsRaw = existing.reasoningEffortPreferences;
+  const prefs: Record<string, string> =
+    prefsRaw && typeof prefsRaw === 'object' && !Array.isArray(prefsRaw)
+      ? { ...(prefsRaw as Record<string, string>) }
+      : {};
+
+  if (model) {
+    const matching = Object.keys(prefs).filter((key) => preferenceKeyMatchesModel(key, model));
+    for (const key of matching) {
+      prefs[key] = effort;
+    }
+  }
+
+  const patch: Record<string, unknown> = { defaultThinkingLevel: effort };
+  if (Object.keys(prefs).length) {
+    patch.reasoningEffortPreferences = prefs;
+  }
+  return patch;
+}
+
+/**
+ * Write defaultThinkingLevel and sync matching reasoningEffortPreferences
+ * for the current default model so a stale per-model entry cannot shadow the new default.
+ */
+export function setHomeDefaultThinkingLevel(level: string, modelId?: string): string {
+  const homePath = HOME_SETTINGS();
+  const existing = readJsoncFile(homePath) ?? {};
+  writeJsoncMerged(homePath, buildDefaultThinkingLevelPatch(existing, level, modelId));
   return homePath;
 }
 

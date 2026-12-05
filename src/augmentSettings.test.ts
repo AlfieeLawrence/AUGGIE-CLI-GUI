@@ -5,13 +5,16 @@ import * as path from 'path';
 import test from 'node:test';
 import {
   allowToolInWorkspaceLocal,
+  buildDefaultThinkingLevelPatch,
   loadAugmentSettingsFromPaths,
   normalizeToolPermissions,
   parseJsonc,
+  preferenceKeyMatchesModel,
   resolveNativeDefaults,
   updateHomeAugmentSettings,
   writeJsoncMerged,
 } from './augmentSettings';
+import { shouldSeedComposerFromSettingsDefaults } from './defaults';
 
 test('parseJsonc tolerates comments and trailing commas', () => {
   const parsed = parseJsonc(`{
@@ -117,6 +120,74 @@ test('resolveNativeDefaults prefers reasoningEffortPreferences for model', () =>
   );
   assert.equal(resolved.model, 'grok-4-7');
   assert.equal(resolved.effort, 'medium');
+});
+
+test('preferenceKeyMatchesModel accepts plain and JSON-pair keys', () => {
+  assert.equal(preferenceKeyMatchesModel('grok-4-7', 'grok-4-7'), true);
+  assert.equal(preferenceKeyMatchesModel('["augment","grok-4-7"]', 'grok-4-7'), true);
+  assert.equal(preferenceKeyMatchesModel('other', 'grok-4-7'), false);
+});
+
+test('changing defaultThinkingLevel syncs prefs so grok-4-7 resolves to low', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auggie-effort-default-'));
+  const homePath = path.join(root, 'settings.json');
+  const existing = {
+    defaultModel: 'grok-4-7',
+    defaultThinkingLevel: 'medium',
+    reasoningEffortPreferences: {
+      '["augment","grok-4-7"]': 'medium',
+      'other-model': 'high',
+    },
+    mcpServers: { keep: true },
+  };
+  fs.writeFileSync(homePath, JSON.stringify(existing, null, 2), 'utf8');
+
+  const patch = buildDefaultThinkingLevelPatch(existing, 'low', 'grok-4-7');
+  writeJsoncMerged(homePath, patch);
+
+  const written = JSON.parse(fs.readFileSync(homePath, 'utf8')) as {
+    defaultModel: string;
+    defaultThinkingLevel: string;
+    reasoningEffortPreferences: Record<string, string>;
+    mcpServers: { keep: boolean };
+  };
+  assert.equal(written.defaultThinkingLevel, 'low');
+  assert.equal(written.reasoningEffortPreferences['["augment","grok-4-7"]'], 'low');
+  assert.equal(written.reasoningEffortPreferences['other-model'], 'high');
+  assert.equal(written.mcpServers.keep, true);
+
+  const snap = loadAugmentSettingsFromPaths({ homePath });
+  const resolved = resolveNativeDefaults(snap, 'grok-4-7');
+  assert.equal(resolved.model, 'grok-4-7');
+  assert.equal(resolved.effort, 'low');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('changing defaultModel leaves message tabs untouched; empty drafts may seed', () => {
+  // Changing Default Model / Effort must not overwrite tabs that already have messages.
+  assert.equal(shouldSeedComposerFromSettingsDefaults(3), false);
+  assert.equal(shouldSeedComposerFromSettingsDefaults(1), false);
+  // Untouched empty draft (and the next + tab via newTask) may adopt the new default.
+  assert.equal(shouldSeedComposerFromSettingsDefaults(0), true);
+
+  // Persistence itself only writes settings — composer seeding is gated separately.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auggie-default-model-'));
+  const homePath = path.join(root, 'settings.json');
+  fs.writeFileSync(
+    homePath,
+    JSON.stringify({ defaultModel: 'grok-4-6', defaultThinkingLevel: 'medium' }, null, 2),
+    'utf8',
+  );
+  writeJsoncMerged(homePath, { defaultModel: 'grok-4-7' });
+  const written = JSON.parse(fs.readFileSync(homePath, 'utf8')) as {
+    defaultModel: string;
+    defaultThinkingLevel: string;
+  };
+  assert.equal(written.defaultModel, 'grok-4-7');
+  assert.equal(written.defaultThinkingLevel, 'medium');
+  // Open tabs with messages would keep their selection because seed=false.
+  assert.equal(shouldSeedComposerFromSettingsDefaults(5), false);
+  fs.rmSync(root, { recursive: true, force: true });
 });
 
 test('allowToolInWorkspaceLocal writes object-schema toolPermissions', () => {

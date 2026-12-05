@@ -87,3 +87,12 @@ export function formatModelEffortBadge(
   }
   return `${model} · ${e}`;
 }
+
+/**
+ * Settings Default Model / Default Thinking Level may seed only empty drafts
+ * (0 messages). Tabs with messages keep their composer selection; `newTask` (+)
+ * always reseeds from ~/.augment/settings.json for the next draft.
+ */
+export function shouldSeedComposerFromSettingsDefaults(messageCount: number): boolean {
+  return !(Number(messageCount) > 0);
+}

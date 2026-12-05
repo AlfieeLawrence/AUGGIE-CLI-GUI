@@ -4,6 +4,7 @@ import {
   formatModelEffortBadge,
   resolveDefaultEffort,
   resolveDefaultModel,
+  shouldSeedComposerFromSettingsDefaults,
 } from './defaults';
 
 test('resolveDefaultModel validates preferred then falls back', () => {
@@ -27,4 +28,9 @@ test('resolveDefaultEffort respects supported levels with safe fallback', () => 
 test('formatModelEffortBadge', () => {
   assert.equal(formatModelEffortBadge('Opus', 'medium'), 'Opus · medium');
   assert.equal(formatModelEffortBadge('Opus', ''), 'Opus');
+});
+
+test('shouldSeedComposerFromSettingsDefaults leaves message tabs alone', () => {
+  assert.equal(shouldSeedComposerFromSettingsDefaults(2), false);
+  assert.equal(shouldSeedComposerFromSettingsDefaults(0), true);
 });
