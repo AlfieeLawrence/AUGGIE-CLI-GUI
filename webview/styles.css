@@ -484,8 +484,12 @@ button, select, textarea, input {
   color: var(--muted);
 }
 .banner.hidden,
-#busy-elsewhere-banner.hidden {
+#busy-elsewhere-banner.hidden,
+#composer-hint.hidden {
   display: none;
+}
+#composer-hint {
+  margin: 0 8px 6px;
 }
 .banner button {
   margin-left: auto;

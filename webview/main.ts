@@ -235,6 +235,9 @@ busyBanner.appendChild(
     'Another tab is running or awaiting approval — click the active tab to respond or stop',
   ),
 );
+const composerHint = el('div', 'banner soft hidden');
+composerHint.id = 'composer-hint';
+composerHint.appendChild(el('span', '', ''));
 const transcript = el('div', 'transcript');
 const reviewDock = el('div', 'review-dock hidden');
 const approvalDock = el('div', 'approval-dock hidden');
@@ -327,7 +330,7 @@ ctxPopover.id = 'ctx-popover';
 const suggest = el('div', 'suggest');
 
 composerCard.append(textarea, footer, ctxPopover, suggest);
-composerWrap.appendChild(composerCard);
+composerWrap.append(composerHint, composerCard);
 
 app.append(
   tabBar,
@@ -1720,6 +1723,15 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     case 'files:picked':
       insertPickedFiles(msg.files);
       break;
+    case 'composer:hint': {
+      const hint = msg.message?.trim();
+      const span = composerHint.querySelector('span');
+      if (span) {
+        span.textContent = hint || '';
+      }
+      composerHint.classList.toggle('hidden', !hint);
+      break;
+    }
     case 'error:banner':
       showBanner(msg.message);
       break;

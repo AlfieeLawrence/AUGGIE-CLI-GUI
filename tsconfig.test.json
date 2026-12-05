@@ -4,6 +4,7 @@
     "src/reviewTracker.ts",
     "src/reviewTracker.test.ts",
     "src/reviewIsolation.test.ts",
+    "src/diskReview.test.ts",
     "src/beforeBaseline.ts",
     "src/beforeBaseline.test.ts",
     "src/stepSummary.ts",

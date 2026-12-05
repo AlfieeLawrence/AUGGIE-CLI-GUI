@@ -92,6 +92,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private runningThreadId?: string;
   /** Live turn steps (display-only); flushed onto the assistant message on finalize. */
   private readonly currentTurnSteps = new Map<string, StepSummary>();
+  /** Edit/write paths reported by tool steps this turn — used for Change Tracker reconcile. */
+  private readonly turnEditPaths = new Set<string>();
   /** Native ACP resume fell back to a fresh session while UI history remains. */
   private freshContext = false;
 
@@ -426,6 +428,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         this.post({ type: 'review:files', files });
       });
+      this.review.setOnDirtyConflict(({ path: rel, absPath }) => {
+        void this.notifyDirtyEditorConflict(rel, absPath);
+      });
       // Reload only restores this VS Code session's in-memory map — never disk.
       if (this.activeThreadId) {
         this.review.importSnapshots(this.reviewByThread.get(this.activeThreadId));
@@ -558,11 +563,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.approvalsByThread.clearAll();
           this.transport.cancelAllPendingPermissions();
           await this.transport.stop();
-          this.review?.endTurn();
+          await this.review?.endTurn([...this.turnEditPaths]);
+          this.turnEditPaths.clear();
           this.finalizeAssistantTurn();
           this.runningThreadId = undefined;
           this.post({ type: 'approval:clear' });
           this.syncApprovalsForActiveThread();
+          this.post({ type: 'composer:hint' });
           this.postTurnState('idle');
           break;
         case 'tool:approve':
@@ -700,9 +707,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.threads.appendMessage(threadId, { role: 'user', text: msg.text, turnId });
     this.pushThreads();
 
-    // Snapshot dirty/untracked working-tree files before Auggie runs so Undo
-    // restores pre-turn content (never HEAD) for already-dirty paths.
+    // Snapshot on-disk baselines before Auggie runs (never dirty TextDocument buffers).
+    this.turnEditPaths.clear();
     await this.review?.startTurn();
+    this.maybeHintUnsavedActiveEditor();
     this.postTurnState('running', decision.reason);
 
     // User text + @-file references only — never assemble system prompts.
@@ -721,7 +729,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.post({ type: 'error:banner', message, recoverable: true });
     } finally {
       this.finalizeAssistantTurn();
-      this.review?.endTurn();
+      await this.review?.endTurn([...this.turnEditPaths]);
+      this.turnEditPaths.clear();
       // Persist review under the thread that owned the turn (may not be visible).
       if (this.review) {
         this.reviewByThread.set(threadId, this.review.exportSnapshots());
@@ -736,7 +745,50 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.runningThreadId = undefined;
       this.pushThreads();
       await this.refreshStats();
+      this.post({ type: 'composer:hint' });
       this.postTurnState('idle', decision.reason);
+    }
+  }
+
+  private maybeHintUnsavedActiveEditor(): void {
+    const doc = vscode.window.activeTextEditor?.document;
+    if (!doc || doc.uri.scheme !== 'file' || !doc.isDirty) {
+      this.post({ type: 'composer:hint' });
+      return;
+    }
+    const root = this.workspaceRoot();
+    const rel = root
+      ? path.relative(root, doc.uri.fsPath).replace(/\\/g, '/')
+      : path.basename(doc.uri.fsPath);
+    if (!rel || rel.startsWith('..')) {
+      this.post({ type: 'composer:hint' });
+      return;
+    }
+    this.post({
+      type: 'composer:hint',
+      message: `${path.basename(rel)} has unsaved edits — Auggie reads the saved file on disk.`,
+    });
+  }
+
+  private async notifyDirtyEditorConflict(rel: string, absPath: string): Promise<void> {
+    const name = path.basename(rel);
+    const choice = await vscode.window.showInformationMessage(
+      `${name} was updated on disk by Auggie, but you have unsaved edits in the editor`,
+      'Reload from disk',
+      'Compare',
+    );
+    if (choice === 'Reload from disk') {
+      const doc = vscode.workspace.textDocuments.find(
+        (d) => d.uri.scheme === 'file' && path.resolve(d.uri.fsPath) === path.resolve(absPath),
+      );
+      if (doc) {
+        await vscode.window.showTextDocument(doc, { preview: false, preserveFocus: false });
+        await vscode.commands.executeCommand('workbench.action.files.revert');
+      }
+      return;
+    }
+    if (choice === 'Compare') {
+      await this.review?.openDiff(rel);
     }
   }
 
@@ -840,6 +892,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Persist only the lightweight StepSummary — never args payloads / stdout.
     const step = sanitizeStepSummary(event);
     upsertStep(this.currentTurnSteps, step);
+    if (step.kind === 'edit' && step.path) {
+      this.turnEditPaths.add(step.path);
+    }
     const ownerThreadId = this.runningThreadId || this.activeThreadId;
     if (ownerThreadId && this.currentTurnId) {
       this.threads.setTurnSteps(

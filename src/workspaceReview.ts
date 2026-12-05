@@ -9,7 +9,9 @@ import {
 import {
   ReviewTracker,
   normalizeRel,
+  reconcileDiskEdit,
   shouldIgnore,
+  toWorkspaceRel,
   type ReviewTrackerFs,
   type TrackedChange,
 } from './reviewTracker';
@@ -69,12 +71,17 @@ const nodeFs: ReviewTrackerFs = {
  */
 export class WorkspaceReview {
   private readonly workspaceRoot: string;
+  private readonly workspaceFolder: vscode.WorkspaceFolder | undefined;
   private watcher: vscode.FileSystemWatcher | undefined;
   private tracking = false;
   private readonly tracker: ReviewTracker;
   private onChange: ((files: ReviewFile[]) => void) | undefined;
+  private onDirtyConflict:
+    | ((info: { path: string; absPath: string }) => void)
+    | undefined;
+  private readonly dirtyConflictNotified = new Set<string>();
   /**
-   * Working-tree content for paths that were dirty/untracked at turn start.
+   * On-disk content for paths snapshotted at turn start.
    * Missing key + present in preTurnDirty ⇒ unreadable (binary/too large/deleted).
    */
   private readonly preTurnBaseline = new Map<string, string>();
@@ -82,12 +89,20 @@ export class WorkspaceReview {
   private readonly preTurnDirty = new Set<string>();
 
   constructor(workspaceRoot: string, fsImpl: ReviewTrackerFs = nodeFs) {
-    this.workspaceRoot = workspaceRoot;
-    this.tracker = new ReviewTracker(workspaceRoot, fsImpl, path.join);
+    this.workspaceRoot = path.resolve(workspaceRoot);
+    this.workspaceFolder = vscode.workspace.workspaceFolders?.find(
+      (f) => path.resolve(f.uri.fsPath) === this.workspaceRoot,
+    );
+    this.tracker = new ReviewTracker(this.workspaceRoot, fsImpl, path.join);
   }
 
   setOnChange(handler: (files: ReviewFile[]) => void): void {
     this.onChange = handler;
+  }
+
+  /** Fired when Auggie writes disk for a path that has unsaved editor edits. */
+  setOnDirtyConflict(handler: (info: { path: string; absPath: string }) => void): void {
+    this.onDirtyConflict = handler;
   }
 
   /**
@@ -99,15 +114,51 @@ export class WorkspaceReview {
     this.tracking = true;
     this.preTurnBaseline.clear();
     this.preTurnDirty.clear();
+    this.dirtyConflictNotified.clear();
     await this.capturePreTurnBaseline();
     this.ensureWatcher();
     this.emit();
   }
 
-  endTurn(): void {
-    // Stay tracking between turns so mid-chat file events still accumulate,
-    // but emit so the dock stays in sync after the agent finishes.
+  /**
+   * End-of-turn: reconcile any Edited step paths against disk so a missed
+   * watcher event can never hide an edit from the Change Tracker dock.
+   */
+  async endTurn(editedPaths?: string[]): Promise<void> {
+    if (editedPaths?.length) {
+      await this.reconcileEditedPaths(editedPaths);
+    }
+    // Stay tracking between turns so mid-chat file events still accumulate.
     this.emit();
+  }
+
+  /** Compare current on-disk content to recorded baselines for step-reported edits. */
+  async reconcileEditedPaths(editedPaths: string[]): Promise<void> {
+    for (const raw of editedPaths) {
+      const key = toWorkspaceRel(this.workspaceRoot, raw) ?? normalizeRel(raw);
+      if (!key || key.startsWith('..') || shouldIgnore(key)) {
+        continue;
+      }
+      const abs = path.join(this.workspaceRoot, key);
+      const after = await this.readDiskText(abs);
+      const existing = this.tracker.get(key);
+      let before = existing?.before;
+      if (before == null && this.preTurnBaseline.has(key)) {
+        before = this.preTurnBaseline.get(key)!;
+      }
+      if (before == null && !existing?.createdThisTurn) {
+        // Still no baseline — try git HEAD for clean files; otherwise leave null.
+        before = (await gitShow(this.workspaceRoot, key)) ?? undefined;
+      }
+      const changed = reconcileDiskEdit(this.tracker, key, before ?? null, after);
+      if (changed) {
+        this.maybeNotifyDirtyConflict(key, abs);
+        const change = this.tracker.get(key);
+        if (change?.before != null) {
+          setBeforeBaseline(key, change.before);
+        }
+      }
+    }
   }
 
   /** UI dock list (path + status + line counts). */
@@ -195,12 +246,15 @@ export class WorkspaceReview {
    */
   async searchFiles(query: string, limit = 40): Promise<string[]> {
     const q = query.trim().replace(/^@/, '');
-    const pattern = q ? `**/*${escapeGlob(q)}*` : '**/*';
+    const include = q ? `**/*${escapeGlob(q)}*` : '**/*';
     const exclude = `{${IGNORE_GLOBS.join(',')}}`;
+    const pattern = this.workspaceFolder
+      ? new vscode.RelativePattern(this.workspaceFolder, include)
+      : include;
     const uris = await vscode.workspace.findFiles(pattern, exclude, limit);
     return uris
-      .map((uri) => path.relative(this.workspaceRoot, uri.fsPath).replace(/\\/g, '/'))
-      .filter((rel) => rel && !rel.startsWith('..') && !shouldIgnore(rel))
+      .map((uri) => toWorkspaceRel(this.workspaceRoot, uri.fsPath))
+      .filter((rel): rel is string => typeof rel === 'string' && !shouldIgnore(rel))
       .sort((a, b) => a.length - b.length || a.localeCompare(b));
   }
 
@@ -217,33 +271,36 @@ export class WorkspaceReview {
     const git = await gitPorcelainDirtyPaths(this.workspaceRoot);
     if (git.ok) {
       for (const raw of git.paths) {
-        this.rememberPreTurnPath(raw);
+        await this.rememberPreTurnPath(raw);
       }
       return;
     }
 
     // Non-git workspace: never fall through to before=null for existing files.
-    // 1) Open VS Code text documents in this workspace
-    // 2) Small capped disk scan of text files
+    // Always snapshot on-disk bytes (never dirty TextDocument buffers) — Auggie reads disk.
     for (const doc of vscode.workspace.textDocuments) {
       if (doc.uri.scheme !== 'file') {
         continue;
       }
-      const rel = path.relative(this.workspaceRoot, doc.uri.fsPath).replace(/\\/g, '/');
-      if (!rel || rel.startsWith('..') || shouldIgnore(rel)) {
+      const rel = toWorkspaceRel(this.workspaceRoot, doc.uri.fsPath);
+      if (!rel || shouldIgnore(rel)) {
         continue;
       }
-      this.rememberPreTurnPath(rel, doc.isDirty ? doc.getText() : undefined);
+      await this.rememberPreTurnPath(rel);
     }
 
-    const scanned = await scanWorkspaceTextFiles(this.workspaceRoot, MAX_NONGIT_SCAN_FILES);
+    const scanned = await scanWorkspaceTextFiles(
+      this.workspaceRoot,
+      this.workspaceFolder,
+      MAX_NONGIT_SCAN_FILES,
+    );
     for (const rel of scanned) {
-      this.rememberPreTurnPath(rel);
+      await this.rememberPreTurnPath(rel);
     }
   }
 
-  private rememberPreTurnPath(raw: string, contentOverride?: string): void {
-    const key = normalizeRel(raw);
+  private async rememberPreTurnPath(raw: string): Promise<void> {
+    const key = toWorkspaceRel(this.workspaceRoot, raw) ?? normalizeRel(raw);
     if (!key || key.startsWith('..') || shouldIgnore(key)) {
       return;
     }
@@ -252,7 +309,7 @@ export class WorkspaceReview {
       return;
     }
     const abs = path.join(this.workspaceRoot, key);
-    const content = contentOverride ?? this.readWorkingTreeText(abs);
+    const content = await this.readDiskText(abs);
     if (content != null) {
       this.preTurnBaseline.set(key, content);
       setBeforeBaseline(key, content);
@@ -260,32 +317,17 @@ export class WorkspaceReview {
   }
 
   /**
-   * Prefer unsaved editor buffers; otherwise disk. Skip binaries and files > 2 MB.
+   * Always read the on-disk file. Never use dirty TextDocument.getText() —
+   * auggie --acp reads and writes the disk file.
    */
-  private readWorkingTreeText(abs: string): string | null {
+  private async readDiskText(abs: string): Promise<string | null> {
     try {
-      const resolved = path.resolve(abs);
-      for (const doc of vscode.workspace.textDocuments) {
-        if (doc.uri.scheme !== 'file') {
-          continue;
-        }
-        if (path.resolve(doc.uri.fsPath) !== resolved) {
-          continue;
-        }
-        if (doc.isDirty) {
-          return doc.getText();
-        }
-        break;
-      }
-      if (!fs.existsSync(abs)) {
-        return null;
-      }
-      const st = fs.statSync(abs);
+      const st = await fs.promises.stat(abs);
       if (!st.isFile() || st.size > MAX_BASELINE_BYTES) {
         return null;
       }
-      const buf = fs.readFileSync(abs);
-      if (buf.indexOf(0) !== -1) {
+      const buf = await fs.promises.readFile(abs);
+      if (buf.includes(0)) {
         return null;
       }
       return buf.toString('utf8');
@@ -294,11 +336,41 @@ export class WorkspaceReview {
     }
   }
 
+  private findDirtyOpenDoc(abs: string): vscode.TextDocument | undefined {
+    const resolved = path.resolve(abs);
+    for (const doc of vscode.workspace.textDocuments) {
+      if (doc.uri.scheme !== 'file') {
+        continue;
+      }
+      if (path.resolve(doc.uri.fsPath) !== resolved) {
+        continue;
+      }
+      if (doc.isDirty) {
+        return doc;
+      }
+    }
+    return undefined;
+  }
+
+  private maybeNotifyDirtyConflict(key: string, abs: string): void {
+    if (this.dirtyConflictNotified.has(key)) {
+      return;
+    }
+    if (!this.findDirtyOpenDoc(abs)) {
+      return;
+    }
+    this.dirtyConflictNotified.add(key);
+    this.onDirtyConflict?.({ path: key, absPath: abs });
+  }
+
   private ensureWatcher(): void {
     if (this.watcher) {
       return;
     }
-    const pattern = new vscode.RelativePattern(this.workspaceRoot, '**/*');
+    // Prefer WorkspaceFolder so roots with spaces resolve correctly.
+    const pattern = this.workspaceFolder
+      ? new vscode.RelativePattern(this.workspaceFolder, '**/*')
+      : new vscode.RelativePattern(this.workspaceRoot, '**/*');
     this.watcher = vscode.workspace.createFileSystemWatcher(pattern);
     this.watcher.onDidCreate((uri) => void this.onFsEvent(uri, 'added'));
     this.watcher.onDidChange((uri) => void this.onFsEvent(uri, 'modified'));
@@ -309,11 +381,10 @@ export class WorkspaceReview {
     if (!this.tracking) {
       return;
     }
-    const rel = path.relative(this.workspaceRoot, uri.fsPath).replace(/\\/g, '/');
-    if (!rel || rel.startsWith('..') || shouldIgnore(rel)) {
+    const key = toWorkspaceRel(this.workspaceRoot, uri.fsPath);
+    if (!key || shouldIgnore(key)) {
       return;
     }
-    const key = normalizeRel(rel);
     const abs = path.join(this.workspaceRoot, key);
     const existing = this.tracker.get(key);
 
@@ -321,7 +392,7 @@ export class WorkspaceReview {
 
     let afterContent: string | null = null;
     if (status !== 'deleted') {
-      afterContent = this.readWorkingTreeText(abs);
+      afterContent = await this.readDiskText(abs);
     }
 
     // If we already have a baseline, an "added" watcher event is really a modify/replace.
@@ -331,6 +402,13 @@ export class WorkspaceReview {
     }
 
     this.tracker.applyEvent(key, effectiveStatus, { beforeHint, afterContent });
+    if (status !== 'deleted') {
+      this.maybeNotifyDirtyConflict(key, abs);
+    }
+    const change = this.tracker.get(key);
+    if (change?.before != null) {
+      setBeforeBaseline(key, change.before);
+    }
     this.emit();
   }
 
@@ -357,20 +435,18 @@ export class WorkspaceReview {
       // Dirty/untracked / non-git pre-turn snapshot — never fall back to HEAD.
       return this.preTurnBaseline.has(key) ? this.preTurnBaseline.get(key)! : null;
     }
-    const abs = path.join(this.workspaceRoot, key);
-    if (fs.existsSync(abs)) {
-      // First reference during the turn: snapshot current disk/editor content once.
-      const snap = this.readWorkingTreeText(abs);
-      if (snap != null) {
-        this.preTurnDirty.add(key);
-        this.preTurnBaseline.set(key, snap);
-        setBeforeBaseline(key, snap);
-        return snap;
-      }
-    }
+    // Prefer git HEAD for clean tracked files (true pre-edit). Do NOT snapshot
+    // current disk here — by the time the watcher fires, Auggie may have already written.
     const head = await gitShow(this.workspaceRoot, key);
     if (head != null) {
       return head;
+    }
+    const abs = path.join(this.workspaceRoot, key);
+    if (fs.existsSync(abs)) {
+      // Non-git / untracked: if we somehow missed pre-turn capture, we cannot
+      // recover true before. Leave undefined so applyEvent can still record after;
+      // post-turn reconcile + step paths cover the dock.
+      return undefined;
     }
     // File did not exist — treat as created this turn.
     return null;
@@ -427,23 +503,30 @@ async function gitPorcelainDirtyPaths(
  * Best-effort scan of small non-git workspaces for text files to baseline.
  * Capped at `limit` files, each <= 2 MB, skipping ignore globs / binaries.
  */
-async function scanWorkspaceTextFiles(cwd: string, limit: number): Promise<string[]> {
+async function scanWorkspaceTextFiles(
+  cwd: string,
+  folder: vscode.WorkspaceFolder | undefined,
+  limit: number,
+): Promise<string[]> {
   const exclude = `{${IGNORE_GLOBS.join(',')}}`;
   try {
-    const uris = await vscode.workspace.findFiles('**/*', exclude, limit);
+    const pattern = folder
+      ? new vscode.RelativePattern(folder, '**/*')
+      : new vscode.RelativePattern(cwd, '**/*');
+    const uris = await vscode.workspace.findFiles(pattern, exclude, limit);
     const out: string[] = [];
     for (const uri of uris) {
-      const rel = path.relative(cwd, uri.fsPath).replace(/\\/g, '/');
-      if (!rel || rel.startsWith('..') || shouldIgnore(rel)) {
+      const rel = toWorkspaceRel(cwd, uri.fsPath);
+      if (!rel || shouldIgnore(rel)) {
         continue;
       }
       try {
-        const st = fs.statSync(uri.fsPath);
+        const st = await fs.promises.stat(uri.fsPath);
         if (!st.isFile() || st.size > MAX_BASELINE_BYTES) {
           continue;
         }
-        const buf = fs.readFileSync(uri.fsPath);
-        if (buf.indexOf(0) !== -1) {
+        const buf = await fs.promises.readFile(uri.fsPath);
+        if (buf.includes(0)) {
           continue;
         }
         out.push(rel);

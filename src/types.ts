@@ -278,6 +278,11 @@ export type HostToWebviewMessage =
       recoverable: boolean;
     }
   | {
+      /** Subtle non-blocking hint above the composer (e.g. unsaved editor). */
+      type: 'composer:hint';
+      message?: string;
+    }
+  | {
       type: 'models:catalog';
       models: CatalogModelInfo[];
       defaultModelId?: string;

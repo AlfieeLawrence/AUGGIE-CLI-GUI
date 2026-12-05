@@ -1,3 +1,4 @@
+import * as path from 'path';
 import type { ReviewFile, ReviewFileStatus } from './types';
 
 export interface TrackedChange {
@@ -211,7 +212,88 @@ export class ReviewTracker {
 }
 
 export function normalizeRel(p: string): string {
-  return p.replace(/\\/g, '/').replace(/^\.\/+/, '');
+  return p.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/\/+$/, '');
+}
+
+/**
+ * Resolve a path (absolute or relative) to a workspace-relative path.
+ * Handles roots with spaces (e.g. `augment-test-location local`).
+ * Returns undefined when outside the workspace.
+ */
+export function toWorkspaceRel(workspaceRoot: string, absOrRel: string): string | undefined {
+  const raw = absOrRel.trim().replace(/^file:\/\//i, '');
+  if (!raw) {
+    return undefined;
+  }
+  try {
+    const root = path.resolve(workspaceRoot);
+    const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw);
+    const rel = path.relative(root, abs).replace(/\\/g, '/');
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      return undefined;
+    }
+    return normalizeRel(rel);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Pure reconcile helper: if disk `after` differs from `before`, record a modified change.
+ * Used when a FileSystemWatcher event was missed but an Edited step reported the path.
+ */
+export function reconcileDiskEdit(
+  tracker: ReviewTracker,
+  relPath: string,
+  before: string | null | undefined,
+  after: string | null,
+): boolean {
+  const key = normalizeRel(relPath);
+  if (!key || shouldIgnore(key)) {
+    return false;
+  }
+  const existing = tracker.get(key);
+  const baseline = existing?.before ?? before ?? null;
+
+  // Disk matches baseline again — clear pending entry (net-zero).
+  if (after != null && baseline != null && baseline === after) {
+    if (existing) {
+      tracker.keep([key]);
+      return true;
+    }
+    return false;
+  }
+
+  if (existing?.before != null && existing.after != null && existing.before !== existing.after) {
+    // Already tracked with a real diff — refresh after if disk moved again.
+    if (after != null && existing.after !== after) {
+      tracker.applyEvent(key, 'modified', { afterContent: after });
+      return true;
+    }
+    return false;
+  }
+  if (after == null) {
+    if (before != null || existing?.before != null) {
+      tracker.applyEvent(key, 'deleted', {
+        beforeHint: existing?.before ?? before ?? null,
+      });
+      return true;
+    }
+    return false;
+  }
+  if (baseline == null && !existing) {
+    // No baseline — treat as added when we never saw the file.
+    tracker.applyEvent(key, before == null ? 'added' : 'modified', {
+      beforeHint: before ?? null,
+      afterContent: after,
+    });
+    return Boolean(tracker.get(key));
+  }
+  tracker.applyEvent(key, 'modified', {
+    beforeHint: baseline,
+    afterContent: after,
+  });
+  return Boolean(tracker.get(key));
 }
 
 export function shouldIgnore(rel: string): boolean {
