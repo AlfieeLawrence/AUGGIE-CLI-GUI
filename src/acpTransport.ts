@@ -20,7 +20,7 @@ import {
   type SessionBootstrap,
 } from './sdkPermissionBridge';
 import { isSessionFilePath, isSessionUuid, sessionFileHasContent } from './sessionFiles';
-import { formatToolArgsPreview, isExecuteToolMeta } from './mcpGuardrails';
+import { formatToolArgsPreview, isExecuteToolMeta, redactSecrets } from './mcpGuardrails';
 import {
   listLocalToolPermissions,
 } from './augmentSettings';
@@ -33,6 +33,7 @@ import {
 import { rejectAllPendingPermissionWaiters } from './pendingApprovals';
 import { classifyStepKind, isSyntheticApprovalEcho, type StepKind } from './stepSummary';
 import type { TaskTerminalService } from './taskTerminal';
+import { ToolCallCache, type MergedToolCall } from './toolCallCache';
 import { canonicalToolName, workspaceAllowedToolSet } from './toolIdentity';
 import type { PendingApproval, StepStatus } from './types';
 import { formatApprovalDisplay } from './approvalDisplay';
@@ -123,6 +124,8 @@ export class AcpTransport {
   /** In-memory "Allow for session" tool names — cleared on New Chat / dispose. */
   private readonly sessionAllowedTools = new Set<string>();
   private readonly seenToolCalls = new Set<string>();
+  /** Per-session merge of tool_call / tool_call_update fields by toolCallId. */
+  private readonly toolCallCache = new ToolCallCache();
   private startGeneration = 0;
   private lifecycleQueue: Promise<void> = Promise.resolve();
   private configOptions: SessionConfigOption[] = [];
@@ -276,6 +279,7 @@ export class AcpTransport {
       }
       this.runtimeAcpSessionId = undefined;
       this.sessionAllowedTools.clear();
+      this.toolCallCache.clear();
       this.options = {
         ...this.options,
         sessionId: undefined,
@@ -826,6 +830,7 @@ export class AcpTransport {
   async dispose(): Promise<void> {
     this.startGeneration += 1;
     this.sessionAllowedTools.clear();
+    this.toolCallCache.clear();
     try {
       await this.stop();
     } catch {
@@ -841,6 +846,7 @@ export class AcpTransport {
     // Keep runtimeAcpSessionId until a successful respawn replaces it — callers may
     // have already copied it into forkFrom before close.
     this.cancelAllPendingPermissions();
+    this.toolCallCache.clear();
     if (!client) {
       return;
     }
@@ -977,18 +983,25 @@ export class AcpTransport {
       options.find((o) => o.kind === 'reject_once') ??
       options.find((o) => o.kind === 'reject_always');
 
-    const tool = (request.toolCall ?? {}) as Record<string, unknown>;
-    const kind = String(tool.kind ?? '');
-    const rawToolName = String(tool.name ?? '');
-    const title = String(tool.title ?? tool.name ?? 'Tool request');
-    const command = extractCommand(tool.rawInput);
-    const filePath = extractFilePath(tool.rawInput, tool.locations);
-    const toolName = canonicalToolName({
+    // Sparse ToolCallUpdate — hydrate from earlier session/update tool_call* by id.
+    const sparse = (request.toolCall ?? {}) as Record<string, unknown>;
+    const merged = this.toolCallCache.mergeForPermission(sparse);
+    const built = this.buildApprovalFromMerged(merged, { options });
+
+    this.logPermissionDiagnostic(sparse, merged, request);
+
+    const {
+      callId,
       kind,
-      toolName: rawToolName,
       title,
-      command: command || undefined,
-    });
+      toolName,
+      command,
+      filePath,
+      argsPreview,
+      display,
+      stepKind,
+    } = built;
+
     const preset: PermissionPreset =
       this.options?.permissionPreset === 'strict'
         ? 'strict'
@@ -996,32 +1009,11 @@ export class AcpTransport {
           ? 'autopilot'
           : 'assisted';
 
-    const callId = String(tool.toolCallId ?? `perm-${Date.now()}`);
-    const argsPreview = formatToolArgsPreview(tool.rawInput);
-    const display = formatApprovalDisplay({
-      kind,
-      toolName,
-      title,
-      command: command || undefined,
-      path: filePath,
-      argsPreview,
-      detail: title,
-      workspaceRoot: this.options?.workspaceRoot,
-    });
-    const label = display.headline;
-    const stepKind = classifyStepKind({
-      kind,
-      toolName,
-      title,
-      command: command || undefined,
-      path: filePath,
-    });
-
     const workspaceAllowed = this.options?.workspaceRoot
       ? workspaceAllowedToolSet(listLocalToolPermissions(this.options.workspaceRoot))
       : undefined;
 
-    // Path-gated Assisted policy lives here (handler installed via sdkPermissionBridge).
+    // Path-gated Assisted policy — evaluate AFTER merge so kind/path/toolName are real.
     const auto = allow
       ? shouldAutoAllowPermission({
           preset,
@@ -1043,7 +1035,7 @@ export class AcpTransport {
       this.handlers?.onStep({
         callId,
         status: 'running',
-        label,
+        label: display.headline,
         command: command || undefined,
         path: filePath,
         kind: stepKind,
@@ -1061,7 +1053,7 @@ export class AcpTransport {
     this.handlers?.onStep({
       callId,
       status: 'running',
-      label,
+      label: display.headline,
       command: command || undefined,
       path: filePath,
       kind: command ? 'command' : stepKind === 'read' ? 'other' : stepKind,
@@ -1069,23 +1061,7 @@ export class AcpTransport {
       argsPreview,
     });
 
-    const approval: PendingApproval = {
-      requestId: callId,
-      callId,
-      // Host stamps the owning UI threadId before posting to the webview.
-      threadId: '',
-      label: display.headline,
-      detail: display.body,
-      command: command || undefined,
-      path: filePath,
-      toolName: toolName || undefined,
-      kind: kind || undefined,
-      title,
-      argsPreview,
-      headline: display.headline,
-      body: display.body,
-      allowBroad: !isExecuteToolMeta(toolName, kind, title),
-    };
+    const approval = this.toPendingApproval(built);
     this.handlers?.onPermission(approval);
 
     const selected = await new Promise<string | null>((resolve) => {
@@ -1111,6 +1087,140 @@ export class AcpTransport {
     return { outcome: { outcome: 'cancelled' } };
   }
 
+  private buildApprovalFromMerged(
+    merged: MergedToolCall,
+    extras?: { options?: unknown },
+  ): {
+    callId: string;
+    kind: string;
+    title: string;
+    toolName: string;
+    command?: string;
+    filePath?: string;
+    argsPreview?: string;
+    display: ReturnType<typeof formatApprovalDisplay>;
+    stepKind: StepKind;
+  } {
+    const kind = String(merged.kind ?? '');
+    const rawToolName = String(merged.name ?? '');
+    const title = String(merged.title ?? merged.name ?? 'Tool request');
+    const command = extractCommand(merged.rawInput);
+    const filePath = extractFilePath(merged.rawInput, merged.locations);
+    const toolName = canonicalToolName({
+      kind,
+      toolName: rawToolName,
+      title,
+      command: command || undefined,
+    });
+    const callId = merged.toolCallId || `perm-${Date.now()}`;
+    const argsPreview = formatToolArgsPreview(merged.rawInput);
+    const display = formatApprovalDisplay({
+      kind,
+      toolName,
+      title,
+      command: command || undefined,
+      path: filePath,
+      argsPreview,
+      detail: title,
+      workspaceRoot: this.options?.workspaceRoot,
+      locations: merged.locations,
+      content: merged.content,
+      meta: merged._meta,
+      options: extras?.options,
+    });
+    const stepKind = classifyStepKind({
+      kind,
+      toolName,
+      title,
+      command: command || undefined,
+      path: filePath,
+    });
+    return {
+      callId,
+      kind,
+      title,
+      toolName,
+      command: command || undefined,
+      filePath,
+      argsPreview,
+      display,
+      stepKind,
+    };
+  }
+
+  private toPendingApproval(
+    built: ReturnType<AcpTransport['buildApprovalFromMerged']>,
+  ): PendingApproval {
+    const { callId, kind, title, toolName, command, filePath, argsPreview, display } = built;
+    return {
+      requestId: callId,
+      callId,
+      // Host stamps the owning UI threadId before posting to the webview.
+      threadId: '',
+      label: display.headline,
+      detail: display.body,
+      command,
+      path: filePath,
+      toolName: toolName || undefined,
+      kind: kind || undefined,
+      title,
+      argsPreview,
+      headline: display.headline,
+      body: display.body,
+      allowBroad: !isExecuteToolMeta(toolName, kind, title),
+    };
+  }
+
+  private logPermissionDiagnostic(
+    sparse: Record<string, unknown>,
+    merged: MergedToolCall,
+    request: PermissionRequest,
+  ): void {
+    try {
+      acpLog.info('session/request_permission (redacted)', {
+        sparseKeys: Object.keys(sparse),
+        sparseToolCallId: sparse.toolCallId ?? sparse.toolCallID,
+        optionKinds: (request.options ?? []).map((o) => o.kind),
+        merged: {
+          toolCallId: merged.toolCallId,
+          kind: merged.kind,
+          title: merged.title,
+          name: merged.name,
+          rawInput: redactSecrets(merged.rawInput),
+          locations: redactSecrets(merged.locations),
+          contentKeys: summarizeContentKeys(merged.content),
+          metaKeys:
+            merged._meta && typeof merged._meta === 'object'
+              ? Object.keys(merged._meta as object)
+              : undefined,
+        },
+      });
+    } catch {
+      // never block approval on logging
+    }
+  }
+
+  /** When a late tool_call_update enriches a pending approval, rebuild + re-emit. */
+  private refreshPendingApprovalFromCache(toolCallId: string): void {
+    if (!this.pendingPermissions.has(toolCallId)) {
+      return;
+    }
+    const merged = this.toolCallCache.get(toolCallId);
+    if (!merged) {
+      return;
+    }
+    const built = this.buildApprovalFromMerged(merged);
+    const pending = this.pendingPermissions.get(toolCallId);
+    if (pending) {
+      pending.label = built.display.headline;
+      pending.command = built.command;
+      pending.path = built.filePath;
+      pending.toolName = built.toolName;
+      pending.kind = built.command ? 'command' : built.stepKind;
+    }
+    this.handlers?.onPermission(this.toPendingApproval(built));
+  }
+
   private handleSessionUpdate(notification: { update?: Record<string, unknown> }): void {
     const update = notification.update;
     if (!update || typeof update !== 'object') {
@@ -1134,16 +1244,25 @@ export class AcpTransport {
         if (!rawCallId) {
           break;
         }
-        const title = String(update.title ?? update.name ?? 'Tool call');
-        const toolName = String(update.name ?? '');
-        const toolKind = String(update.kind ?? '');
+        // Always merge into the per-session cache (even synthetic approval echoes),
+        // so a later sparse request_permission can still hydrate details.
+        this.toolCallCache.upsert(update as Record<string, unknown>);
+        this.refreshPendingApprovalFromCache(rawCallId);
+
+        const cached = this.toolCallCache.get(rawCallId);
+        const title = String(cached?.title ?? update.title ?? update.name ?? 'Tool call');
+        const toolName = String(cached?.name ?? update.name ?? '');
+        const toolKind = String(cached?.kind ?? update.kind ?? '');
         // Suppress synthetic "Tool … requires approval" echoes — they are not Read steps.
         if (isSyntheticApprovalEcho(title) || isSyntheticApprovalEcho(toolName)) {
           break;
         }
-        const statusRaw = String(update.status ?? '');
-        const command = extractCommand(update.rawInput);
-        const filePath = extractFilePath(update.rawInput, update.locations);
+        const statusRaw = String(update.status ?? cached?.status ?? '');
+        const command = extractCommand(cached?.rawInput ?? update.rawInput);
+        const filePath = extractFilePath(
+          cached?.rawInput ?? update.rawInput,
+          cached?.locations ?? update.locations,
+        );
         const callId = this.resolveStepCallId(rawCallId, command, filePath);
         const label = command || filePath || title;
         const output = extractToolOutput(update);
@@ -1421,6 +1540,27 @@ function extractToolOutput(update: Record<string, unknown>): string {
     chunks.push(update.output);
   }
   return chunks.filter(Boolean).join('');
+}
+
+function summarizeContentKeys(content: unknown): string[] | undefined {
+  if (content == null) {
+    return undefined;
+  }
+  if (typeof content === 'string') {
+    return ['string'];
+  }
+  if (Array.isArray(content)) {
+    return content.slice(0, 8).map((item, i) => {
+      if (item && typeof item === 'object' && typeof (item as { type?: unknown }).type === 'string') {
+        return String((item as { type: string }).type);
+      }
+      return `item${i}`;
+    });
+  }
+  if (typeof content === 'object') {
+    return Object.keys(content as object).slice(0, 12);
+  }
+  return [typeof content];
 }
 
 function extractCommand(rawInput: unknown): string | undefined {

@@ -10,16 +10,26 @@ export interface PermissionOption {
   kind: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always' | string;
 }
 
+/**
+ * ACP `session/request_permission` toolCall is a ToolCallUpdate — fields like
+ * title/kind/rawInput/locations/content may be omitted when they already arrived
+ * on an earlier `session/update` (`tool_call` / `tool_call_update`) with the same id.
+ * Callers must merge against the per-session toolCall cache before display/policy.
+ */
 export interface PermissionRequest {
   sessionId?: string;
   options: PermissionOption[];
   toolCall?: {
     toolCallId?: string;
+    toolCallID?: string;
     title?: string | null;
     name?: string | null;
     kind?: string | null;
+    status?: string | null;
     rawInput?: unknown;
     locations?: unknown;
+    content?: unknown;
+    _meta?: unknown;
   };
 }
 

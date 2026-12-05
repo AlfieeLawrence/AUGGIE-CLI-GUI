@@ -116,3 +116,15 @@ test('headline never duplicates requires approval echo in body/header', () => {
   assert.ok(!/requires approval/i.test(display.headline));
   assert.ok(!/requires approval/i.test(display.body));
 });
+
+test('never leaves approval body blank for non-standard locations/content/_meta', () => {
+  const display = formatApprovalDisplay({
+    kind: 'mystery',
+    locations: [{ path: 'notes/todo.md' }],
+    content: [{ type: 'text', text: 'touching notes' }],
+    meta: { api_key: 'abc123secret', hint: 'user-initiated' },
+  });
+  assert.ok(display.body.trim().length > 0);
+  assert.match(display.body, /todo\.md|touching notes|mystery|hint/i);
+  assert.ok(!/abc123secret/.test(display.body));
+});

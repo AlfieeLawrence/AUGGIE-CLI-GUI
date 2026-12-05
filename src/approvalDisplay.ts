@@ -1,4 +1,5 @@
 import * as path from 'path';
+import { redactSecrets } from './mcpGuardrails';
 import { isBashOrShellTool, isMcpTool } from './permissions';
 
 export interface ApprovalDisplayInput {
@@ -11,6 +12,14 @@ export interface ApprovalDisplayInput {
   argsPreview?: string;
   detail?: string;
   workspaceRoot?: string;
+  /** ACP locations array / object from merged toolCall. */
+  locations?: unknown;
+  /** ACP content blocks (text/diff) from merged toolCall. */
+  content?: unknown;
+  /** ACP _meta bag from merged toolCall. */
+  meta?: unknown;
+  /** Permission options (for diagnostic fallback only). */
+  options?: unknown;
 }
 
 export interface ApprovalDisplay {
@@ -227,6 +236,153 @@ function formatFileHeadline(
   return displayPath ? `Tool request (${displayPath})` : 'Tool request';
 }
 
+/** Extract readable text / diff snippets from ACP content blocks. */
+export function extractApprovalContentPreview(content: unknown, maxChars = 1200): string | undefined {
+  if (content == null) {
+    return undefined;
+  }
+  if (typeof content === 'string' && content.trim()) {
+    const t = content.trim();
+    return t.length > maxChars ? `${t.slice(0, maxChars - 1)}…` : t;
+  }
+  const chunks: string[] = [];
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > 6 || node == null) {
+      return;
+    }
+    if (typeof node === 'string') {
+      if (node.trim()) {
+        chunks.push(node.trim());
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        walk(item, depth + 1);
+      }
+      return;
+    }
+    if (typeof node !== 'object') {
+      return;
+    }
+    const obj = node as Record<string, unknown>;
+    if (typeof obj.text === 'string' && obj.text.trim()) {
+      chunks.push(obj.text.trim());
+    }
+    if (typeof obj.diff === 'string' && obj.diff.trim()) {
+      chunks.push(obj.diff.trim());
+    }
+    if (obj.type === 'diff' || obj.type === 'text' || obj.type === 'content') {
+      if (typeof obj.path === 'string') {
+        chunks.push(`path: ${obj.path}`);
+      }
+      if (typeof obj.oldText === 'string' || typeof obj.newText === 'string') {
+        const oldT = typeof obj.oldText === 'string' ? obj.oldText : '';
+        const newT = typeof obj.newText === 'string' ? obj.newText : '';
+        chunks.push(`@@\n-${oldT.slice(0, 200)}\n+${newT.slice(0, 200)}`);
+      }
+    }
+    if (obj.content !== undefined) {
+      walk(obj.content, depth + 1);
+    }
+  };
+  walk(content, 0);
+  const text = chunks.filter(Boolean).join('\n').trim();
+  if (!text) {
+    return undefined;
+  }
+  return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
+}
+
+/** Compact redacted locations summary for fallback body. */
+export function formatLocationsPreview(locations: unknown, maxChars = 400): string | undefined {
+  if (locations == null) {
+    return undefined;
+  }
+  try {
+    const redacted = redactSecrets(locations);
+    if (Array.isArray(redacted)) {
+      const paths = redacted
+        .map((loc) => {
+          if (loc && typeof loc === 'object' && typeof (loc as { path?: unknown }).path === 'string') {
+            return (loc as { path: string }).path;
+          }
+          return JSON.stringify(loc);
+        })
+        .filter(Boolean);
+      if (paths.length) {
+        const text = paths.join('\n');
+        return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
+      }
+    }
+    const text = typeof redacted === 'string' ? redacted : JSON.stringify(redacted, null, 2);
+    if (!text?.trim()) {
+      return undefined;
+    }
+    return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Never-blank fallback: compact redacted dump of whatever non-empty ACP fields we have.
+ */
+export function formatFallbackApprovalBody(input: ApprovalDisplayInput): string {
+  const parts: string[] = [];
+  if (input.kind?.trim()) {
+    parts.push(`kind: ${input.kind.trim()}`);
+  }
+  if (input.toolName?.trim()) {
+    parts.push(`tool: ${input.toolName.trim()}`);
+  }
+  const title = stripApprovalEcho(input.title) || stripApprovalEcho(input.label);
+  if (title) {
+    parts.push(`title: ${title}`);
+  }
+  if (input.path?.trim()) {
+    parts.push(`path: ${normalizeRelPath(input.path, input.workspaceRoot)}`);
+  }
+  const locs = formatLocationsPreview(input.locations);
+  if (locs) {
+    parts.push(`locations:\n${locs}`);
+  }
+  if (input.argsPreview?.trim()) {
+    parts.push(input.argsPreview.trim());
+  } else if (input.command?.trim()) {
+    parts.push(input.command.trim());
+  }
+  const content = extractApprovalContentPreview(input.content);
+  if (content) {
+    parts.push(content);
+  }
+  if (input.meta != null) {
+    try {
+      const metaText = JSON.stringify(redactSecrets(input.meta), null, 2);
+      if (metaText && metaText !== '{}' && metaText !== 'null') {
+        parts.push(`_meta:\n${metaText.length > 600 ? `${metaText.slice(0, 599)}…` : metaText}`);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (input.options != null) {
+    try {
+      const optText = JSON.stringify(redactSecrets(input.options));
+      if (optText && optText !== '[]' && optText !== '{}') {
+        parts.push(`options: ${optText.length > 200 ? `${optText.slice(0, 199)}…` : optText}`);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const detail = stripApprovalEcho(input.detail);
+  if (!parts.length && detail) {
+    parts.push(detail);
+  }
+  return parts.join('\n\n').trim() || '(no tool details captured)';
+}
+
 function pickBody(input: ApprovalDisplayInput): string {
   if (input.command?.trim()) {
     return input.command.trim();
@@ -234,10 +390,21 @@ function pickBody(input: ApprovalDisplayInput): string {
   if (input.argsPreview?.trim()) {
     return input.argsPreview.trim();
   }
+  const content = extractApprovalContentPreview(input.content);
+  if (content) {
+    return content;
+  }
   if (input.path?.trim()) {
     return normalizeRelPath(input.path, input.workspaceRoot);
   }
-  const cleaned = stripApprovalEcho(input.detail) || stripApprovalEcho(input.title) || stripApprovalEcho(input.label);
+  const locs = formatLocationsPreview(input.locations);
+  if (locs) {
+    return locs;
+  }
+  const cleaned =
+    stripApprovalEcho(input.detail) ||
+    stripApprovalEcho(input.title) ||
+    stripApprovalEcho(input.label);
   return cleaned;
 }
 
@@ -262,9 +429,9 @@ export function formatApprovalDisplay(input: ApprovalDisplayInput): ApprovalDisp
       stripApprovalEcho(input.detail) ||
       (hasUnsafeShellMeta(title) || /&&/.test(title) ? title : '') ||
       title;
-    const body = raw || pickBody(input) || '(no command captured)';
+    const body = raw || pickBody(input) || formatFallbackApprovalBody(input);
     return {
-      headline: formatBashHeadline(raw || body),
+      headline: formatBashHeadline(raw || (command ? body : '')),
       body,
     };
   }
@@ -274,7 +441,7 @@ export function formatApprovalDisplay(input: ApprovalDisplayInput): ApprovalDisp
     const headline = server
       ? `Run MCP tool: ${tool} (${server})`
       : `Run MCP tool: ${tool}`;
-    const body = pickBody(input) || toolName || title || '(no arguments)';
+    const body = pickBody(input) || formatFallbackApprovalBody(input);
     return {
       headline,
       body,
@@ -282,9 +449,37 @@ export function formatApprovalDisplay(input: ApprovalDisplayInput): ApprovalDisp
   }
 
   const verb = fileOpVerb(kind, toolName, title);
-  const body = pickBody(input) || input.path || toolName || title || '(no path)';
+  const pathHint = input.path || firstLocationPath(input.locations);
+  const structuredBody = pickBody({ ...input, path: pathHint || input.path });
+  const body = structuredBody || formatFallbackApprovalBody({ ...input, path: pathHint || input.path });
+  const headline =
+    verb !== 'other' || pathHint
+      ? formatFileHeadline(verb, pathHint, input.workspaceRoot)
+      : toolName || title
+        ? `Tool request (${toolName || title})`
+        : formatFileHeadline('other', pathHint, input.workspaceRoot);
+
+  // If we still only have the bare "Tool request" headline with a real body, keep headline
+  // but body is guaranteed non-blank via fallback.
   return {
-    headline: formatFileHeadline(verb, input.path, input.workspaceRoot),
+    headline: body && headline === 'Tool request' && (kind || toolName || pathHint)
+      ? formatFileHeadline(verb !== 'other' ? verb : 'other', pathHint, input.workspaceRoot)
+      : headline,
     body,
   };
+}
+
+function firstLocationPath(locations: unknown): string | undefined {
+  if (!Array.isArray(locations)) {
+    return undefined;
+  }
+  for (const loc of locations) {
+    if (loc && typeof loc === 'object') {
+      const p = (loc as { path?: unknown }).path;
+      if (typeof p === 'string' && p.trim()) {
+        return p.trim();
+      }
+    }
+  }
+  return undefined;
 }
