@@ -7,6 +7,7 @@ import {
   valuesEqual,
   type ExtConfigKey,
 } from './extensionConfigKeys';
+import { sortedStringArraysEqual } from './routerExclusions';
 
 export {
   EXT_CONFIG_KEYS,
@@ -23,6 +24,45 @@ export function isContributedConfigKey(
   ),
 ): boolean {
   return contributed.has(fullConfigId(key));
+}
+
+function configValuesEqual(existing: unknown, value: unknown): boolean {
+  if (Array.isArray(value) || Array.isArray(existing)) {
+    return sortedStringArraysEqual(existing ?? [], value ?? []);
+  }
+  // Treat undefined/'' equivalently for string clears when both mean "unset/empty".
+  const normalizedExisting = existing === undefined && value === '' ? '' : existing;
+  return valuesEqual(normalizedExisting, value);
+}
+
+/**
+ * Clear Workspace / WorkspaceFolder shadows so Global writes are what `get()` returns.
+ */
+export async function clearExtConfigShadows(key: ExtConfigKey): Promise<void> {
+  const cfg = vscode.workspace.getConfiguration(EXT_CONFIG_SECTION);
+  const inspected = cfg.inspect(key);
+  if (inspected?.workspaceValue !== undefined) {
+    try {
+      await cfg.update(key, undefined, vscode.ConfigurationTarget.Workspace);
+    } catch (err) {
+      acpLog.warn('config.shadow.clear_failed', {
+        key: fullConfigId(key),
+        target: 'workspace',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  if (inspected?.workspaceFolderValue !== undefined) {
+    try {
+      await cfg.update(key, undefined, vscode.ConfigurationTarget.WorkspaceFolder);
+    } catch (err) {
+      acpLog.warn('config.shadow.clear_failed', {
+        key: fullConfigId(key),
+        target: 'workspaceFolder',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
 }
 
 /**
@@ -44,9 +84,11 @@ export async function updateExtConfigIfChanged(
         ? current?.workspaceValue
         : current?.workspaceFolderValue;
 
-  // Treat undefined/'' equivalently for string clears when both mean "unset/empty".
-  const normalizedExisting = existing === undefined && value === '' ? '' : existing;
-  if (valuesEqual(normalizedExisting, value)) {
+  const hasShadow =
+    target === vscode.ConfigurationTarget.Global &&
+    (current?.workspaceValue !== undefined || current?.workspaceFolderValue !== undefined);
+
+  if (!hasShadow && configValuesEqual(existing, value)) {
     return { updated: false, ok: true };
   }
 
@@ -57,6 +99,13 @@ export async function updateExtConfigIfChanged(
   }
 
   try {
+    if (target === vscode.ConfigurationTarget.Global) {
+      await clearExtConfigShadows(key);
+    }
+    // Skip Global write when only shadows needed clearing and Global already matches.
+    if (configValuesEqual(cfg.inspect(key)?.globalValue, value)) {
+      return { updated: hasShadow, ok: true };
+    }
     await cfg.update(key, value, target);
     return { updated: true, ok: true };
   } catch (err) {

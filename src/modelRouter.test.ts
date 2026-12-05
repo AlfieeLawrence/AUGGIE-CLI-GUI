@@ -79,6 +79,10 @@ test('classifyModelCatalog tiers, vendors, internal, long-context, version ranki
 
   assert.equal(byId['butler_a']?.isInternal, true);
   assert.equal(byId['butler_b']?.isInternal, true);
+  assert.equal(byId['butler_a']?.isPrism, true);
+  assert.equal(byId['butler_b']?.isPrism, true);
+  assert.equal(byId['butler_a']?.vendor, 'anthropic');
+  assert.equal(byId['butler_b']?.vendor, 'openai');
   assert.equal(byId['augment/claude-sonnet-5-5-500k']?.isLongContext, true);
 
   // Newer sonnet-5 outranks sonnet-4 in version compare.
@@ -229,6 +233,34 @@ test('vendor exclusion falls back within / across tiers', () => {
   });
   assert.ok(excludeSonnet.resolvedModelId);
   assert.notEqual(shortModelId(excludeSonnet.resolvedModelId), 'claude-sonnet-5-5');
+});
+
+test('excluding previous sticky model forces re-route immediately', () => {
+  const catalog = classified();
+  const first = routeTurn({
+    profile: 'auto:regular',
+    promptText: 'Implement a helper to parse ISO dates in utils.ts',
+    attachedFileCount: 1,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+  });
+  assert.ok(first.resolvedModelId);
+
+  const blocked = routeTurn({
+    profile: 'auto:regular',
+    promptText: 'looks good, now tweak line 3',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 1,
+    previousRoutedModelId: first.resolvedModelId,
+    previousRoutedProfile: 'auto:regular',
+    catalog,
+    stickinessEnabled: true,
+    exclusions: { excludedModels: [first.resolvedModelId] },
+  });
+  assert.equal(blocked.stickyReused, false);
+  assert.notEqual(blocked.resolvedModelId, first.resolvedModelId);
 });
 
 test('cache-aware stickiness reuses previous model on short follow-ups', () => {

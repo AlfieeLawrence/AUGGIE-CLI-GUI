@@ -1,5 +1,23 @@
 import type { ModelCatalog } from './modelCatalog';
 import type { ThinkingEffort } from './defaults';
+import {
+  detectPrismKind,
+  isModelAllowed,
+  isPrismModel,
+  normalizeModelId,
+  underlyingVendorId,
+} from './routerExclusions';
+
+export {
+  normalizeModelId,
+  isPrismModel,
+  isModelAllowed,
+  filterModelsForComposer,
+  filterModelsForAuto,
+  catalogHasPrism,
+  normalizeExcludedModels,
+  normalizeExcludedVendors,
+} from './routerExclusions';
 
 /**
  * Cross-vendor deterministic model router (v2.3).
@@ -82,6 +100,8 @@ export interface ClassifiedModel {
   tier: ModelTier;
   isLongContext: boolean;
   isInternal: boolean;
+  /** Augment Prism / butler_* entry — never Auto-routed unless includeInternal. */
+  isPrism: boolean;
   version: number[];
   label?: string;
 }
@@ -168,24 +188,10 @@ export function shortModelId(modelId: string): string {
   return slash >= 0 ? id.slice(slash + 1) : id;
 }
 
-export function parseModelVendor(modelId: string): ModelVendor {
-  const s = modelId.toLowerCase();
-  if (
-    /claude|anthropic|haiku|sonnet|opus/.test(s) ||
-    s.includes('anthropic')
-  ) {
-    return 'anthropic';
-  }
-  if (/gpt|openai|\bluna\b|\bterra\b|\bsol\b|o[1-9]/.test(s) || s.includes('openai')) {
-    return 'openai';
-  }
-  if (/gemini|google|\bflash\b|\bargon\b|\bneon\b|\bcarbon\b/.test(s) || s.includes('google')) {
-    return 'google';
-  }
-  if (/grok|xai|x-ai/.test(s)) {
-    return 'xai';
-  }
-  return 'other';
+export function parseModelVendor(modelId: string, label?: string): ModelVendor {
+  const underlying = underlyingVendorId(modelId, label);
+  if (underlying === 'other') return 'other';
+  return underlying as ModelVendor;
 }
 
 /** Extract numeric version tuple so newer releases outrank older ones in-family. */
@@ -257,16 +263,25 @@ export function classifyModelTier(modelId: string): ModelTier {
 export function classifyOneModel(modelId: string, label?: string): ClassifiedModel {
   const id = modelId.trim();
   const shortId = shortModelId(id);
-  const lower = shortId.toLowerCase();
+  const display = label || shortId;
+  const prism = isPrismModel(id, display);
+  const prismKind = detectPrismKind(id, display);
+  // Prefer label-aware Prism mapping; fall back to id heuristics.
+  let vendor = parseModelVendor(id, display);
+  if (prism && vendor === 'other') {
+    if (prismKind === 'claude') vendor = 'anthropic';
+    else if (prismKind === 'gpt') vendor = 'openai';
+  }
   return {
     id,
     shortId,
-    vendor: parseModelVendor(id),
+    vendor,
     tier: classifyModelTier(id),
     isLongContext: /-500k\b/i.test(id),
-    isInternal: /^butler_/i.test(shortId) || /\/butler_/i.test(id),
+    isInternal: prism || /^butler_/i.test(shortId) || /\/butler_/i.test(id),
+    isPrism: prism,
     version: parseModelVersion(id),
-    label: label || shortId,
+    label: display,
   };
 }
 
@@ -300,51 +315,24 @@ export function compareVersions(a: number[], b: number[]): number {
   return 0;
 }
 
-function isExcludedModel(model: ClassifiedModel, excluded: string[] | undefined): boolean {
-  if (!excluded?.length) {
-    return false;
-  }
-  for (const raw of excluded) {
-    const ex = String(raw || '').trim();
-    if (!ex) continue;
-    if (model.id === ex || model.shortId === ex) {
-      return true;
-    }
-    const exShort = shortModelId(ex);
-    if (model.shortId === exShort || model.id.endsWith(`/${exShort}`)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export function filterCatalogForAuto(
   catalog: ClassifiedModel[],
   exclusions?: RouterExclusions,
 ): ClassifiedModel[] {
-  const excludedVendors = new Set(
-    (exclusions?.excludedVendors ?? [])
-      .map((v) => String(v).trim().toLowerCase())
-      .filter(Boolean),
+  return catalog.filter((m) =>
+    isModelAllowed(
+      {
+        id: m.id,
+        label: m.label,
+        vendor: m.vendor,
+        isInternal: m.isInternal,
+        isLongContext: m.isLongContext,
+        isPrism: m.isPrism,
+      },
+      exclusions,
+      { forAuto: true },
+    ),
   );
-  const includeLong = Boolean(exclusions?.includeLongContext);
-  const includeInternal = Boolean(exclusions?.includeInternal);
-
-  return catalog.filter((m) => {
-    if (!includeInternal && m.isInternal) {
-      return false;
-    }
-    if (!includeLong && m.isLongContext) {
-      return false;
-    }
-    if (excludedVendors.has(m.vendor)) {
-      return false;
-    }
-    if (isExcludedModel(m, exclusions?.excludedModels)) {
-      return false;
-    }
-    return true;
-  });
 }
 
 // ─── Task scoring ────────────────────────────────────────────────────────────
@@ -646,13 +634,32 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
     byTier.set(m.tier, list);
   }
 
-  const previous = input.previousRoutedModelId
-    ? eligible.find(
+  const prevId = (input.previousRoutedModelId || '').trim();
+  const previousRaw = prevId
+    ? input.catalog.find(
         (m) =>
-          m.id === input.previousRoutedModelId ||
-          m.shortId === shortModelId(input.previousRoutedModelId!),
+          m.id === prevId ||
+          m.shortId === shortModelId(prevId) ||
+          normalizeModelId(m.id) === normalizeModelId(prevId),
       )
     : undefined;
+  // Stickiness must break immediately when the prior model/vendor is newly excluded.
+  const previous =
+    previousRaw &&
+    isModelAllowed(
+      {
+        id: previousRaw.id,
+        label: previousRaw.label,
+        vendor: previousRaw.vendor,
+        isInternal: previousRaw.isInternal,
+        isLongContext: previousRaw.isLongContext,
+        isPrism: previousRaw.isPrism,
+      },
+      input.exclusions,
+      { forAuto: true },
+    )
+      ? previousRaw
+      : undefined;
 
   const stickinessEnabled = input.stickinessEnabled !== false;
   if (

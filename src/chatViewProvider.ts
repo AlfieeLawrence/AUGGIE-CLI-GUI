@@ -38,12 +38,17 @@ import { updateExtConfigIfChanged } from './extensionConfig';
 import {
   CrossVendorModelRouter,
   detectHasImages,
+  filterCatalogForAuto,
   normalizeAutoProfile,
+  classifyModelCatalog,
   type ModelRouter,
-  type ModelVendor,
   type RouterExclusions,
   type RouterRuntimeConfig,
 } from './modelRouter';
+import {
+  normalizeExcludedModels,
+  normalizeExcludedVendors,
+} from './routerExclusions';
 import { formatApprovalDisplay } from './approvalDisplay';
 import type { PermissionPreset, ToolDecision } from './permissions';
 import { ThreadApprovalsRegistry } from './pendingApprovals';
@@ -176,16 +181,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private readRouterRuntimeConfig(): RouterRuntimeConfig {
     const cfg = vscode.workspace.getConfiguration('auggieChat');
-    const excludedModels = cfg.get<string[]>('routerExcludedModels') ?? [];
-    const excludedVendors = (cfg.get<string[]>('routerExcludedVendors') ?? []) as ModelVendor[];
     const includeLongContext = Boolean(
       cfg.get<boolean>('routerInclude500k') ?? cfg.get<boolean>('routerIncludeLongContext'),
     );
     const stickinessEnabled =
       cfg.get<boolean>('routerStickyFollowUps') ?? cfg.get<boolean>('routerStickiness') !== false;
     const exclusions: RouterExclusions = {
-      excludedModels: Array.isArray(excludedModels) ? excludedModels.filter(Boolean) : [],
-      excludedVendors: Array.isArray(excludedVendors) ? excludedVendors.filter(Boolean) : [],
+      excludedModels: normalizeExcludedModels(cfg.get<string[]>('routerExcludedModels')),
+      excludedVendors: normalizeExcludedVendors(cfg.get<string[]>('routerExcludedVendors')),
       includeLongContext,
     };
     return {
@@ -1043,15 +1046,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         autoTurnIndex: (tabPrefs?.autoTurnIndex ?? 0) + 1,
         effort,
       });
-      acpLog.info('router.decision', {
-        profile: autoProfile,
-        resolvedModel: decision.model,
-        tier: decision.tier,
-        complexity: decision.complexity,
-        stickyReused: Boolean(decision.stickyReused),
-        thoughtApplied: Boolean(switchResult.thoughtApplied),
-        reason: decision.reason,
-      });
+      {
+        const excl = this.readRouterRuntimeConfig().exclusions;
+        const classified = classifyModelCatalog(
+          this.catalog.models.map((m) => m.id),
+          Object.fromEntries(this.catalog.models.map((m) => [m.id, m.label])),
+        );
+        const candidates = filterCatalogForAuto(classified, excl);
+        acpLog.info('router.decision', {
+          profile: autoProfile,
+          resolvedModel: decision.model,
+          tier: decision.tier,
+          complexity: decision.complexity,
+          stickyReused: Boolean(decision.stickyReused),
+          thoughtApplied: Boolean(switchResult.thoughtApplied),
+          reason: decision.reason,
+          excludedVendors: excl?.excludedVendors ?? [],
+          excludedModels: excl?.excludedModels ?? [],
+          candidateCount: candidates.length,
+        });
+      }
     }
     if (switchResult.respawned) {
       acpLog.warn('model switch used ACP respawn', switchResult);
@@ -2520,8 +2534,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       localSettingsPath: snap.sources.localPath,
       projectConfigWarning: risk.warning,
       autoRouterDefault,
-      routerExcludedModels: cfg.get<string[]>('routerExcludedModels') ?? [],
-      routerExcludedVendors: cfg.get<string[]>('routerExcludedVendors') ?? [],
+      routerExcludedModels: normalizeExcludedModels(cfg.get<string[]>('routerExcludedModels')),
+      routerExcludedVendors: normalizeExcludedVendors(cfg.get<string[]>('routerExcludedVendors')),
       routerInclude500k: Boolean(
         cfg.get<boolean>('routerInclude500k') ?? cfg.get<boolean>('routerIncludeLongContext'),
       ),
@@ -2566,25 +2580,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       }
       case 'setRouterExcludedModels': {
-        const raw = msg.value;
-        const list = Array.isArray(raw)
-          ? raw.map(String).map((s) => s.trim()).filter(Boolean)
-          : String(raw ?? '')
-              .split(',')
-              .map((s) => s.trim())
-              .filter(Boolean);
+        const list = normalizeExcludedModels(msg.value);
         await updateExtConfigIfChanged('routerExcludedModels', list);
+        acpLog.info('settings.router_exclusions_saved', {
+          excludedVendors: normalizeExcludedVendors(
+            vscode.workspace.getConfiguration('auggieChat').get<string[]>('routerExcludedVendors'),
+          ),
+          excludedModels: list,
+        });
         break;
       }
       case 'setRouterExcludedVendors': {
-        const raw = msg.value;
-        const list = Array.isArray(raw)
-          ? raw.map(String).map((s) => s.trim().toLowerCase()).filter(Boolean)
-          : String(raw ?? '')
-              .split(',')
-              .map((s) => s.trim().toLowerCase())
-              .filter(Boolean);
+        const list = normalizeExcludedVendors(msg.value);
         await updateExtConfigIfChanged('routerExcludedVendors', list);
+        acpLog.info('settings.router_exclusions_saved', {
+          excludedVendors: list,
+          excludedModels: normalizeExcludedModels(
+            vscode.workspace.getConfiguration('auggieChat').get<string[]>('routerExcludedModels'),
+          ),
+        });
         break;
       }
       case 'setRouterInclude500k':

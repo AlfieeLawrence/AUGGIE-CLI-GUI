@@ -18,6 +18,17 @@ import { formatModelEffortBadge } from '../src/defaults';
 import { enhanceCodeBlockHtml, normalizeFenceMarkdown } from '../src/markdownRender';
 import { PendingApprovalsStore, shouldKeepStepsExpanded } from '../src/pendingApprovals';
 import {
+  applySettingsSyncExclusions,
+  catalogHasPrism,
+  createModelExclusionUiState,
+  filterModelsForComposer,
+  isModelAllowed,
+  normalizeExcludedModels,
+  normalizeExcludedVendors,
+  normalizeModelId,
+  ROUTER_VENDOR_PILLS,
+} from '../src/routerExclusions';
+import {
   classifyStepKind,
   isSyntheticApprovalEcho,
   summarizeSteps,
@@ -56,12 +67,28 @@ const AUTO_PROFILE_OPTIONS = [
   { id: 'auto:max', label: 'Auto Max' },
 ] as const;
 
-const ROUTER_VENDORS = [
-  { id: 'anthropic', label: 'Anthropic' },
-  { id: 'openai', label: 'OpenAI' },
-  { id: 'google', label: 'Google' },
-  { id: 'xai', label: 'xAI' },
-] as const;
+/** Persists across settings:sync re-renders so the exclusion dropdown stays open. */
+const modelExclusionUi = createModelExclusionUiState();
+/** Last non-empty catalog — Settings model list never goes blank while ACP loads. */
+let lastKnownModels: CatalogModelInfo[] = [];
+
+function liveModels(): CatalogModelInfo[] {
+  if (state.models.length) {
+    lastKnownModels = state.models;
+    return state.models;
+  }
+  return lastKnownModels;
+}
+
+function currentExclusions(): {
+  excludedVendors: string[];
+  excludedModels: string[];
+} {
+  return {
+    excludedVendors: normalizeExcludedVendors(state.settings?.routerExcludedVendors),
+    excludedModels: normalizeExcludedModels(state.settings?.routerExcludedModels),
+  };
+}
 
 function isAutoProfileId(id: string | undefined): boolean {
   return Boolean(id && AUTO_PROFILE_OPTIONS.some((p) => p.id === id));
@@ -747,7 +774,8 @@ function renderModelOptions(): void {
   // Prefer explicit state (defaults / user pick) — never the stale DOM value from a prior tab.
   const previous = state.manualModel || state.activeModel || state.defaultModelId || '';
   modelSelect.innerHTML = '';
-  if (!state.models.length) {
+  const catalog = liveModels();
+  if (!catalog.length) {
     const opt = el('option', '', 'Loading models…') as HTMLOptionElement;
     opt.value = '';
     opt.disabled = true;
@@ -757,6 +785,18 @@ function renderModelOptions(): void {
     return;
   }
   modelSelect.disabled = false;
+
+  const excl = currentExclusions();
+  const selectable = filterModelsForComposer(catalog, excl);
+  const previousExcluded =
+    Boolean(previous) &&
+    !isAutoProfileId(previous) &&
+    catalog.some((m) => m.id === previous) &&
+    !isModelAllowed(
+      catalog.find((m) => m.id === previous) || { id: previous },
+      excl,
+      { forAuto: false },
+    );
 
   const autoGroup = document.createElement('optgroup');
   autoGroup.label = 'Auto';
@@ -769,24 +809,38 @@ function renderModelOptions(): void {
 
   const manualGroup = document.createElement('optgroup');
   manualGroup.label = 'Models';
-  for (const model of state.models) {
+  for (const model of selectable) {
     const opt = el('option', '', model.label || model.id) as HTMLOptionElement;
     opt.value = model.id;
+    manualGroup.appendChild(opt);
+  }
+  // Keep a pinned excluded selection visible until the user switches.
+  if (previousExcluded) {
+    const pinned = catalog.find((m) => m.id === previous)!;
+    const opt = el(
+      'option',
+      '',
+      `${pinned.label || pinned.id} (excluded)`,
+    ) as HTMLOptionElement;
+    opt.value = pinned.id;
     manualGroup.appendChild(opt);
   }
   modelSelect.appendChild(manualGroup);
 
   const known =
     isAutoProfileId(previous) ||
-    state.models.some((m) => m.id === previous);
+    selectable.some((m) => m.id === previous) ||
+    previousExcluded;
   const preferred =
     (previous && known && previous) ||
     (isAutoProfileId(state.defaultModelId) && state.defaultModelId) ||
     (state.defaultModelId &&
-      state.models.some((m) => m.id === state.defaultModelId) &&
+      selectable.some((m) => m.id === state.defaultModelId) &&
       state.defaultModelId) ||
     (isAutoProfileId(state.activeModel) && state.activeModel) ||
-    (state.activeModel && state.models.some((m) => m.id === state.activeModel) && state.activeModel) ||
+    (state.activeModel &&
+      selectable.some((m) => m.id === state.activeModel) &&
+      state.activeModel) ||
     'auto:regular';
   modelSelect.value = preferred;
   state.manualModel = preferred;
@@ -1315,7 +1369,8 @@ function renderSettingsPanel(): void {
   modelRow.appendChild(el('label', 'settings-label', 'Default Model'));
   const modelSel = el('select', 'settings-select') as HTMLSelectElement;
   modelSel.setAttribute('aria-label', 'Default Model');
-  if (!state.models.length) {
+  const settingsCatalog = liveModels();
+  if (!settingsCatalog.length) {
     const opt = el('option', '', 'Loading models…') as HTMLOptionElement;
     opt.value = '';
     opt.disabled = true;
@@ -1332,7 +1387,7 @@ function renderSettingsPanel(): void {
     modelSel.appendChild(autoGroup);
     const manualGroup = document.createElement('optgroup');
     manualGroup.label = 'Models';
-    for (const model of state.models) {
+    for (const model of settingsCatalog) {
       const opt = el('option', '', model.label || model.id) as HTMLOptionElement;
       opt.value = model.id;
       manualGroup.appendChild(opt);
@@ -1340,12 +1395,12 @@ function renderSettingsPanel(): void {
     modelSel.appendChild(manualGroup);
     const want = settings.autoRouterDefault || settings.defaultModel || '';
     const preferred =
-      (want && (isAutoProfileId(want) || state.models.some((m) => m.id === want)) && want) ||
+      (want && (isAutoProfileId(want) || settingsCatalog.some((m) => m.id === want)) && want) ||
       (state.defaultModelId &&
         (isAutoProfileId(state.defaultModelId) ||
-          state.models.some((m) => m.id === state.defaultModelId)) &&
+          settingsCatalog.some((m) => m.id === state.defaultModelId)) &&
         state.defaultModelId) ||
-      state.models[0]?.id ||
+      settingsCatalog[0]?.id ||
       '';
     modelSel.value = preferred;
   }
@@ -1473,7 +1528,7 @@ function renderSettingsPanel(): void {
     el(
       'div',
       'settings-note',
-      'Auto picks a concrete model per turn from the live ACP catalog. Exclusions never block manual picks.',
+      'Auto picks a concrete model per turn from the live ACP catalog. Excluded vendors/models are hidden from the composer picker too (pinned tabs keep an “(excluded)” tag until you switch).',
     ),
   );
 
@@ -1481,23 +1536,51 @@ function renderSettingsPanel(): void {
   vendorRow.appendChild(el('label', 'settings-label', 'Excluded vendors'));
   const vendorPills = el('div', 'router-vendor-pills');
   const excludedVendors = new Set(
-    (settings.routerExcludedVendors || []).map((v) => v.toLowerCase()),
+    normalizeExcludedVendors(settings.routerExcludedVendors),
   );
-  for (const vendor of ROUTER_VENDORS) {
-    const pill = el('button', 'router-vendor-pill', vendor.label) as HTMLButtonElement;
+  const catalogForVendors = liveModels();
+  const showPrism = catalogHasPrism(catalogForVendors);
+  const vendorPillsList = ROUTER_VENDOR_PILLS.filter(
+    (v) => v.id !== 'prism' || showPrism,
+  );
+  for (const vendor of vendorPillsList) {
+    const isExcluded = excludedVendors.has(vendor.id);
+    const pill = el('button', 'router-vendor-pill') as HTMLButtonElement;
     pill.type = 'button';
-    pill.classList.toggle('excluded', excludedVendors.has(vendor.id));
-    pill.title = excludedVendors.has(vendor.id)
-      ? `Include ${vendor.label} in Auto`
-      : `Exclude ${vendor.label} from Auto`;
+    pill.dataset.vendorId = vendor.id;
+    pill.classList.toggle('excluded', isExcluded);
+    pill.classList.toggle('enabled', !isExcluded);
+    pill.setAttribute('aria-pressed', isExcluded ? 'true' : 'false');
+    pill.title = isExcluded
+      ? `${vendor.label} is Excluded — click to enable`
+      : `${vendor.label} is Enabled — click to exclude`;
+    const name = document.createElement('span');
+    name.className = 'router-vendor-pill-name';
+    name.textContent = vendor.label;
+    pill.appendChild(name);
+    const badge = document.createElement('span');
+    badge.className = isExcluded ? 'router-excl-badge' : 'router-enabled-badge';
+    badge.textContent = isExcluded ? 'Excluded' : 'Enabled';
+    pill.appendChild(badge);
     pill.addEventListener('click', () => {
       const next = new Set(excludedVendors);
       if (next.has(vendor.id)) next.delete(vendor.id);
       else next.add(vendor.id);
-      const list = [...next];
+      const list = normalizeExcludedVendors([...next]);
+      modelExclusionUi.pendingVendors = list;
       if (state.settings) state.settings = { ...state.settings, routerExcludedVendors: list };
       post({ type: 'settings:action', op: 'setRouterExcludedVendors', value: list });
+      // Capture dropdown state before re-render (query — avoid TDZ on later locals).
+      const openDetails = settingsPanel.querySelector(
+        'details.router-model-exclude',
+      ) as HTMLDetailsElement | null;
+      const listEl = settingsPanel.querySelector(
+        '.router-exclude-list',
+      ) as HTMLElement | null;
+      if (openDetails) modelExclusionUi.dropdownOpen = openDetails.open;
+      if (listEl) modelExclusionUi.scrollTop = listEl.scrollTop;
       renderSettingsPanel();
+      renderModelOptions();
     });
     vendorPills.appendChild(pill);
   }
@@ -1539,40 +1622,99 @@ function renderSettingsPanel(): void {
 
   const excludeDetails = document.createElement('details');
   excludeDetails.className = 'router-model-exclude';
+  excludeDetails.open = modelExclusionUi.dropdownOpen;
   const excludeSummary = document.createElement('summary');
-  excludeSummary.textContent = 'Per-model Auto exclusions';
+  const excludedModelKeys = new Set(normalizeExcludedModels(settings.routerExcludedModels));
+  const updateExcludeSummary = (): void => {
+    const n = excludedModelKeys.size;
+    excludeSummary.textContent =
+      n > 0 ? `Per-model exclusions (${n} excluded)` : 'Per-model exclusions';
+  };
+  updateExcludeSummary();
   excludeDetails.appendChild(excludeSummary);
+  excludeDetails.addEventListener('toggle', () => {
+    modelExclusionUi.dropdownOpen = excludeDetails.open;
+  });
+
   const excludeSearch = el('input', 'settings-select') as HTMLInputElement;
   excludeSearch.type = 'search';
   excludeSearch.placeholder = 'Filter models…';
   excludeDetails.appendChild(excludeSearch);
   const excludeList = el('div', 'router-exclude-list');
-  const excludedModels = new Set(settings.routerExcludedModels || []);
+  const catalogModels = liveModels();
+
   const renderExcludeList = (): void => {
+    const keepScroll = excludeList.scrollTop || modelExclusionUi.scrollTop;
     excludeList.innerHTML = '';
     const q = excludeSearch.value.trim().toLowerCase();
-    for (const model of state.models) {
+    if (!catalogModels.length) {
+      excludeList.appendChild(
+        el('div', 'settings-note', 'Waiting for live ACP model catalog…'),
+      );
+      return;
+    }
+    for (const model of catalogModels) {
       const hay = `${model.label || ''} ${model.id}`.toLowerCase();
       if (q && !hay.includes(q)) continue;
+      const key = normalizeModelId(model.id);
+      const isExcluded = excludedModelKeys.has(key);
       const row = el('label', 'router-exclude-row');
+      row.classList.toggle('is-excluded', isExcluded);
       const cb = document.createElement('input');
       cb.type = 'checkbox';
-      cb.checked = excludedModels.has(model.id);
+      cb.checked = isExcluded;
+      cb.dataset.modelId = key;
+      cb.setAttribute('aria-label', `Exclude ${model.label || model.id}`);
       cb.addEventListener('change', () => {
-        if (cb.checked) excludedModels.add(model.id);
-        else excludedModels.delete(model.id);
-        const list = [...excludedModels];
-        if (state.settings) state.settings = { ...state.settings, routerExcludedModels: list };
+        if (cb.checked) excludedModelKeys.add(key);
+        else excludedModelKeys.delete(key);
+        const list = normalizeExcludedModels([...excludedModelKeys]);
+        modelExclusionUi.pendingModels = list;
+        modelExclusionUi.dropdownOpen = true;
+        modelExclusionUi.scrollTop = excludeList.scrollTop;
+        if (state.settings) {
+          state.settings = { ...state.settings, routerExcludedModels: list };
+        }
+        updateExcludeSummary();
+        row.classList.toggle('is-excluded', cb.checked);
+        const badge = row.querySelector('.router-excl-badge, .router-enabled-badge');
+        if (badge) {
+          badge.className = cb.checked ? 'router-excl-badge' : 'router-enabled-badge';
+          badge.textContent = cb.checked ? 'Excluded' : 'Enabled';
+        }
+        // Keep <details> open — do NOT rebuild the Settings panel on checkbox toggle.
         post({ type: 'settings:action', op: 'setRouterExcludedModels', value: list });
+        renderModelOptions();
       });
       row.appendChild(cb);
-      row.appendChild(document.createTextNode(` ${model.label || model.id}`));
+      const name = document.createElement('span');
+      name.className = 'router-exclude-name';
+      name.textContent = model.label || model.id;
+      if (isExcluded) name.classList.add('struck');
+      row.appendChild(name);
+      const badge = document.createElement('span');
+      badge.className = isExcluded ? 'router-excl-badge' : 'router-enabled-badge';
+      badge.textContent = isExcluded ? 'Excluded' : 'Enabled';
+      row.appendChild(badge);
       excludeList.appendChild(row);
     }
+    excludeList.scrollTop = keepScroll;
   };
   excludeSearch.addEventListener('input', renderExcludeList);
   renderExcludeList();
   excludeDetails.appendChild(excludeList);
+  // Restore scroll after attach.
+  requestAnimationFrame(() => {
+    excludeList.scrollTop = modelExclusionUi.scrollTop;
+  });
+
+  // Close on Escape / outside click only (not on checkbox toggles).
+  excludeDetails.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      excludeDetails.open = false;
+      modelExclusionUi.dropdownOpen = false;
+    }
+  });
   body.appendChild(excludeDetails);
 
   body.appendChild(el('div', 'settings-section-title', 'Tool Permissions Overview'));
@@ -1994,12 +2136,22 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       }
       break;
     }
-    case 'settings:state':
-      state.settings = msg.settings;
+    case 'settings:state': {
+      const merged = applySettingsSyncExclusions(modelExclusionUi, msg.settings || {});
+      state.settings = {
+        ...msg.settings,
+        routerExcludedModels: merged.routerExcludedModels,
+        routerExcludedVendors: merged.routerExcludedVendors,
+      };
       // Settings Default Permission Mode must NEVER overwrite the composer dropdown.
       // Composer permission is per-open-tab and is restored via models:catalog applyDefaults.
+      // Preserve model-exclusion dropdown open/scroll across this sync re-render.
+      modelExclusionUi.dropdownOpen = merged.dropdownOpen;
+      modelExclusionUi.scrollTop = merged.scrollTop;
       if (state.settingsOpen) renderSettingsPanel();
+      renderModelOptions();
       break;
+    }
     case 'thread:show':
       if (!state.threads.some((t) => t.id === msg.thread.id)) {
         state.threads = [msg.thread, ...state.threads];
@@ -2015,6 +2167,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     case 'models:catalog':
       state.models = msg.models;
+      if (msg.models?.length) lastKnownModels = msg.models;
       state.defaultModelId = msg.defaultModelId;
       if (msg.applyDefaults) {
         // Tab switch / new draft — host sends THIS tab's openTabControls prefs.
@@ -2035,6 +2188,8 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         state.activeModel = msg.defaultModelId;
       }
       renderModelOptions();
+      // Live catalog arrival while Settings is open — refresh exclusion list without
+      // losing dropdown open state (modelExclusionUi.dropdownOpen already tracked).
       if (state.settingsOpen) renderSettingsPanel();
       break;
     case 'mcp:status':
