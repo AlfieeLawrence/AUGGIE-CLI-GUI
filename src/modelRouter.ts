@@ -101,6 +101,8 @@ export interface RouteTurnInput {
   hasImages: boolean;
   turnIndex: number;
   previousRoutedModelId?: string;
+  /** Profile that produced previousRoutedModelId — stickiness requires a match. */
+  previousRoutedProfile?: AutoSelection | string;
   catalog: ClassifiedModel[];
   exclusions?: RouterExclusions;
   fallbackModelId?: string;
@@ -127,6 +129,7 @@ export interface TurnRouteRequest {
   contextPercent: number;
   turnIndex?: number;
   previousRoutedModelId?: string;
+  previousRoutedProfile?: string;
   hasImages?: boolean;
   stickinessEnabled?: boolean;
   exclusions?: RouterExclusions;
@@ -361,7 +364,11 @@ const DEBUG_KEYWORDS =
   /\b(debug(?:ging)?|stack\s*trace|traceback|exception|segfault|root[- ]?cause|why\s+is|not\s+working|broken|regression)\b/i;
 
 const CODING_KEYWORDS =
-  /\b(implement|fix|add|write|create|build|code|function|class|component|test|patch|edit)\b/i;
+  /\b(implement|fix|add|write|create|build|code|function|class|component|test|patch|edit|script|endpoint|parse|unit\s*tests?|pytest|jest)\b/i;
+
+/** Strong code-generation cues — floor complexity at standard even when prompt is short. */
+const CODE_WRITE_KEYWORDS =
+  /\b(write|implement|create|build|add)\b.{0,40}\b(function|class|script|module|endpoint|component|parser|test|unit\s*test)\b|\b(unit\s*test|pytest|jest|parse\s+iso|python\s+function|typescript\s+function)\b/i;
 
 const QUICK_EDIT_KEYWORDS =
   /\b(typo|rename|tweak|adjust|change\s+line|update\s+text|fix\s+string)\b/i;
@@ -391,6 +398,7 @@ export function scoreTaskSignals(input: {
   const len = prompt.trim().length;
   const files = Math.max(0, input.attachedFileCount | 0);
   const codeSignals = countCodeSignals(prompt);
+  const isCodeWrite = CODE_WRITE_KEYWORDS.test(prompt);
 
   let score = 0;
   if (len > 1200) score += 3;
@@ -404,7 +412,17 @@ export function scoreTaskSignals(input: {
   if (ARCH_KEYWORDS.test(prompt)) score += 2;
   if (DEBUG_KEYWORDS.test(prompt)) score += 2;
   if (REFACTOR_KEYWORDS.test(prompt)) score += 2;
-  if (SIMPLE_KEYWORDS.test(prompt) && len < 200 && files <= 1) score -= 2;
+  if (isCodeWrite) score += 2;
+  // Never let "small"/typo cues drag real code-generation prompts into simple QA.
+  if (
+    !isCodeWrite &&
+    SIMPLE_KEYWORDS.test(prompt) &&
+    len < 200 &&
+    files <= 1 &&
+    !CODING_KEYWORDS.test(prompt)
+  ) {
+    score -= 2;
+  }
 
   let complexity: Complexity;
   if (score <= 1) complexity = 'simple';
@@ -421,12 +439,23 @@ export function scoreTaskSignals(input: {
     taskKind = 'refactor';
   } else if (DEBUG_KEYWORDS.test(prompt) || codeSignals >= 3) {
     taskKind = 'debug';
+  } else if (isCodeWrite || CODING_KEYWORDS.test(prompt) || files > 0 || codeSignals > 0) {
+    taskKind = 'coding';
   } else if (QUICK_EDIT_KEYWORDS.test(prompt) && len < 180) {
     taskKind = 'quick-edit';
-  } else if (CODING_KEYWORDS.test(prompt) || files > 0 || codeSignals > 0) {
-    taskKind = 'coding';
   } else {
     taskKind = 'qa';
+  }
+
+  // Code-writing / unit-test prompts are at least standard coding.
+  if (
+    (taskKind === 'coding' || isCodeWrite) &&
+    (complexity === 'simple' || isCodeWrite)
+  ) {
+    if (complexity === 'simple') {
+      complexity = 'standard';
+    }
+    taskKind = 'coding';
   }
 
   return { complexity, taskKind, score };
@@ -551,8 +580,15 @@ function isStickyEligible(input: {
   previous?: ClassifiedModel;
   targetTier: ModelTier;
   complexity: Complexity;
+  profile: AutoProfileId;
+  previousRoutedProfile?: string;
 }): boolean {
   if (!input.stickinessEnabled || input.turnIndex <= 0 || !input.previous) {
+    return false;
+  }
+  // Profile change mid-chat always re-routes fresh (never reuse another Auto profile's model).
+  const priorProfile = normalizeAutoProfile(input.previousRoutedProfile);
+  if (!priorProfile || priorProfile !== input.profile) {
     return false;
   }
   const prompt = (input.promptText || '').trim();
@@ -627,6 +663,8 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
       previous,
       targetTier,
       complexity,
+      profile,
+      previousRoutedProfile: input.previousRoutedProfile,
     }) &&
     previous
   ) {
@@ -753,6 +791,7 @@ export class CrossVendorModelRouter implements ModelRouter {
       hasImages,
       turnIndex: req.turnIndex ?? 0,
       previousRoutedModelId: req.previousRoutedModelId,
+      previousRoutedProfile: req.previousRoutedProfile,
       catalog: classified,
       exclusions,
       fallbackModelId:

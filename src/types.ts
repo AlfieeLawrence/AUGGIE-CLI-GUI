@@ -36,6 +36,8 @@ export type SettingsOp =
   | 'openLocalSettings'
   | 'setRouterExcludedModels'
   | 'setRouterExcludedVendors'
+  | 'setRouterInclude500k'
+  | 'setRouterStickyFollowUps'
   | 'setRouterIncludeLongContext'
   | 'setRouterStickiness';
 
@@ -116,7 +118,11 @@ export interface SettingsView {
   autoRouterDefault?: string;
   routerExcludedModels?: string[];
   routerExcludedVendors?: string[];
+  routerInclude500k?: boolean;
+  routerStickyFollowUps?: boolean;
+  /** @deprecated alias of routerInclude500k */
   routerIncludeLongContext?: boolean;
+  /** @deprecated alias of routerStickyFollowUps */
   routerStickiness?: boolean;
 }
 

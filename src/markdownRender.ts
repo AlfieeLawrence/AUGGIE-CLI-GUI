@@ -1,0 +1,112 @@
+/**
+ * Display-only Markdown helpers for the chat webview.
+ * Never mutate prompts or reinject history — rendering only.
+ */
+
+export interface FencedCodeBlock {
+  fenceLength: number;
+  language: string;
+  code: string;
+  raw: string;
+}
+
+const FENCE_RE = /^(\`{3,})([^\n`]*)\n([\s\S]*?)^\1\s*$/gm;
+
+/**
+ * Extract fenced code blocks supporting 3+ backtick fences (incl. language labels).
+ */
+export function extractFencedCodeBlocks(markdown: string): FencedCodeBlock[] {
+  const out: FencedCodeBlock[] = [];
+  const text = markdown || '';
+  const re = new RegExp(FENCE_RE.source, 'gm');
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text))) {
+    const ticks = match[1] || '```';
+    const language = String(match[2] || '')
+      .trim()
+      .split(/\s+/)[0]
+      .toLowerCase();
+    const code = String(match[3] || '').replace(/\n$/, '');
+    out.push({
+      fenceLength: ticks.length,
+      language,
+      code,
+      raw: match[0],
+    });
+  }
+  return out;
+}
+
+/**
+ * Normalize 4+ backtick fences to triple-backtick so marked can parse them,
+ * while preserving language labels and code bodies.
+ */
+export function normalizeFenceMarkdown(markdown: string): string {
+  return (markdown || '').replace(
+    /^(\`{4,})([^\n`]*)\n([\s\S]*?)^\1\s*$/gm,
+    (_full, _ticks: string, lang: string, body: string) => {
+      const label = String(lang || '').trim();
+      const code = String(body || '').replace(/\n$/, '');
+      return '```' + label + '\n' + code + '\n```';
+    },
+  );
+}
+
+/** Escape HTML for safe insertion into attribute/text nodes. */
+export function escapeHtml(text: string): string {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
+ * Wrap marked `<pre><code>` blocks with a language label + Copy toolbar.
+ * Operates on HTML strings (webview post-process).
+ */
+export function enhanceCodeBlockHtml(html: string): string {
+  if (!html) {
+    return '';
+  }
+  return html.replace(
+    /<pre([^>]*)><code([^>]*)>([\s\S]*?)<\/code><\/pre>/gi,
+    (_full, preAttrs: string, codeAttrs: string, body: string) => {
+      const langMatch =
+        /class=["'][^"']*language-([a-z0-9_+-]+)/i.exec(codeAttrs) ||
+        /class=["'][^"']*language-([a-z0-9_+-]+)/i.exec(preAttrs);
+      const language = (langMatch?.[1] || '').toLowerCase();
+      const label = language || 'code';
+      // Decode a minimal set for the copy payload attribute.
+      const rawText = decodeBasicEntities(body).replace(/\n$/, '');
+      const payload = escapeHtml(rawText);
+      return (
+        `<div class="code-block">` +
+        `<div class="code-block-header">` +
+        `<span class="code-lang">${escapeHtml(label)}</span>` +
+        `<button type="button" class="code-copy-btn" data-code="${payload}">Copy</button>` +
+        `</div>` +
+        `<pre${preAttrs}><code${codeAttrs}>${body}</code></pre>` +
+        `</div>`
+      );
+    },
+  );
+}
+
+function decodeBasicEntities(html: string): string {
+  return String(html || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/** Keys to include in a redacted usage probe (top-level only). */
+export function topLevelKeys(value: unknown): string[] {
+  if (!value || typeof value !== 'object') {
+    return [];
+  }
+  return Object.keys(value as object).sort();
+}

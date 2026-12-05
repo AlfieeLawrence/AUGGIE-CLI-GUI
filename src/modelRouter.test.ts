@@ -103,11 +103,12 @@ test('filterCatalogForAuto excludes butler and -500k by default', () => {
 
 test('scoreTaskSignals maps prompts to complexity / taskKind', () => {
   const simple = scoreTaskSignals({
-    promptText: 'typo in readme — fix the one-liner',
+    promptText: 'what is a changelog?',
     attachedFileCount: 0,
     hasImages: false,
   });
   assert.equal(simple.complexity, 'simple');
+  assert.equal(simple.taskKind, 'qa');
 
   const debug = scoreTaskSignals({
     promptText:
@@ -250,6 +251,7 @@ test('cache-aware stickiness reuses previous model on short follow-ups', () => {
     hasImages: false,
     turnIndex: 1,
     previousRoutedModelId: first.resolvedModelId,
+    previousRoutedProfile: 'auto:regular',
     catalog,
     stickinessEnabled: true,
   });
@@ -264,6 +266,7 @@ test('cache-aware stickiness reuses previous model on short follow-ups', () => {
     hasImages: false,
     turnIndex: 2,
     previousRoutedModelId: first.resolvedModelId,
+    previousRoutedProfile: 'auto:regular',
     catalog,
     stickinessEnabled: true,
   });
@@ -272,6 +275,95 @@ test('cache-aware stickiness reuses previous model on short follow-ups', () => {
     escalate.complexity === 'complex' || escalate.complexity === 'heavy',
     escalate.complexity,
   );
+});
+
+test('switching Auto profile mid-session bypasses stickiness and re-routes fresh', () => {
+  const catalog = classified();
+  const first = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'Write a small Python function to parse ISO dates with a unit test',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+  });
+  assert.equal(first.stickyReused, false);
+  assert.ok(first.tier <= 2, `efficient tier=${first.tier}`);
+
+  const afterProfileChange = routeTurn({
+    profile: 'auto:regular',
+    promptText: 'looks good, now tweak line 3',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 1,
+    previousRoutedModelId: first.resolvedModelId,
+    previousRoutedProfile: 'auto:efficient',
+    catalog,
+    stickinessEnabled: true,
+  });
+  assert.equal(afterProfileChange.stickyReused, false);
+  assert.ok(!/sticky/i.test(afterProfileChange.reason));
+
+  const toMax = routeTurn({
+    profile: 'auto:max',
+    promptText: 'ok continue',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 2,
+    previousRoutedModelId: afterProfileChange.resolvedModelId,
+    previousRoutedProfile: 'auto:regular',
+    catalog,
+    stickinessEnabled: true,
+  });
+  assert.equal(toMax.stickyReused, false);
+});
+
+test('code-writing prompts score standard coding across Auto profiles', () => {
+  const catalog = classified();
+  const prompt = 'Write a small Python function to parse ISO dates with a unit test';
+  const scored = scoreTaskSignals({
+    promptText: prompt,
+    attachedFileCount: 0,
+    hasImages: false,
+  });
+  assert.equal(scored.taskKind, 'coding');
+  assert.ok(
+    scored.complexity === 'standard' ||
+      scored.complexity === 'complex' ||
+      scored.complexity === 'heavy',
+    scored.complexity,
+  );
+  assert.notEqual(scored.complexity, 'simple');
+
+  const efficient = routeTurn({
+    profile: 'auto:efficient',
+    promptText: prompt,
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+  });
+  assert.ok(efficient.tier === 1 || efficient.tier === 2, `efficient tier=${efficient.tier}`);
+
+  const regular = routeTurn({
+    profile: 'auto:regular',
+    promptText: prompt,
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+  });
+  assert.equal(regular.tier, 2, `regular tier=${regular.tier}`);
+
+  const max = routeTurn({
+    profile: 'auto:max',
+    promptText: prompt,
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+  });
+  assert.equal(max.tier, 3, `max tier=${max.tier}`);
 });
 
 test('empty catalog falls back without throwing', () => {

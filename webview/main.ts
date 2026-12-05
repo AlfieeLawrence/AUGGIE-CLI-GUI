@@ -15,6 +15,7 @@ import type {
 } from '../src/types';
 import { AUTO_EFFORT_TOOLTIP, resolveComposerEffortControl } from '../src/composerEffort';
 import { formatModelEffortBadge } from '../src/defaults';
+import { enhanceCodeBlockHtml, normalizeFenceMarkdown } from '../src/markdownRender';
 import { PendingApprovalsStore, shouldKeepStepsExpanded } from '../src/pendingApprovals';
 import {
   classifyStepKind,
@@ -583,6 +584,46 @@ function setAssistantBadge(
   badge.title = meta?.routeReason || text;
 }
 
+function renderMarkdownHtml(text: string): string {
+  try {
+    const normalized = normalizeFenceMarkdown(text);
+    const html = marked.parse(normalized, { async: false }) as string;
+    return enhanceCodeBlockHtml(html);
+  } catch {
+    return '';
+  }
+}
+
+function bindCodeCopyButtons(root: HTMLElement): void {
+  root.querySelectorAll<HTMLButtonElement>('button.code-copy-btn').forEach((btn) => {
+    if (btn.dataset.bound === '1') return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const raw = btn.getAttribute('data-code') || '';
+      const text = raw
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&amp;/g, '&');
+      try {
+        await navigator.clipboard.writeText(text);
+        const prev = btn.textContent;
+        btn.textContent = 'Copied ✓';
+        btn.classList.add('copied');
+        window.setTimeout(() => {
+          btn.textContent = prev || 'Copy';
+          btn.classList.remove('copied');
+        }, 1500);
+      } catch {
+        btn.textContent = 'Copy failed';
+      }
+    });
+  });
+}
+
 function appendAssistantMessage(
   text: string,
   meta?: {
@@ -599,9 +640,11 @@ function appendAssistantMessage(
   }
   const node = el('div', 'msg assistant') as HTMLDivElement;
   const md = el('div', 'md');
-  try {
-    md.innerHTML = marked.parse(text, { async: false }) as string;
-  } catch {
+  const html = renderMarkdownHtml(text);
+  if (html) {
+    md.innerHTML = html;
+    bindCodeCopyButtons(md);
+  } else {
     md.textContent = text;
   }
   node.appendChild(md);
@@ -681,9 +724,11 @@ function paintStream(plain: boolean): void {
   const md = node.querySelector('.md') as HTMLDivElement;
   if (plain) md.textContent = state.streamPlain;
   else {
-    try {
-      md.innerHTML = marked.parse(state.streamPlain, { async: false }) as string;
-    } catch {
+    const html = renderMarkdownHtml(state.streamPlain);
+    if (html) {
+      md.innerHTML = html;
+      bindCodeCopyButtons(md);
+    } else {
       md.textContent = state.streamPlain;
     }
   }
@@ -831,9 +876,22 @@ function renderCtxPopover(): void {
   if (!state.ctxOpen) return;
   ctxPopover.innerHTML = '';
   const pctRow = el('div', 'row');
-  pctRow.append(el('span', '', 'Context'), el('strong', '', state.contextPct != null ? `${state.contextPct}%` : '—'));
+  pctRow.append(
+    el('span', '', 'Context'),
+    el('strong', '', state.contextPct != null ? `${state.contextPct}%` : '—'),
+  );
   const costRow = el('div', 'row');
   costRow.append(el('span', '', 'Cost'), el('strong', '', state.cost || '—'));
+  ctxPopover.append(pctRow, costRow);
+  if (state.contextPct == null && !state.cost) {
+    ctxPopover.appendChild(
+      el(
+        'div',
+        'ctx-note',
+        'Not reported by Auggie CLI 1.2.3 over ACP',
+      ),
+    );
+  }
   const compact = el('button', 'primary-btn', 'Compact') as HTMLButtonElement;
   compact.type = 'button';
   compact.style.width = '100%';
@@ -844,7 +902,7 @@ function renderCtxPopover(): void {
     renderCtxPopover();
     post({ type: 'session:action', op: 'compact' });
   });
-  ctxPopover.append(pctRow, costRow, compact);
+  ctxPopover.append(compact);
 }
 
 function renderApprovalDock(): void {
@@ -1318,39 +1376,57 @@ function renderSettingsPanel(): void {
   effortRow.appendChild(el('label', 'settings-label', 'Default Thinking / Effort'));
   const effortSel = el('select', 'settings-select') as HTMLSelectElement;
   effortSel.setAttribute('aria-label', 'Default Thinking Effort');
-  const selectedModel =
-    state.models.find((m) => m.id === modelSel.value) ||
-    state.models.find((m) => m.id === settings.defaultModel);
-  const modelLevels = (selectedModel?.effortLevels || [])
-    .map((v) => v.trim().toLowerCase())
-    .filter(Boolean);
-  const effortOptions = SETTINGS_EFFORT_OPTIONS.filter((level) =>
-    modelLevels.length ? modelLevels.includes(level) : true,
-  );
-  const efforts: string[] = effortOptions.length
-    ? [...effortOptions]
-    : [...SETTINGS_EFFORT_OPTIONS];
-  for (const level of efforts) {
-    const opt = el('option', '', level) as HTMLOptionElement;
-    opt.value = level;
+  const defaultIsAuto = isAutoProfileId(modelSel.value);
+  if (defaultIsAuto) {
+    effortSel.innerHTML = '';
+    const opt = el('option', '', 'Auto') as HTMLOptionElement;
+    opt.value = (settings.defaultEffort || 'medium').trim() || 'medium';
     effortSel.appendChild(opt);
+    effortSel.value = opt.value;
+    effortSel.disabled = true;
+    effortSel.classList.add('effort-auto');
+    effortSel.title =
+      'Managed by Auto when Default Model is an Auto profile. Switching back to a manual default re-enables this control and keeps the stored ~/.augment/settings.json thinking level.';
+  } else {
+    effortSel.disabled = false;
+    effortSel.classList.remove('effort-auto');
+    effortSel.title = 'Default Thinking Effort';
+    const selectedModel =
+      state.models.find((m) => m.id === modelSel.value) ||
+      state.models.find((m) => m.id === settings.defaultModel);
+    const modelLevels = (selectedModel?.effortLevels || [])
+      .map((v) => v.trim().toLowerCase())
+      .filter(Boolean);
+    const effortOptions = SETTINGS_EFFORT_OPTIONS.filter((level) =>
+      modelLevels.length ? modelLevels.includes(level) : true,
+    );
+    const efforts: string[] = effortOptions.length
+      ? [...effortOptions]
+      : [...SETTINGS_EFFORT_OPTIONS];
+    for (const level of efforts) {
+      const opt = el('option', '', level) as HTMLOptionElement;
+      opt.value = level;
+      effortSel.appendChild(opt);
+    }
+    const wantEffort = (settings.defaultEffort || '').trim().toLowerCase();
+    effortSel.value = efforts.includes(wantEffort)
+      ? wantEffort
+      : efforts.includes('medium')
+        ? 'medium'
+        : efforts[0] || 'medium';
+    effortSel.addEventListener('change', () => {
+      post({ type: 'settings:action', op: 'setDefaultEffort', value: effortSel.value });
+    });
   }
-  const wantEffort = (settings.defaultEffort || '').trim().toLowerCase();
-  effortSel.value = efforts.includes(wantEffort)
-    ? wantEffort
-    : efforts.includes('medium')
-      ? 'medium'
-      : efforts[0] || 'medium';
-  effortSel.addEventListener('change', () => {
-    post({ type: 'settings:action', op: 'setDefaultEffort', value: effortSel.value });
-  });
   effortRow.appendChild(effortSel);
   body.appendChild(effortRow);
   body.appendChild(
     el(
       'div',
       'settings-note',
-      'Applies to manual models and the initial --thinking launch level. Composer effort is managed by Auto when an Auto profile is selected.',
+      defaultIsAuto
+        ? 'Default Thinking Level is managed by Auto for Auto defaults. The stored ~/.augment thinking level is preserved for when you switch back to a manual model.'
+        : 'Applies to manual models and the initial --thinking launch level. Composer effort is managed by Auto when an Auto profile is selected.',
     ),
   );
 
@@ -1432,11 +1508,13 @@ function renderSettingsPanel(): void {
   longCtxRow.appendChild(el('label', 'settings-label', 'Include 500k long-context in Auto'));
   const longCtxToggle = document.createElement('input');
   longCtxToggle.type = 'checkbox';
-  longCtxToggle.checked = Boolean(settings.routerIncludeLongContext);
+  longCtxToggle.checked = Boolean(
+    settings.routerInclude500k ?? settings.routerIncludeLongContext,
+  );
   longCtxToggle.addEventListener('change', () => {
     post({
       type: 'settings:action',
-      op: 'setRouterIncludeLongContext',
+      op: 'setRouterInclude500k',
       value: longCtxToggle.checked,
     });
   });
@@ -1447,11 +1525,12 @@ function renderSettingsPanel(): void {
   stickyRow.appendChild(el('label', 'settings-label', 'Follow-up cache stickiness'));
   const stickyToggle = document.createElement('input');
   stickyToggle.type = 'checkbox';
-  stickyToggle.checked = settings.routerStickiness !== false;
+  stickyToggle.checked =
+    (settings.routerStickyFollowUps ?? settings.routerStickiness) !== false;
   stickyToggle.addEventListener('change', () => {
     post({
       type: 'settings:action',
-      op: 'setRouterStickiness',
+      op: 'setRouterStickyFollowUps',
       value: stickyToggle.checked,
     });
   });

@@ -145,6 +145,9 @@ export class AcpTransport {
   private terminals: TaskTerminalService | undefined;
   /** ACP runtime session UUID from session/new (distinct from pinned --session file). */
   private runtimeAcpSessionId?: string;
+  /** Non-text session/update kinds observed during the current turn (usage probe). */
+  private turnUpdateKinds = new Set<string>();
+  private usageReportedThisTurn = false;
 
   get isTurning(): boolean {
     return this.turning;
@@ -744,10 +747,19 @@ export class AcpTransport {
     this.turning = true;
     this.currentTurnId = turnId;
     this.seenToolCalls.clear();
+    this.turnUpdateKinds.clear();
+    this.usageReportedThisTurn = false;
 
     try {
       const result = await this.client.prompt(text);
+      this.logUsageProbe(result);
       this.ingestPromptUsage(result);
+      if (!this.usageReportedThisTurn) {
+        // Auggie 1.2.3 often omits usage over ACP — keep UI at — (no fake estimates).
+        acpLog.info('acp.usage_probe.none', {
+          note: 'No native context/cost fields mapped this turn',
+        });
+      }
     } catch (err) {
       if (!this.cancelRequested) {
         const message = err instanceof Error ? err.message : String(err);
@@ -759,6 +771,7 @@ export class AcpTransport {
       this.turning = false;
       this.currentTurnId = null;
       this.cancelRequested = false;
+      this.turnUpdateKinds.clear();
     }
   }
 
@@ -1386,6 +1399,9 @@ export class AcpTransport {
     }
     const turnId = this.currentTurnId ?? 'unknown';
     const kind = String(update.sessionUpdate ?? '');
+    if (this.turning && kind && !/^(agent_message|agent_message_chunk)$/.test(kind)) {
+      this.turnUpdateKinds.add(kind);
+    }
 
     switch (kind) {
       case 'agent_message_chunk':
@@ -1494,71 +1510,103 @@ export class AcpTransport {
     }
   }
 
-  private usageShapeLogged = false;
+  private logUsageProbe(result: unknown): void {
+    const root =
+      result && typeof result === 'object' ? (result as Record<string, unknown>) : undefined;
+    const nestedResult =
+      root?.result && typeof root.result === 'object'
+        ? (root.result as Record<string, unknown>)
+        : undefined;
+    const pickKeys = (obj: Record<string, unknown> | undefined): string[] =>
+      obj ? Object.keys(obj).sort() : [];
+    acpLog.info('acp.usage_probe', {
+      resultKeys: pickKeys(root),
+      nestedResultKeys: pickKeys(nestedResult),
+      hasMeta: Boolean(root?._meta || nestedResult?._meta),
+      hasUsage: Boolean(root?.usage || nestedResult?.usage || root?.tokenUsage),
+      hasCost: root?.cost != null || nestedResult?.cost != null,
+      updateKinds: [...this.turnUpdateKinds].sort(),
+    });
+  }
 
   private ingestPromptUsage(result: unknown): void {
     if (!result || typeof result !== 'object') {
       return;
     }
-    this.ingestUsageUpdate(result as Record<string, unknown>);
+    const root = result as Record<string, unknown>;
+    this.ingestUsageUpdate(root);
+    if (root.result && typeof root.result === 'object') {
+      this.ingestUsageUpdate(root.result as Record<string, unknown>);
+    }
   }
 
   private ingestUsageUpdate(update: Record<string, unknown>): void {
-    if (!this.usageShapeLogged) {
-      this.usageShapeLogged = true;
-      acpLog.info('usage/context payload shape', {
-        keys: Object.keys(update),
-        metaKeys:
-          update._meta && typeof update._meta === 'object'
-            ? Object.keys(update._meta as object)
-            : undefined,
-        usageKeys:
-          update.usage && typeof update.usage === 'object'
-            ? Object.keys(update.usage as object)
-            : undefined,
-      });
-    }
-
     const meta =
       update._meta && typeof update._meta === 'object'
         ? (update._meta as Record<string, unknown>)
         : undefined;
     const usage =
-      update.usage && typeof update.usage === 'object'
+      (update.usage && typeof update.usage === 'object'
         ? (update.usage as Record<string, unknown>)
-        : undefined;
+        : undefined) ||
+      (update.tokenUsage && typeof update.tokenUsage === 'object'
+        ? (update.tokenUsage as Record<string, unknown>)
+        : undefined);
     const contextUsage =
-      update.contextUsage && typeof update.contextUsage === 'object'
+      (update.contextUsage && typeof update.contextUsage === 'object'
         ? (update.contextUsage as Record<string, unknown>)
-        : undefined;
+        : undefined) ||
+      (meta?.contextUsage && typeof meta.contextUsage === 'object'
+        ? (meta.contextUsage as Record<string, unknown>)
+        : undefined);
 
     const used = firstNumber(
       update.used,
       update.tokens,
+      update.contextUsed,
       usage?.used,
       usage?.tokens,
       usage?.inputTokens,
+      usage?.promptTokens,
+      usage?.totalTokens,
       contextUsage?.tokens,
       contextUsage?.used,
+      contextUsage?.contextUsed,
       meta?.used,
       meta?.tokens,
+      meta?.contextUsed,
     );
     const size = firstNumber(
       update.size,
       update.contextWindow,
+      update.contextSize,
       usage?.size,
       usage?.contextWindow,
+      usage?.contextSize,
       contextUsage?.contextWindow,
       contextUsage?.size,
+      contextUsage?.contextSize,
       meta?.contextWindow,
       meta?.size,
+      meta?.contextSize,
+    );
+    const pctDirect = firstNumber(
+      update.contextPct,
+      update.contextPercent,
+      usage?.contextPct,
+      usage?.contextPercent,
+      contextUsage?.contextPct,
+      contextUsage?.percent,
+      meta?.contextPct,
+      meta?.contextPercent,
     );
     const costRaw =
       update.cost ??
       usage?.cost ??
       meta?.cost ??
       meta?.totalCost ??
-      (update as { costUsd?: unknown }).costUsd;
+      (update as { costUsd?: unknown }).costUsd ??
+      (usage as { costUsd?: unknown } | undefined)?.costUsd;
     const cost =
       typeof costRaw === 'number' && Number.isFinite(costRaw)
         ? `$${costRaw.toFixed(4)}`
@@ -1569,11 +1617,14 @@ export class AcpTransport {
     const info: { contextPct?: number; cost?: string } = {};
     if (used != null && size != null && size > 0) {
       info.contextPct = Math.round((used / size) * 1000) / 10;
+    } else if (pctDirect != null) {
+      info.contextPct = Math.round(pctDirect * 10) / 10;
     }
     if (cost) {
       info.cost = cost;
     }
     if (info.contextPct != null || info.cost) {
+      this.usageReportedThisTurn = true;
       this.handlers?.onUsage?.(info);
     }
   }

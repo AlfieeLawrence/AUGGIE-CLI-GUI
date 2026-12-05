@@ -13,6 +13,8 @@ export interface OpenTabComposerPrefs {
   permissionModeOverridden?: boolean;
   /** Last concrete ACP model resolved while this tab was on an Auto profile. */
   lastRoutedModelId?: string;
+  /** Auto profile that produced lastRoutedModelId (stickiness resets on profile change). */
+  lastRoutedProfile?: string;
   /** Auto turns completed on this tab (for cache-aware stickiness). */
   autoTurnIndex?: number;
 }
@@ -46,6 +48,9 @@ export class OpenTabPrefsStore {
     };
     if (value.lastRoutedModelId) {
       next.lastRoutedModelId = value.lastRoutedModelId;
+    }
+    if (value.lastRoutedProfile) {
+      next.lastRoutedProfile = value.lastRoutedProfile;
     }
     if (typeof value.autoTurnIndex === 'number') {
       next.autoTurnIndex = value.autoTurnIndex;

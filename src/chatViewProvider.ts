@@ -177,8 +177,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const cfg = vscode.workspace.getConfiguration('auggieChat');
     const excludedModels = cfg.get<string[]>('routerExcludedModels') ?? [];
     const excludedVendors = (cfg.get<string[]>('routerExcludedVendors') ?? []) as ModelVendor[];
-    const includeLongContext = Boolean(cfg.get<boolean>('routerIncludeLongContext'));
-    const stickinessEnabled = cfg.get<boolean>('routerStickiness') !== false;
+    const includeLongContext = Boolean(
+      cfg.get<boolean>('routerInclude500k') ?? cfg.get<boolean>('routerIncludeLongContext'),
+    );
+    const stickinessEnabled =
+      cfg.get<boolean>('routerStickyFollowUps') ?? cfg.get<boolean>('routerStickiness') !== false;
     const exclusions: RouterExclusions = {
       excludedModels: Array.isArray(excludedModels) ? excludedModels.filter(Boolean) : [],
       excludedVendors: Array.isArray(excludedVendors) ? excludedVendors.filter(Boolean) : [],
@@ -186,7 +189,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     };
     return {
       exclusions,
-      stickinessEnabled,
+      stickinessEnabled: stickinessEnabled !== false,
       fallbackModelId: this.catalog.defaultModelId,
     };
   }
@@ -347,9 +350,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const keepRoute = isVirtualAutoModel(this.activeModel)
       ? {
           lastRoutedModelId: existing?.lastRoutedModelId,
+          lastRoutedProfile: existing?.lastRoutedProfile,
           autoTurnIndex: existing?.autoTurnIndex,
         }
-      : { lastRoutedModelId: undefined, autoTurnIndex: undefined };
+      : {
+          lastRoutedModelId: undefined,
+          lastRoutedProfile: undefined,
+          autoTurnIndex: undefined,
+        };
     if (!existing) {
       this.openTabPrefs.set(id, {
         model: this.activeModel,
@@ -985,6 +993,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       contextPercent: this.contextPct ?? 0,
       turnIndex: autoProfile ? tabPrefs?.autoTurnIndex ?? 0 : 0,
       previousRoutedModelId: autoProfile ? tabPrefs?.lastRoutedModelId : undefined,
+      previousRoutedProfile: autoProfile ? tabPrefs?.lastRoutedProfile : undefined,
       hasImages: detectHasImages(msg.attachedFiles, msg.text),
       stickinessEnabled: this.readRouterRuntimeConfig().stickinessEnabled,
       exclusions: this.readRouterRuntimeConfig().exclusions,
@@ -1025,6 +1034,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.activeEffort = effort;
       this.openTabPrefs.update(threadId, {
         lastRoutedModelId: decision.model,
+        lastRoutedProfile: autoProfile,
         autoTurnIndex: (tabPrefs?.autoTurnIndex ?? 0) + 1,
         effort,
       });
@@ -2507,8 +2517,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       autoRouterDefault,
       routerExcludedModels: cfg.get<string[]>('routerExcludedModels') ?? [],
       routerExcludedVendors: cfg.get<string[]>('routerExcludedVendors') ?? [],
-      routerIncludeLongContext: Boolean(cfg.get<boolean>('routerIncludeLongContext')),
-      routerStickiness: cfg.get<boolean>('routerStickiness') !== false,
+      routerInclude500k: Boolean(
+        cfg.get<boolean>('routerInclude500k') ?? cfg.get<boolean>('routerIncludeLongContext'),
+      ),
+      routerStickyFollowUps:
+        (cfg.get<boolean>('routerStickyFollowUps') ??
+          cfg.get<boolean>('routerStickiness')) !== false,
+      routerIncludeLongContext: Boolean(
+        cfg.get<boolean>('routerInclude500k') ?? cfg.get<boolean>('routerIncludeLongContext'),
+      ),
+      routerStickiness:
+        (cfg.get<boolean>('routerStickyFollowUps') ??
+          cfg.get<boolean>('routerStickiness')) !== false,
     };
   }
 
@@ -2566,20 +2586,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           .update('routerExcludedVendors', list, vscode.ConfigurationTarget.Global);
         break;
       }
+      case 'setRouterInclude500k':
       case 'setRouterIncludeLongContext': {
         await vscode.workspace
           .getConfiguration('auggieChat')
-          .update(
-            'routerIncludeLongContext',
-            Boolean(msg.value),
-            vscode.ConfigurationTarget.Global,
-          );
+          .update('routerInclude500k', Boolean(msg.value), vscode.ConfigurationTarget.Global);
         break;
       }
+      case 'setRouterStickyFollowUps':
       case 'setRouterStickiness': {
         await vscode.workspace
           .getConfiguration('auggieChat')
-          .update('routerStickiness', Boolean(msg.value), vscode.ConfigurationTarget.Global);
+          .update('routerStickyFollowUps', Boolean(msg.value), vscode.ConfigurationTarget.Global);
         break;
       }
       case 'setDefaultEffort': {
