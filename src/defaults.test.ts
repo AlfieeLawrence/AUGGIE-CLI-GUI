@@ -30,7 +30,9 @@ test('formatModelEffortBadge', () => {
   assert.equal(formatModelEffortBadge('Opus', ''), 'Opus');
 });
 
-test('shouldSeedComposerFromSettingsDefaults leaves message tabs alone', () => {
-  assert.equal(shouldSeedComposerFromSettingsDefaults(2), false);
-  assert.equal(shouldSeedComposerFromSettingsDefaults(0), true);
+test('shouldSeedComposerFromSettingsDefaults leaves open non-draft sessions alone', () => {
+  assert.equal(shouldSeedComposerFromSettingsDefaults({ messageCount: 2, isDraft: true }), false);
+  assert.equal(shouldSeedComposerFromSettingsDefaults({ messageCount: 0, isDraft: true }), true);
+  assert.equal(shouldSeedComposerFromSettingsDefaults({ messageCount: 0, isDraft: false }), false);
+  assert.equal(shouldSeedComposerFromSettingsDefaults({ messageCount: 5, isDraft: false }), false);
 });

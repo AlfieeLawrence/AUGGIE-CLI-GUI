@@ -164,11 +164,20 @@ test('changing defaultThinkingLevel syncs prefs so grok-4-7 resolves to low', ()
 });
 
 test('changing defaultModel leaves message tabs untouched; empty drafts may seed', () => {
-  // Changing Default Model / Effort must not overwrite tabs that already have messages.
-  assert.equal(shouldSeedComposerFromSettingsDefaults(3), false);
-  assert.equal(shouldSeedComposerFromSettingsDefaults(1), false);
+  // Open non-draft sessions (with or without messages) keep their selection.
+  assert.equal(
+    shouldSeedComposerFromSettingsDefaults({ messageCount: 3, isDraft: false }),
+    false,
+  );
+  assert.equal(
+    shouldSeedComposerFromSettingsDefaults({ messageCount: 0, isDraft: false }),
+    false,
+  );
   // Untouched empty draft (and the next + tab via newTask) may adopt the new default.
-  assert.equal(shouldSeedComposerFromSettingsDefaults(0), true);
+  assert.equal(
+    shouldSeedComposerFromSettingsDefaults({ messageCount: 0, isDraft: true }),
+    true,
+  );
 
   // Persistence itself only writes settings — composer seeding is gated separately.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auggie-default-model-'));
@@ -185,8 +194,10 @@ test('changing defaultModel leaves message tabs untouched; empty drafts may seed
   };
   assert.equal(written.defaultModel, 'grok-4-7');
   assert.equal(written.defaultThinkingLevel, 'medium');
-  // Open tabs with messages would keep their selection because seed=false.
-  assert.equal(shouldSeedComposerFromSettingsDefaults(5), false);
+  assert.equal(
+    shouldSeedComposerFromSettingsDefaults({ messageCount: 5, isDraft: false }),
+    false,
+  );
   fs.rmSync(root, { recursive: true, force: true });
 });
 

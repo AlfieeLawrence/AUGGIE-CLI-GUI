@@ -2,7 +2,10 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
+  buildNativeReviewDiff,
+  clearBeforeBaseline,
   clearBeforeBaselines,
+  onBeforeBaselineChange,
   provideBeforeBaselineContent,
   setBeforeBaseline,
 } from './beforeBaseline';
@@ -18,6 +21,7 @@ import {
 import type { ReviewFile, ReviewFileStatus } from './types';
 
 export {
+  buildNativeReviewDiff,
   clearBeforeBaselines,
   getBeforeBaseline,
   setBeforeBaseline,
@@ -87,6 +91,8 @@ export class WorkspaceReview {
   private readonly preTurnBaseline = new Map<string, string>();
   /** Paths dirty/untracked at turn start — never fall back to `git show HEAD:` for these. */
   private readonly preTurnDirty = new Set<string>();
+  /** Active UI thread — scopes `auggie-before://` baselines per tab. */
+  private activeThreadId?: string;
 
   constructor(workspaceRoot: string, fsImpl: ReviewTrackerFs = nodeFs) {
     this.workspaceRoot = path.resolve(workspaceRoot);
@@ -191,7 +197,11 @@ export class WorkspaceReview {
   }
 
   async keep(paths?: string[]): Promise<void> {
+    const targets = paths?.length ? paths : this.listPending().map((f) => f.path);
     this.tracker.keep(paths);
+    for (const rel of targets) {
+      clearBeforeBaseline(rel, this.activeThreadId);
+    }
     this.emit();
   }
 
@@ -211,33 +221,51 @@ export class WorkspaceReview {
       ) {
         await gitCheckout(this.workspaceRoot, key);
         this.tracker.keep([key]);
+        clearBeforeBaseline(key, this.activeThreadId);
         continue;
       }
       this.tracker.undo([key]);
+      clearBeforeBaseline(key, this.activeThreadId);
     }
     this.emit();
   }
 
-  async openDiff(filePath: string): Promise<void> {
+  setActiveThreadId(threadId: string | undefined): void {
+    this.activeThreadId = threadId?.trim() || undefined;
+  }
+
+  /**
+   * Always open VS Code's native Diff Editor (`vscode.diff`).
+   * Never falls back to plain `showTextDocument` / `vscode.open`.
+   * Created files use an empty left baseline so all new lines highlight green.
+   */
+  async openDiff(filePath: string, threadId?: string): Promise<void> {
     const key = normalizeRel(filePath);
     const change = this.tracker.get(key);
-    const abs = path.join(this.workspaceRoot, key);
-    const right = vscode.Uri.file(abs);
-    if (!change || change.before == null) {
-      await vscode.commands.executeCommand('vscode.open', right);
-      return;
-    }
-    setBeforeBaseline(key, change.before);
-    const left = vscode.Uri.from({
-      scheme: 'auggie-before',
-      path: `/${key}`,
-      query: `ws=${encodeURIComponent(this.workspaceRoot)}`,
+    const thread = (threadId || this.activeThreadId || '').trim() || undefined;
+    const plan = buildNativeReviewDiff({
+      workspaceRoot: this.workspaceRoot,
+      relPath: key,
+      before: change?.before,
+      createdThisTurn: change?.createdThisTurn,
+      threadId: thread,
+      absPath: path.join(this.workspaceRoot, key),
+      pathSep: path.sep,
     });
+    setBeforeBaseline(key, plan.beforeContent, thread);
+    const left = vscode.Uri.from({
+      scheme: plan.scheme,
+      path: plan.beforePath,
+      query: plan.beforeQuery,
+    });
+    const right = vscode.Uri.file(plan.afterFsPath);
+    await vscode.commands.executeCommand(plan.command, left, right, plan.title);
+    await applyPreferredDiffViewMode();
+    await vscode.commands.executeCommand('setContext', 'auggieChat.isReviewDiff', true);
     await vscode.commands.executeCommand(
-      'vscode.diff',
-      left,
-      right,
-      `${path.basename(key)} (before ↔ current)`,
+      'setContext',
+      'auggieChat.reviewDiffPath',
+      key,
     );
   }
 
@@ -467,8 +495,62 @@ export class ReviewContentProvider implements vscode.TextDocumentContentProvider
 
 /** Native Diff Editor left side: recorded pre-edit baseline (`auggie-before://`). */
 export class BeforeBaselineContentProvider implements vscode.TextDocumentContentProvider {
+  private readonly _onDidChange = new vscode.EventEmitter<vscode.Uri>();
+  readonly onDidChange = this._onDidChange.event;
+  private readonly unsubscribe: () => void;
+
+  constructor() {
+    this.unsubscribe = onBeforeBaselineChange((info) => {
+      if (info.key === '*') {
+        // Full clear — callers typically close diffs; nothing specific to refresh.
+        return;
+      }
+      const params = new URLSearchParams();
+      if (info.threadId) {
+        params.set('thread', info.threadId);
+      }
+      this._onDidChange.fire(
+        vscode.Uri.from({
+          scheme: 'auggie-before',
+          path: `/${info.relPath}`,
+          query: params.toString(),
+        }),
+      );
+    });
+  }
+
   provideTextDocumentContent(uri: vscode.Uri): string {
-    return provideBeforeBaselineContent(uri.path);
+    return provideBeforeBaselineContent(uri.path, uri.query);
+  }
+
+  dispose(): void {
+    this.unsubscribe();
+    this._onDidChange.dispose();
+  }
+}
+
+/**
+ * Optionally flip the current diff editor to inline / side-by-side via the
+ * toggle command when `auggieChat.diffViewMode` is set. Never writes
+ * `diffEditor.renderSideBySide` (inherit leaves the user's preference alone).
+ */
+export async function applyPreferredDiffViewMode(): Promise<void> {
+  const mode = vscode.workspace
+    .getConfiguration('auggieChat')
+    .get<string>('diffViewMode', 'inherit');
+  if (!mode || mode === 'inherit') {
+    return;
+  }
+  const wantSideBySide = mode === 'sideBySide';
+  const isSideBySide = vscode.workspace
+    .getConfiguration('diffEditor')
+    .get<boolean>('renderSideBySide', true);
+  if (wantSideBySide !== Boolean(isSideBySide)) {
+    try {
+      await vscode.commands.executeCommand('toggle.diff.renderSideBySide');
+    } catch {
+      // Command unavailable in some hosts — ignore.
+    }
   }
 }
 

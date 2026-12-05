@@ -89,10 +89,18 @@ export function formatModelEffortBadge(
 }
 
 /**
- * Settings Default Model / Default Thinking Level may seed only empty drafts
- * (0 messages). Tabs with messages keep their composer selection; `newTask` (+)
- * always reseeds from ~/.augment/settings.json for the next draft.
+ * Settings Default Model / Default Thinking Level may seed only untouched empty
+ * draft tabs. Open non-draft sessions (with or without messages) keep their
+ * composer selection. `newTask` (+) always reseeds from settings for the next draft.
  */
-export function shouldSeedComposerFromSettingsDefaults(messageCount: number): boolean {
-  return !(Number(messageCount) > 0);
+export function shouldSeedComposerFromSettingsDefaults(
+  messageCountOrOpts: number | { messageCount: number; isDraft: boolean },
+  isDraftLegacy?: boolean,
+): boolean {
+  if (typeof messageCountOrOpts === 'number') {
+    // Legacy: messageCount only — treat as draft when second arg omitted/true.
+    const isDraft = isDraftLegacy !== false;
+    return isDraft && !(Number(messageCountOrOpts) > 0);
+  }
+  return Boolean(messageCountOrOpts.isDraft) && !(Number(messageCountOrOpts.messageCount) > 0);
 }

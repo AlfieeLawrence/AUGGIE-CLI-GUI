@@ -16,12 +16,11 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
 
+  const beforeProvider = new BeforeBaselineContentProvider();
   context.subscriptions.push(
     vscode.workspace.registerTextDocumentContentProvider('auggie-review', new ReviewContentProvider()),
-    vscode.workspace.registerTextDocumentContentProvider(
-      'auggie-before',
-      new BeforeBaselineContentProvider(),
-    ),
+    vscode.workspace.registerTextDocumentContentProvider('auggie-before', beforeProvider),
+    beforeProvider,
   );
 
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90);
@@ -60,6 +59,24 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       await provider.reloadSession();
+    }),
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('auggieChat.reviewKeepFile', async () => {
+      if (!provider) {
+        return;
+      }
+      await provider.resolveActiveReviewDiff('keep');
+    }),
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('auggieChat.reviewUndoFile', async () => {
+      if (!provider) {
+        return;
+      }
+      await provider.resolveActiveReviewDiff('undo');
     }),
   );
 

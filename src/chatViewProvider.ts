@@ -52,7 +52,12 @@ import type {
   ToolPermissionView,
   WebviewToHostMessage,
 } from './types';
+import { normalizeRel } from './reviewTracker';
 import { WorkspaceReview } from './workspaceReview';
+
+function normalizeReviewRel(uriPath: string): string {
+  return normalizeRel(uriPath.replace(/^\//, ''));
+}
 
 const OPEN_TABS_KEY = 'auggieChat.openTabs.v1';
 const LOCAL_GITIGNORE_WARN_KEY = 'auggieChat.warnLocalSettingsGitignore.v1';
@@ -262,6 +267,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (created) {
       this.reviewByThread.set(draft.id, new Map());
     }
+    this.review?.setActiveThreadId(draft.id);
     this.review?.importSnapshots(this.reviewByThread.get(draft.id) ?? new Map());
     if (!busy) {
       this.currentTurnSteps.clear();
@@ -435,6 +441,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       });
       // Reload only restores this VS Code session's in-memory map — never disk.
       if (this.activeThreadId) {
+        this.review.setActiveThreadId(this.activeThreadId);
         this.review.importSnapshots(this.reviewByThread.get(this.activeThreadId));
       }
 
@@ -790,7 +797,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     if (choice === 'Compare') {
-      await this.review?.openDiff(rel);
+      this.review?.setActiveThreadId(this.activeThreadId);
+      await this.review?.openDiff(rel, this.activeThreadId);
     }
   }
 
@@ -1030,6 +1038,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.currentTurnSteps.clear();
       }
       // Swap in this thread's in-memory review (or empty) so Session A never leaks into B.
+      this.review?.setActiveThreadId(thread.id);
       this.review?.importSnapshots(this.reviewByThread.get(thread.id) ?? new Map());
       // Always paint UI history first — native ACP resume is best-effort on 1.x.
       this.post({
@@ -1274,13 +1283,64 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!this.review) {
       return;
     }
+    this.review.setActiveThreadId(this.activeThreadId);
     if (op === 'keep') {
       await this.review.keep(paths);
+      if (paths?.[0]) {
+        await this.closeReviewDiffIfActive(paths[0]);
+      }
     } else if (op === 'undo') {
       await this.review.undo(paths);
+      if (paths?.[0]) {
+        await this.closeReviewDiffIfActive(paths[0]);
+      }
     } else if (op === 'diff' && paths?.[0]) {
-      await this.review.openDiff(paths[0]);
+      await this.review.openDiff(paths[0], this.activeThreadId);
     }
+  }
+
+  /** Keep/Undo from the Diff Editor title menu for the file currently under review. */
+  async resolveActiveReviewDiff(op: 'keep' | 'undo'): Promise<void> {
+    const rel = await this.readReviewDiffPathContext();
+    if (!rel) {
+      return;
+    }
+    await this.handleReview(op, [rel]);
+  }
+
+  private async readReviewDiffPathContext(): Promise<string | undefined> {
+    try {
+      // Context key set when openDiff runs; also infer from visible auggie-before editors.
+      const fromEditor = vscode.window.visibleTextEditors.find(
+        (e) => e.document.uri.scheme === 'auggie-before',
+      );
+      if (fromEditor) {
+        return normalizeReviewRel(fromEditor.document.uri.path);
+      }
+    } catch {
+      // ignore
+    }
+    return undefined;
+  }
+
+  private async closeReviewDiffIfActive(relPath: string): Promise<void> {
+    const key = normalizeReviewRel(relPath);
+    for (const group of vscode.window.tabGroups.all) {
+      for (const tab of group.tabs) {
+        const input = tab.input as
+          | { original?: vscode.Uri; modified?: vscode.Uri }
+          | undefined;
+        if (!input?.original || input.original.scheme !== 'auggie-before') {
+          continue;
+        }
+        const tabRel = normalizeReviewRel(input.original.path);
+        if (tabRel === key) {
+          await vscode.window.tabGroups.close(tab);
+        }
+      }
+    }
+    await vscode.commands.executeCommand('setContext', 'auggieChat.isReviewDiff', false);
+    await vscode.commands.executeCommand('setContext', 'auggieChat.reviewDiffPath', undefined);
   }
 
   private async handleMcp(op: 'refresh' | 'openConfig' | 'reloadSession'): Promise<void> {
@@ -1585,9 +1645,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
     }
     this.post({ type: 'settings:state', settings: this.buildSettingsView() });
-    // Seed only untouched empty drafts; tabs with messages keep their selection.
+    // Seed only untouched empty drafts. Never mutate open non-draft sessions or
+    // call session/set_config_option when saving Settings defaults.
     // Future `+` drafts always reseed via newTask → refreshModels({ applyDefaults: true }).
-    const seed = shouldSeedComposerFromSettingsDefaults(this.activeTabMessageCount());
+    const seed = shouldSeedComposerFromSettingsDefaults({
+      messageCount: this.activeTabMessageCount(),
+      isDraft: this.isActiveTabDraft(),
+    });
     await this.refreshModels({ applyDefaults: seed });
     this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
   }
@@ -1602,6 +1666,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return this.draftThread.messages.length;
     }
     return this.threads.get(id)?.messages.length ?? 0;
+  }
+
+  private isActiveTabDraft(): boolean {
+    return Boolean(this.activeThreadId && this.draftThread?.id === this.activeThreadId);
   }
 
   private async refreshSessions(): Promise<void> {
