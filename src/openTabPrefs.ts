@@ -1,12 +1,19 @@
 import type { ThinkingEffort } from './defaults';
 import type { PermissionPreset } from './permissions';
 
-/** Composer selections scoped to one open sidebar tab. */
+/** Composer selections scoped to one open sidebar tab (`openTabControls`). */
 export interface OpenTabComposerPrefs {
   model: string;
   effort: ThinkingEffort;
   permissionMode: PermissionPreset;
+  /**
+   * True when the user set permission via the chat composer.
+   * Settings Default Permission Mode must not overwrite overridden tabs.
+   */
+  permissionModeOverridden?: boolean;
 }
+
+export type OpenTabControls = OpenTabPrefsStore;
 
 /**
  * In-memory per-open-tab model / effort / permissionMode.
@@ -31,6 +38,7 @@ export class OpenTabPrefsStore {
       model: value.model,
       effort: value.effort,
       permissionMode: value.permissionMode,
+      permissionModeOverridden: Boolean(value.permissionModeOverridden),
     };
     this.prefs.set(id, next);
     return { ...next };
@@ -92,4 +100,62 @@ export function resolveComposerPrefsForOpen(
   defaults: OpenTabComposerPrefs,
 ): OpenTabComposerPrefs {
   return store.ensure(threadId, defaults);
+}
+
+/**
+ * Permission mode for ACP policy: prefer the target/running tab's openTabControls
+ * entry; fall back to the Global Settings default only when no tab entry exists.
+ */
+export function resolvePermissionModeForThread(
+  store: OpenTabPrefsStore,
+  threadId: string | undefined,
+  globalDefault: PermissionPreset,
+): PermissionPreset {
+  const id = (threadId || '').trim();
+  if (id) {
+    const prefs = store.get(id);
+    if (prefs) {
+      return prefs.permissionMode;
+    }
+  }
+  return globalDefault;
+}
+
+/**
+ * Whether Settings Default Permission Mode may update an open tab.
+ * Never touch overridden tabs or non-draft sessions with content.
+ */
+export function shouldApplyDefaultPermissionToTab(
+  prefs: OpenTabComposerPrefs | undefined,
+  opts: { isDraft: boolean; messageCount: number },
+): boolean {
+  if (prefs?.permissionModeOverridden) {
+    return false;
+  }
+  // Missing entry → will seed on next activate; applying now is only for open empty drafts.
+  if (!prefs) {
+    return Boolean(opts.isDraft) && !(Number(opts.messageCount) > 0);
+  }
+  return Boolean(opts.isDraft) && !(Number(opts.messageCount) > 0);
+}
+
+/** Normalize a raw permission preset string. */
+export function normalizePermissionPreset(raw: string | undefined): PermissionPreset {
+  const v = (raw || 'assisted').trim().toLowerCase();
+  if (v === 'strict') return 'strict';
+  if (v === 'autopilot') return 'autopilot';
+  return 'assisted';
+}
+
+/**
+ * Detect stale workspace / folder shadows that would hide ConfigurationTarget.Global.
+ */
+export function hasPermissionPresetWorkspaceShadow(inspected: {
+  workspaceValue?: string;
+  workspaceFolderValue?: string;
+} | undefined): boolean {
+  if (!inspected) {
+    return false;
+  }
+  return inspected.workspaceValue !== undefined || inspected.workspaceFolderValue !== undefined;
 }

@@ -5,7 +5,12 @@ import type { SessionConfigOption } from './configOptions';
 import type { PermissionPreset } from './permissions';
 import type { TaskTerminalService } from './taskTerminal';
 
-/** Active open-tab permission mode — set by ChatViewProvider (running tab wins). */
+/**
+ * Active/target tab permission mode — set by ChatViewProvider.
+ * Must resolve from openTabControls.get(threadId).permissionMode, falling back
+ * to Global Settings default only when no tab entry exists — never read Global
+ * over an existing open tab.
+ */
 let activePermissionModeGetter: (() => PermissionPreset) | undefined;
 
 /** Register the getter used for Assisted/Strict/Autopilot without respawning ACP. */
@@ -13,7 +18,10 @@ export function setActivePermissionModeGetter(getter: (() => PermissionPreset) |
   activePermissionModeGetter = getter;
 }
 
-/** Read the active tab's permissionMode directly (defaults to assisted). */
+/**
+ * Read the active/target tab's permissionMode for session/request_permission.
+ * Falls back to assisted only if the getter is unset or throws.
+ */
 export function getActivePermissionMode(): PermissionPreset {
   try {
     const mode = activePermissionModeGetter?.();

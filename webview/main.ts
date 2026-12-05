@@ -1677,10 +1677,8 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     }
     case 'settings:state':
       state.settings = msg.settings;
-      if (msg.settings.permissionPreset) {
-        state.permissionPreset = msg.settings.permissionPreset;
-        permSelect.value = msg.settings.permissionPreset;
-      }
+      // Settings Default Permission Mode must NEVER overwrite the composer dropdown.
+      // Composer permission is per-open-tab and is restored via models:catalog applyDefaults.
       if (state.settingsOpen) renderSettingsPanel();
       break;
     case 'thread:show':
@@ -1699,12 +1697,8 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     case 'models:catalog':
       state.models = msg.models;
       state.defaultModelId = msg.defaultModelId;
-      if (msg.permissionPreset) {
-        state.permissionPreset = msg.permissionPreset;
-        permSelect.value = msg.permissionPreset;
-      }
       if (msg.applyDefaults) {
-        // New tab / Settings default change — shift composer picks to saved defaults.
+        // Tab switch / new draft — host sends THIS tab's openTabControls prefs.
         if (msg.defaultModelId) {
           state.activeModel = msg.defaultModelId;
           state.manualModel = msg.defaultModelId;
@@ -1713,7 +1707,12 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
           state.thinkingEffort = msg.thinkingEffort;
           state.activeEffort = msg.thinkingEffort;
         }
+        if (msg.permissionPreset) {
+          state.permissionPreset = msg.permissionPreset;
+          permSelect.value = msg.permissionPreset;
+        }
       } else if (msg.defaultModelId) {
+        // Catalog refresh only — do not clobber composer model/effort/permission.
         state.activeModel = msg.defaultModelId;
       }
       renderModelOptions();

@@ -35,6 +35,10 @@ import type { PermissionPreset, ToolDecision } from './permissions';
 import { ThreadApprovalsRegistry } from './pendingApprovals';
 import {
   OpenTabPrefsStore,
+  hasPermissionPresetWorkspaceShadow,
+  normalizePermissionPreset,
+  resolvePermissionModeForThread,
+  shouldApplyDefaultPermissionToTab,
   type OpenTabComposerPrefs,
 } from './openTabPrefs';
 import { resumeTargetForThread } from './sessionFiles';
@@ -133,13 +137,46 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.permissionPreset = this.readPermissionPreset();
   }
 
+  /** Global Settings default only — never the active tab's composer mode. */
+  private readGlobalPermissionPreset(): PermissionPreset {
+    const config = vscode.workspace.getConfiguration('auggieChat');
+    const inspected = config.inspect<string>('permissionPreset');
+    // Prefer explicit Global so a stale workspace shadow cannot confuse Settings UI
+    // after we clear it. Fall back to effective get() then assisted.
+    return normalizePermissionPreset(
+      inspected?.globalValue ?? config.get<string>('permissionPreset') ?? 'assisted',
+    );
+  }
+
+  /** @deprecated Prefer readGlobalPermissionPreset. */
   private readPermissionPreset(): PermissionPreset {
-    const preset = (
-      vscode.workspace.getConfiguration('auggieChat').get<string>('permissionPreset') || 'assisted'
-    ).toLowerCase();
-    if (preset === 'strict') return 'strict';
-    if (preset === 'autopilot') return 'autopilot';
-    return 'assisted';
+    return this.readGlobalPermissionPreset();
+  }
+
+  /**
+   * Persist Default Permission Mode to ConfigurationTarget.Global and clear any
+   * stale Workspace / WorkspaceFolder shadows from earlier builds.
+   */
+  private async persistGlobalPermissionPreset(preset: PermissionPreset): Promise<void> {
+    const config = vscode.workspace.getConfiguration('auggieChat');
+    const inspected = config.inspect<string>('permissionPreset');
+    if (hasPermissionPresetWorkspaceShadow(inspected)) {
+      if (inspected?.workspaceValue !== undefined) {
+        await config.update(
+          'permissionPreset',
+          undefined,
+          vscode.ConfigurationTarget.Workspace,
+        );
+      }
+      if (inspected?.workspaceFolderValue !== undefined) {
+        await config.update(
+          'permissionPreset',
+          undefined,
+          vscode.ConfigurationTarget.WorkspaceFolder,
+        );
+      }
+    }
+    await config.update('permissionPreset', preset, vscode.ConfigurationTarget.Global);
   }
 
   /** VS Code override only — empty means defer to ~/.augment/settings.json. */
@@ -212,7 +249,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return {
       model: this.activeModel || '',
       effort: this.activeEffort,
-      permissionMode: this.readPermissionPreset(),
+      permissionMode: this.readGlobalPermissionPreset(),
+      permissionModeOverridden: false,
     };
   }
 
@@ -223,8 +261,36 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.permissionPreset = prefs.permissionMode;
   }
 
+  /**
+   * Sync model/effort from the active composer into openTabControls.
+   * Does NOT change permissionMode / permissionModeOverridden (composer perm
+   * dropdown goes through setActiveTabPermissionMode only).
+   */
   private syncActiveTabPrefsFromComposer(): void {
     const id = this.activeThreadId;
+    if (!id) {
+      return;
+    }
+    const existing = this.openTabPrefs.get(id);
+    if (!existing) {
+      this.openTabPrefs.set(id, {
+        model: this.activeModel,
+        effort: this.activeEffort,
+        permissionMode: this.permissionPreset,
+        permissionModeOverridden: false,
+      });
+      return;
+    }
+    this.openTabPrefs.update(id, {
+      model: this.activeModel,
+      effort: this.activeEffort,
+    });
+  }
+
+  /** Composer permission dropdown — active tab only; never writes Global settings. */
+  private setActiveTabPermissionMode(preset: PermissionPreset): void {
+    const id = this.activeThreadId;
+    this.permissionPreset = preset;
     if (!id) {
       return;
     }
@@ -232,20 +298,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.openTabPrefs.set(id, {
         model: this.activeModel,
         effort: this.activeEffort,
-        permissionMode: this.permissionPreset,
+        permissionMode: preset,
+        permissionModeOverridden: true,
       });
-      return;
+    } else {
+      this.openTabPrefs.update(id, {
+        permissionMode: preset,
+        permissionModeOverridden: true,
+      });
     }
-    this.openTabPrefs.update(id, {
-      model: this.activeModel,
-      effort: this.activeEffort,
-      permissionMode: this.permissionPreset,
-    });
+    void this.transport.setPermissionPreset(preset);
   }
 
   /**
    * Activate composer prefs for a tab: restore existing open-tab map entry, or
-   * seed from ~/.augment defaults when the tab was closed / newly created.
+   * seed from Settings defaults when the tab was closed / newly created.
    */
   private activateTabComposer(threadId: string, opts?: { forceDefaults?: boolean }): void {
     if (opts?.forceDefaults) {
@@ -258,16 +325,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     void this.transport.setPermissionPreset(prefs.permissionMode);
   }
 
-  /** Running tab owns in-flight permission prompts when the UI is view-only elsewhere. */
+  /**
+   * Running/target tab owns in-flight permission prompts.
+   * Falls back to Global Settings default only when no openTabControls entry exists.
+   */
   private permissionModeForPolicy(): PermissionPreset {
-    const id = this.runningThreadId || this.activeThreadId;
-    if (id) {
-      const prefs = this.openTabPrefs.get(id);
-      if (prefs) {
-        return prefs.permissionMode;
-      }
-    }
-    return this.permissionPreset;
+    return resolvePermissionModeForThread(
+      this.openTabPrefs,
+      this.runningThreadId || this.activeThreadId,
+      this.readGlobalPermissionPreset(),
+    );
   }
 
   private pushComposerPrefsToWebview(): void {
@@ -905,7 +972,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private async handleConfigSet(
     msg: Extract<WebviewToHostMessage, { type: 'config:set' }>,
   ): Promise<void> {
-    // Per-open-tab composer updates — never write global defaults or respawn ACP.
+    // Per-open-tab composer updates — never write Global Settings or respawn ACP.
     if (msg.manualModel != null && String(msg.manualModel).trim()) {
       const model = String(msg.manualModel).trim();
       if (!isVirtualAutoModel(model)) {
@@ -915,18 +982,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (msg.thinkingEffort != null) {
       this.activeEffort = msg.thinkingEffort as ThinkingEffort;
     }
-    if (msg.permissionPreset) {
-      const next: PermissionPreset =
-        msg.permissionPreset === 'strict'
-          ? 'strict'
-          : msg.permissionPreset === 'autopilot'
-            ? 'autopilot'
-            : 'assisted';
-      this.permissionPreset = next;
-      // In-process only — warm ACP argv stays ask-user for edit/write/bash.
-      await this.transport.setPermissionPreset(next);
-    }
     this.syncActiveTabPrefsFromComposer();
+    if (msg.permissionPreset) {
+      const next = normalizePermissionPreset(msg.permissionPreset);
+      // Active tab only — marks permissionModeOverridden; never touches Global.
+      this.setActiveTabPermissionMode(next);
+    }
     this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
   }
 
@@ -1654,7 +1715,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return {
       defaultModel: snap.defaultModel || this.activeModel || undefined,
       defaultEffort: snap.defaultThinkingLevel || this.activeEffort || undefined,
-      permissionPreset: this.permissionPreset,
+      // Settings Default Permission Mode = Global config only (not active tab).
+      permissionPreset: this.readGlobalPermissionPreset(),
       compactionEnabled: snap.compactionEnabled ?? false,
       toolPermissions: views,
       indexingAllowDirs: snap.indexingAllowDirs,
@@ -1697,13 +1759,43 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       }
       case 'setPermissionPreset': {
-        // Settings default only — do not mutate open tabs or respawn ACP.
-        const raw = String(msg.value ?? 'assisted').toLowerCase();
-        const next: PermissionPreset =
-          raw === 'strict' ? 'strict' : raw === 'autopilot' ? 'autopilot' : 'assisted';
-        await vscode.workspace
-          .getConfiguration('auggieChat')
-          .update('permissionPreset', next, vscode.ConfigurationTarget.Global);
+        // Settings Default Permission Mode → Global only; never mutate open chats.
+        const next = normalizePermissionPreset(String(msg.value ?? 'assisted'));
+        await this.persistGlobalPermissionPreset(next);
+        // Optionally seed untouched empty drafts only (never overridden / message tabs).
+        for (const tabId of this.getOpenTabIds()) {
+          const prefs = this.openTabPrefs.get(tabId);
+          const isDraft = this.draftThread?.id === tabId;
+          const messageCount = isDraft
+            ? this.draftThread?.messages.length ?? 0
+            : this.threads.get(tabId)?.messages.length ?? 0;
+          if (
+            !shouldApplyDefaultPermissionToTab(prefs, {
+              isDraft,
+              messageCount,
+            })
+          ) {
+            continue;
+          }
+          if (prefs) {
+            this.openTabPrefs.update(tabId, {
+              permissionMode: next,
+              permissionModeOverridden: false,
+            });
+          } else if (isDraft) {
+            this.openTabPrefs.set(tabId, {
+              model: this.activeModel,
+              effort: this.activeEffort,
+              permissionMode: next,
+              permissionModeOverridden: false,
+            });
+          }
+          if (tabId === this.activeThreadId) {
+            this.permissionPreset = next;
+            void this.transport.setPermissionPreset(next);
+            this.pushComposerPrefsToWebview();
+          }
+        }
         break;
       }
       case 'setCompaction':
