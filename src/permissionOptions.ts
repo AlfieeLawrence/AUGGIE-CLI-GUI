@@ -16,13 +16,12 @@ export function pickPermissionOptionIds(options: PermissionOptionRef[]): {
 } {
   const isDenyLike = (o: PermissionOptionRef): boolean => {
     const kind = (o.kind ?? '').toLowerCase();
-    const name = (o.name ?? '').toLowerCase();
+    const name = (o.name ?? '').trim();
+    // Auggie 1.2.3 may label both Yes/No as allow_once — match reject* kind OR No/Deny name.
     return (
-      kind === 'reject_once' ||
-      kind === 'reject_always' ||
-      /reject|deny|cancel|block|refuse|no\b/.test(kind) ||
-      /^(deny|reject|cancel|block|no)\b/.test(name) ||
-      /\b(deny|reject|cancel)\b/.test(name)
+      kind.startsWith('reject') ||
+      /^(no|deny|reject|decline)/i.test(name) ||
+      /\b(deny|reject|cancel|block|refuse)\b/i.test(name)
     );
   };
   const deny = options.find(isDenyLike);

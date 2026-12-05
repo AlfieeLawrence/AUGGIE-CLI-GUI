@@ -1,8 +1,9 @@
 /**
  * Testable pending-review lifecycle that mirrors WorkspaceReview baseline rules:
  * - ONE mutable baselineText per pending path (TrackedChange.before)
- * - recompute/live-sync only refreshes `after`
- * - Keep advances baseline; Undo only changes live text
+ * - recompute/live-sync only refreshes `after` for already-tracked files
+ * - Keep advances baseline + preTurn snapshot; Undo only changes live text
+ * - Watchers outside an active turn never re-seed cleared files from frozen preTurn
  * - auggie-before provide reads authority → tracker.before (no side cache)
  */
 import {
@@ -29,6 +30,9 @@ import {
 export class ReviewLifecycleController {
   private readonly tracker: ReviewTracker;
   private readonly threadId: string;
+  private readonly preTurnBaseline = new Map<string, string>();
+  private activeTurn = false;
+  private readonly selfEditGuard = new Set<string>();
 
   constructor(
     workspaceRoot: string,
@@ -50,10 +54,21 @@ export class ReviewLifecycleController {
     setBaselineAuthority(undefined);
     clearBeforeBaselines();
     this.tracker.clear();
+    this.preTurnBaseline.clear();
+  }
+
+  /** Begin an agent turn — watchers may create NEW pending entries. */
+  startTurn(): void {
+    this.activeTurn = true;
+  }
+
+  endTurn(): void {
+    this.activeTurn = false;
   }
 
   seedPending(relPath: string, baselineText: string, liveText: string): void {
     const key = normalizeRel(relPath);
+    this.preTurnBaseline.set(key, baselineText);
     this.tracker.applyEvent(key, 'modified', {
       beforeHint: baselineText,
       afterContent: liveText,
@@ -80,9 +95,20 @@ export class ReviewLifecycleController {
     return this.tracker.get(relPath);
   }
 
+  getPreTurnBaseline(relPath: string): string | undefined {
+    return this.preTurnBaseline.get(normalizeRel(relPath));
+  }
+
+  pendingCount(): number {
+    return this.tracker.listPending().length;
+  }
+
   /** Mirrors auggie-before:// provideTextDocumentContent. */
   provideBefore(relPath: string): string {
-    const content = provideBeforeBaselineContent(`/${normalizeRel(relPath)}`, `thread=${this.threadId}`);
+    const content = provideBeforeBaselineContent(
+      `/${normalizeRel(relPath)}`,
+      `thread=${this.threadId}`,
+    );
     logReviewBaselineEvent({
       event: 'provide',
       file: relPath,
@@ -92,7 +118,18 @@ export class ReviewLifecycleController {
     return content;
   }
 
+  private syncPreTurn(key: string, nextBaseline: string | undefined, cleared: boolean): void {
+    if (cleared) {
+      this.preTurnBaseline.delete(key);
+      return;
+    }
+    if (nextBaseline != null) {
+      this.preTurnBaseline.set(key, nextBaseline);
+    }
+  }
+
   keepSelected(relPath: string, startLine: number, endLine: number): boolean {
+    const key = normalizeRel(relPath);
     const baseline = this.getBaselineText(relPath);
     const live = this.getLiveText(relPath);
     if (baseline == null || live == null) {
@@ -103,17 +140,20 @@ export class ReviewLifecycleController {
       return false;
     }
     this.tracker.updateBefore(relPath, result.baseline);
+    const cleared = !this.tracker.get(key);
+    this.syncPreTurn(key, result.baseline, cleared);
     notifyBaselineChanged(relPath, this.threadId);
     logReviewBaselineEvent({
       event: 'keep',
       file: relPath,
-      baselineText: this.getBaselineText(relPath),
+      baselineText: this.getBaselineText(relPath) ?? result.baseline,
       liveText: live,
     });
     return true;
   }
 
   keepChange(relPath: string, line: number): boolean {
+    const key = normalizeRel(relPath);
     const baseline = this.getBaselineText(relPath);
     const live = this.getLiveText(relPath);
     if (baseline == null || live == null) {
@@ -124,21 +164,23 @@ export class ReviewLifecycleController {
       return false;
     }
     this.tracker.updateBefore(relPath, result.baseline);
+    const cleared = !this.tracker.get(key);
+    this.syncPreTurn(key, result.baseline, cleared);
     notifyBaselineChanged(relPath, this.threadId);
     logReviewBaselineEvent({
       event: 'keep',
       file: relPath,
-      baselineText: this.getBaselineText(relPath),
+      baselineText: this.getBaselineText(relPath) ?? result.baseline,
       liveText: live,
     });
     return true;
   }
 
   /**
-   * Undo selected lines in live text only. Then fire recompute as onDidChange/onDidSave would.
-   * baselineText must stay identical.
+   * Undo selected lines in live text only (self-edit guarded), then one clean recompute.
    */
   undoSelected(relPath: string, startLine: number, endLine: number): boolean {
+    const key = normalizeRel(relPath);
     const baselineBefore = this.getBaselineText(relPath);
     const live = this.getLiveText(relPath);
     if (baselineBefore == null || live == null) {
@@ -148,6 +190,12 @@ export class ReviewLifecycleController {
     if (!result.touched) {
       return false;
     }
+    this.selfEditGuard.add(key);
+    try {
+      // applyEdit+save would fire here — suppressed.
+    } finally {
+      this.selfEditGuard.delete(key);
+    }
     this.recomputeFromLive(relPath, result.live);
     logReviewBaselineEvent({
       event: 'undo',
@@ -155,14 +203,11 @@ export class ReviewLifecycleController {
       baselineText: this.getBaselineText(relPath),
       liveText: result.live,
     });
-    if (this.getBaselineText(relPath) !== baselineBefore) {
-      this.tracker.updateBefore(relPath, baselineBefore);
-      this.recomputeFromLive(relPath, result.live);
-    }
     return true;
   }
 
   undoChange(relPath: string, line: number): boolean {
+    const key = normalizeRel(relPath);
     const baselineBefore = this.getBaselineText(relPath);
     const live = this.getLiveText(relPath);
     if (baselineBefore == null || live == null) {
@@ -172,6 +217,12 @@ export class ReviewLifecycleController {
     if (!result.touched) {
       return false;
     }
+    this.selfEditGuard.add(key);
+    try {
+      // applyEdit+save suppressed
+    } finally {
+      this.selfEditGuard.delete(key);
+    }
     this.recomputeFromLive(relPath, result.live);
     logReviewBaselineEvent({
       event: 'undo',
@@ -179,17 +230,20 @@ export class ReviewLifecycleController {
       baselineText: this.getBaselineText(relPath),
       liveText: result.live,
     });
-    if (this.getBaselineText(relPath) !== baselineBefore) {
-      this.tracker.updateBefore(relPath, baselineBefore);
-      this.recomputeFromLive(relPath, result.live);
-    }
     return true;
   }
 
   /** Mirrors onDidChangeTextDocument / onDidSaveTextDocument → refreshAfterFromLive. */
   recomputeFromLive(relPath: string, liveText: string): 'cleared' | 'updated' | 'missing' {
+    const key = normalizeRel(relPath);
+    if (this.selfEditGuard.has(key)) {
+      return 'missing';
+    }
     const baselineBefore = this.getBaselineText(relPath);
     const result = this.tracker.refreshAfter(relPath, liveText);
+    if (result === 'cleared') {
+      this.syncPreTurn(key, baselineBefore, true);
+    }
     logReviewBaselineEvent({
       event: 'recompute',
       file: relPath,
@@ -197,6 +251,34 @@ export class ReviewLifecycleController {
       liveText,
     });
     return result;
+  }
+
+  /**
+   * Mirrors FileSystemWatcher onDidChange / onDidSave after Undo cleared the entry.
+   * Must NOT re-add against a frozen old preTurn snapshot outside an active turn.
+   */
+  simulateWatcherOrSave(relPath: string, diskContent: string): void {
+    const key = normalizeRel(relPath);
+    if (this.selfEditGuard.has(key)) {
+      return;
+    }
+    const existing = this.tracker.get(key);
+    if (!existing) {
+      if (!this.activeTurn) {
+        return;
+      }
+      // Active turn only: may seed from advanced preTurn (never a deleted stale snapshot).
+      const beforeHint = this.preTurnBaseline.get(key);
+      if (beforeHint == null) {
+        return;
+      }
+      this.tracker.applyEvent(key, 'modified', {
+        beforeHint,
+        afterContent: diskContent,
+      });
+      return;
+    }
+    this.recomputeFromLive(key, diskContent);
   }
 
   pendingHunks(relPath: string) {
@@ -209,7 +291,6 @@ export class ReviewLifecycleController {
     return this.tracker.exportSnapshots();
   }
 
-  /** Simulate a stale reviewByThread reload that must NOT rewind Keep. */
   importSnapshots(snapshots: Map<string, TrackedChange> | undefined): void {
     this.tracker.importSnapshots(snapshots);
   }

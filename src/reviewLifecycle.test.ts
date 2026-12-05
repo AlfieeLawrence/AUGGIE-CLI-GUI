@@ -150,6 +150,48 @@ test('lifecycle: contiguous block keep lower then undo above never resurrects ke
   }
 });
 
+test('log sequence: keep line7 → undo line2 clears → watcher/save must NOT resurrect against old preTurn', () => {
+  const ctrl = new ReviewLifecycleController('/ws', memoryFs(), join, 'thread-log');
+  try {
+    // Matches ACP log: pre-turn 1c90eb44-style baseline, live with lines 2 & 7 changed.
+    const preTurn =
+      'line1\nOLD2\nline3\nline4\nline5\nline6\nOLD7\n';
+    const live =
+      'line1\nNEW2\nline3\nline4\nline5\nline6\nNEW7\n';
+    const rel = 'text.md';
+
+    ctrl.startTurn();
+    ctrl.seedPending(rel, preTurn, live);
+    assert.equal(ctrl.getPreTurnBaseline(rel), preTurn);
+    assert.ok(ctrl.pendingHunks(rel).length >= 2);
+    ctrl.endTurn(); // turn over — watchers must not create NEW pending entries
+
+    // Keep line 7 → baseline advances (pendingHunkCount drops).
+    assert.equal(ctrl.keepSelected(rel, 7, 7), true);
+    const advanced = ctrl.getBaselineText(rel)!;
+    assert.match(advanced, /NEW7/);
+    assert.notEqual(advanced, preTurn);
+    // Pre-turn snapshot must advance with Keep (not stay frozen at preTurn).
+    assert.equal(ctrl.getPreTurnBaseline(rel), advanced);
+
+    // Undo line 2 → live catches advanced baseline → net-zero clear (pendingHunkCount=0).
+    assert.equal(ctrl.undoSelected(rel, 2, 2), true);
+    assert.equal(ctrl.getChange(rel), undefined);
+    assert.equal(ctrl.pendingCount(), 0);
+    assert.equal(ctrl.getPreTurnBaseline(rel), undefined);
+
+    // Exact post-clear race from the log: onDidSave + FileSystemWatcher fire with
+    // disk content === advanced baseline (8e6fdfdf). Must stay cleared.
+    ctrl.simulateWatcherOrSave(rel, advanced);
+    ctrl.simulateWatcherOrSave(rel, advanced);
+    assert.equal(ctrl.pendingCount(), 0);
+    assert.equal(ctrl.getChange(rel), undefined);
+    assert.equal(ctrl.provideBefore(rel), '');
+  } finally {
+    ctrl.dispose();
+  }
+});
+
 test('lifecycle: recompute never rewinds baseline to a stale pre-Keep snapshot', () => {
   const ctrl = new ReviewLifecycleController('/ws', memoryFs(), join);
   try {

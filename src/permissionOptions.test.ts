@@ -18,6 +18,14 @@ test('Deny maps via reject kind or deny-like name, never a second allow_once', (
   assert.equal(mislabeled.allowOnceId, 'a1');
   assert.equal(mislabeled.denyId, 'd1');
 
+  // Auggie 1.2.3: Yes/No both kind allow_once — Deny must select "No".
+  const yesNo = pickPermissionOptionIds([
+    { optionId: '0', name: 'Yes', kind: 'allow_once' },
+    { optionId: '1', name: 'No', kind: 'allow_once' },
+  ]);
+  assert.equal(yesNo.allowOnceId, '0');
+  assert.equal(yesNo.denyId, '1');
+
   // Two allow_once with allow-like names → no denyId (caller must cancel).
   const bothAllow = pickPermissionOptionIds([
     { optionId: 'a1', name: 'Allow once', kind: 'allow_once' },

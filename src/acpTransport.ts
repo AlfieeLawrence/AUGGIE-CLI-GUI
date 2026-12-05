@@ -43,6 +43,7 @@ import {
   parseToolNameFromApprovalTitle,
 } from './approvalDisplay';
 import { pickPermissionOptionIds } from './permissionOptions';
+import { pickDenyOptionId } from './sdkPermissionBridge';
 import { shouldSkipSessionResume } from './sessionBind';
 
 export { shouldSkipSessionResume } from './sessionBind';
@@ -1032,7 +1033,9 @@ export class AcpTransport {
     const allow = picked.allowOnceId || picked.allowAlwaysId
       ? { optionId: picked.allowOnceId ?? picked.allowAlwaysId! }
       : undefined;
-    const deny = picked.denyId ? { optionId: picked.denyId } : undefined;
+    // Auggie 1.2.3: both Yes/No may be allow_once — prefer reject* kind or No/Deny name.
+    const denyOptionId = picked.denyId ?? pickDenyOptionId(options);
+    const deny = denyOptionId ? { optionId: denyOptionId } : undefined;
 
     // Sparse ToolCallUpdate — hydrate from earlier session/update tool_call* by id.
     const sparse = (request.toolCall ?? {}) as Record<string, unknown>;

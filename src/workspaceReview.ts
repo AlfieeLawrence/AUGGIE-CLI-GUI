@@ -82,6 +82,8 @@ export class WorkspaceReview {
   private readonly workspaceFolder: vscode.WorkspaceFolder | undefined;
   private watcher: vscode.FileSystemWatcher | undefined;
   private tracking = false;
+  /** True only between startTurn() and endTurn() — watchers may create NEW pending entries. */
+  private activeTurn = false;
   private readonly tracker: ReviewTracker;
   private onChange: ((files: ReviewFile[]) => void) | undefined;
   private onDirtyConflict:
@@ -91,12 +93,15 @@ export class WorkspaceReview {
   /**
    * On-disk content for paths snapshotted at turn start.
    * Missing key + present in preTurnDirty ⇒ unreadable (binary/too large/deleted).
+   * Advanced on Keep so a post-clear watcher cannot resurrect against a frozen old snapshot.
    */
   private readonly preTurnBaseline = new Map<string, string>();
   /** Paths dirty/untracked at turn start — never fall back to `git show HEAD:` for these. */
   private readonly preTurnDirty = new Set<string>();
   /** Active UI thread — scopes `auggie-before://` baselines per tab. */
   private activeThreadId?: string;
+  /** Paths whose Undo applyEdit+save is in flight — suppress re-entrant watcher/live-sync. */
+  private readonly selfEditGuard = new Set<string>();
 
   constructor(workspaceRoot: string, fsImpl: ReviewTrackerFs = nodeFs) {
     this.workspaceRoot = path.resolve(workspaceRoot);
@@ -122,6 +127,7 @@ export class WorkspaceReview {
   async startTurn(): Promise<void> {
     // Keep pending Keep/Undo items across turns — only clear via keep()/undo().
     this.tracking = true;
+    this.activeTurn = true;
     this.preTurnBaseline.clear();
     this.preTurnDirty.clear();
     this.dirtyConflictNotified.clear();
@@ -138,8 +144,47 @@ export class WorkspaceReview {
     if (editedPaths?.length) {
       await this.reconcileEditedPaths(editedPaths);
     }
-    // Stay tracking between turns so mid-chat file events still accumulate.
+    this.activeTurn = false;
+    // Stay tracking between turns so already-pending files can still recompute.
     this.emit();
+  }
+
+  /** Suppress watcher/live-sync for a path while Undo applyEdit+save runs. */
+  beginSelfEdit(filePath: string): void {
+    this.selfEditGuard.add(normalizeRel(filePath));
+  }
+
+  endSelfEdit(filePath: string): void {
+    this.selfEditGuard.delete(normalizeRel(filePath));
+  }
+
+  isSelfEditGuarded(filePath: string): boolean {
+    return this.selfEditGuard.has(normalizeRel(filePath));
+  }
+
+  /** Test/diagnostics: current pre-turn snapshot for a path (if any). */
+  getPreTurnBaseline(filePath: string): string | undefined {
+    return this.preTurnBaseline.get(normalizeRel(filePath));
+  }
+
+  /**
+   * Advance or drop the frozen turn snapshot when Keep resolves a file so a later
+   * watcher cannot resurrect against the old `1c90eb44`-style pre-turn body.
+   */
+  private syncPreTurnAfterBaselineChange(
+    key: string,
+    nextBaseline: string | undefined,
+    cleared: boolean,
+  ): void {
+    if (cleared) {
+      this.preTurnBaseline.delete(key);
+      this.preTurnDirty.delete(key);
+      return;
+    }
+    if (nextBaseline != null) {
+      this.preTurnBaseline.set(key, nextBaseline);
+      this.preTurnDirty.add(key);
+    }
   }
 
   /** Compare current on-disk content to recorded baselines for step-reported edits. */
@@ -240,10 +285,15 @@ export class WorkspaceReview {
     afterContent: string | null,
   ): 'cleared' | 'updated' | 'missing' {
     const key = normalizeRel(filePath);
+    if (this.selfEditGuard.has(key)) {
+      return 'missing';
+    }
     const baselineBefore = this.getBaselineText(key);
     const result = this.tracker.refreshAfter(key, afterContent);
     if (result === 'cleared') {
       clearBeforeBaseline(key, this.activeThreadId);
+      // Drop stale pre-turn so a post-clear watcher cannot re-seed against it.
+      this.syncPreTurnAfterBaselineChange(key, baselineBefore ?? undefined, true);
     }
     // refreshAfter must never mutate baselineText — only clear the entry on net-zero.
     logReviewBaselineEvent({
@@ -271,7 +321,10 @@ export class WorkspaceReview {
     const result = this.tracker.updateBefore(key, beforeContent);
     if (result === 'cleared') {
       clearBeforeBaseline(key, this.activeThreadId);
+      this.syncPreTurnAfterBaselineChange(key, beforeContent, true);
     } else if (result === 'updated') {
+      // Advance pre-turn snapshot to the Keep'd baseline (prevents watcher resurrection).
+      this.syncPreTurnAfterBaselineChange(key, beforeContent, false);
       // Notify only — provider re-reads tracker via authority (no duplicate map write).
       notifyBaselineChanged(key, this.activeThreadId);
     }
@@ -289,6 +342,16 @@ export class WorkspaceReview {
 
   async keep(paths?: string[]): Promise<void> {
     const targets = paths?.length ? paths : this.listPending().map((f) => f.path);
+    for (const rel of targets) {
+      const key = normalizeRel(rel);
+      const live = this.tracker.get(key)?.after;
+      // Keep File accepts current live as the new truth — advance pre-turn accordingly.
+      if (live != null) {
+        this.syncPreTurnAfterBaselineChange(key, live, true);
+      } else {
+        this.syncPreTurnAfterBaselineChange(key, undefined, true);
+      }
+    }
     this.tracker.keep(paths);
     for (const rel of targets) {
       clearBeforeBaseline(rel, this.activeThreadId);
@@ -304,19 +367,27 @@ export class WorkspaceReview {
       if (!change) {
         continue;
       }
-      // Prefer in-memory snapshot; fall back to git for modified files without before.
-      if (
-        change.status === 'modified' &&
-        change.before == null &&
-        !change.createdThisTurn
-      ) {
-        await gitCheckout(this.workspaceRoot, key);
-        this.tracker.keep([key]);
+      this.beginSelfEdit(key);
+      try {
+        // Prefer in-memory snapshot; fall back to git for modified files without before.
+        if (
+          change.status === 'modified' &&
+          change.before == null &&
+          !change.createdThisTurn
+        ) {
+          await gitCheckout(this.workspaceRoot, key);
+          this.tracker.keep([key]);
+          clearBeforeBaseline(key, this.activeThreadId);
+          this.syncPreTurnAfterBaselineChange(key, undefined, true);
+          continue;
+        }
+        this.tracker.undo([key]);
         clearBeforeBaseline(key, this.activeThreadId);
-        continue;
+        // File restored to original before — keep preTurn aligned or drop.
+        this.syncPreTurnAfterBaselineChange(key, change.before ?? undefined, true);
+      } finally {
+        this.endSelfEdit(key);
       }
-      this.tracker.undo([key]);
-      clearBeforeBaseline(key, this.activeThreadId);
     }
     this.emit();
   }
@@ -508,8 +579,19 @@ export class WorkspaceReview {
     if (!key || shouldIgnore(key)) {
       return;
     }
+    if (this.selfEditGuard.has(key)) {
+      return;
+    }
     const abs = path.join(this.workspaceRoot, key);
     const existing = this.tracker.get(key);
+
+    // Outside an active agent turn: ONLY recompute files already in the pending map.
+    // Never re-seed a cleared/kept file from a frozen pre-turn snapshot.
+    if (!existing) {
+      if (!this.activeTurn) {
+        return;
+      }
+    }
 
     const beforeHint = await this.resolveBeforeHint(key, existing);
 

@@ -1724,6 +1724,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private scheduleReviewLiveSync(absPath: string): void {
+    const root = this.workspaceRoot();
+    const rel = root ? toWorkspaceRel(root, absPath) : undefined;
+    if (rel && this.review?.isSelfEditGuarded(rel)) {
+      return;
+    }
     const prev = this.reviewLiveSyncTimers.get(absPath);
     if (prev) {
       clearTimeout(prev);
@@ -1744,6 +1749,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!rel) {
       return;
     }
+    if (this.review.isSelfEditGuarded(rel)) {
+      return;
+    }
+    // Live-sync never creates new pending entries — only recomputes already-tracked files.
     const owners: string[] = [];
     for (const [threadId, snapshots] of this.reviewByThread) {
       if (snapshots.has(normalizeRel(rel))) {
@@ -1874,8 +1883,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           );
           return;
         }
-        await this.applyLiveReviewText(relPath, result.live);
-        // Undo MUST NOT touch baselineText — only refresh live `after`.
+        this.review.beginSelfEdit(relPath);
+        try {
+          await this.applyLiveReviewText(relPath, result.live);
+        } finally {
+          this.review.endSelfEdit(relPath);
+        }
+        // Single clean post-undo recompute (watcher/live-sync suppressed during save).
         this.review.refreshAfterFromLive(relPath, result.live);
         const baselineAfter = this.review.getBaselineText(relPath);
         logReviewBaselineEvent({
@@ -1884,7 +1898,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           baselineText: baselineAfter,
           liveText: result.live,
         });
-        if (baselineAfter !== baselineHashBefore) {
+        if (baselineAfter != null && baselineAfter !== baselineHashBefore) {
           // Restore if anything rewound the Keep-advanced baseline.
           this.review.updateBeforeBaseline(relPath, baselineHashBefore);
           this.review.refreshAfterFromLive(relPath, result.live);
@@ -1959,7 +1973,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           );
           return;
         }
-        await this.applyLiveReviewText(ctx.relPath, result.live);
+        this.review.beginSelfEdit(ctx.relPath);
+        try {
+          await this.applyLiveReviewText(ctx.relPath, result.live);
+        } finally {
+          this.review.endSelfEdit(ctx.relPath);
+        }
         this.review.refreshAfterFromLive(ctx.relPath, result.live);
         logReviewBaselineEvent({
           event: 'undo',
@@ -1967,7 +1986,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           baselineText: this.review.getBaselineText(ctx.relPath),
           liveText: result.live,
         });
-        if (this.review.getBaselineText(ctx.relPath) !== baselineBeforeUndo) {
+        const afterBaseline = this.review.getBaselineText(ctx.relPath);
+        if (afterBaseline != null && afterBaseline !== baselineBeforeUndo) {
           this.review.updateBeforeBaseline(ctx.relPath, baselineBeforeUndo);
           this.review.refreshAfterFromLive(ctx.relPath, result.live);
         }

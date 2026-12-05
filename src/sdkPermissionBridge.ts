@@ -41,6 +41,19 @@ export interface PermissionOption {
 }
 
 /**
+ * Pick the Deny optionId even when Auggie 1.2.3 labels both Yes/No as `allow_once`.
+ * Match kind starting with `reject` OR name `/^(no|deny|reject|decline)/i` before cancelling.
+ */
+export function pickDenyOptionId(options: PermissionOption[]): string | undefined {
+  const deny = options.find((o) => {
+    const kind = (o.kind ?? '').toLowerCase();
+    const name = (o.name ?? '').trim();
+    return kind.startsWith('reject') || /^(no|deny|reject|decline)/i.test(name);
+  });
+  return deny?.optionId;
+}
+
+/**
  * ACP `session/request_permission` toolCall is a ToolCallUpdate — fields like
  * title/kind/rawInput/locations/content may be omitted when they already arrived
  * on an earlier `session/update` (`tool_call` / `tool_call_update`) with the same id.
