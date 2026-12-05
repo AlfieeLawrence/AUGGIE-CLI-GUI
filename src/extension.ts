@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { acpLog } from './acpLog';
 import { ChatViewProvider } from './chatViewProvider';
-import { ReviewContentProvider } from './workspaceReview';
+import { BeforeBaselineContentProvider, ReviewContentProvider } from './workspaceReview';
 
 let provider: ChatViewProvider | undefined;
 
@@ -18,6 +18,10 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.workspace.registerTextDocumentContentProvider('auggie-review', new ReviewContentProvider()),
+    vscode.workspace.registerTextDocumentContentProvider(
+      'auggie-before',
+      new BeforeBaselineContentProvider(),
+    ),
   );
 
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90);

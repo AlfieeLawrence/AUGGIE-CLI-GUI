@@ -88,6 +88,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private startPromise: Promise<void> | undefined;
   private currentAssistant = '';
   private currentTurnId = '';
+  /** UI thread that owns the in-flight ACP turn (survives view-only tab switches). */
+  private runningThreadId?: string;
   /** Live turn steps (display-only); flushed onto the assistant message on finalize. */
   private readonly currentTurnSteps = new Map<string, StepSummary>();
   /** Native ACP resume fell back to a fresh session while UI history remains. */
@@ -245,6 +247,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   async newTask(): Promise<void> {
     this.persistActiveReview();
+    const busy =
+      Boolean(this.runningThreadId) ||
+      this.transport.isTurning ||
+      this.approvalsByThread.threadIdsWithPending().length > 0;
     const { draft, created } = focusOrCreateDraft(this.draftThread, () => createDraftThread());
     this.draftThread = draft;
     this.activeThreadId = draft.id;
@@ -253,18 +259,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.reviewByThread.set(draft.id, new Map());
     }
     this.review?.importSnapshots(this.reviewByThread.get(draft.id) ?? new Map());
-    this.currentTurnSteps.clear();
+    if (!busy) {
+      this.currentTurnSteps.clear();
+    }
     this.post({ type: 'review:files', files: this.review?.listPending() ?? [] });
     // Draft tabs do not start ACP yet — first turn:send promotes + opens a session.
-    this.activeSessionId = undefined;
-    this.freshContext = false;
-    this.lastRouteReason = undefined;
+    // While another tab is busy, keep ACP bound to that tab (view-only switch).
+    if (!busy) {
+      this.activeSessionId = undefined;
+      this.freshContext = false;
+      this.lastRouteReason = undefined;
+    }
     this.pushThreads();
     this.post({
       type: 'thread:show',
       thread: this.toThreadSummary(draft),
       freshContext: false,
     });
+    this.syncApprovalsForActiveThread();
     void vscode.window.setStatusBarMessage(
       created ? 'Auggie: New chat' : 'Auggie: Draft tab',
       2500,
@@ -282,7 +294,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         recoverable: true,
       });
     }
-    this.postTurnState('idle');
+    this.postTurnState(busy || this.runningThreadId ? 'running' : 'idle');
   }
 
   async reloadSession(): Promise<void> {
@@ -342,7 +354,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private rememberApproval(approval: PendingApproval): PendingApproval {
-    const threadId = this.activeThreadId || approval.threadId || 'unknown';
+    // Approvals belong to the thread owning the ACP turn, not the visible tab.
+    const threadId =
+      this.runningThreadId || this.activeThreadId || approval.threadId || 'unknown';
     const display = formatApprovalDisplay({
       ...approval,
       workspaceRoot: this.workspaceRoot(),
@@ -546,6 +560,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           await this.transport.stop();
           this.review?.endTurn();
           this.finalizeAssistantTurn();
+          this.runningThreadId = undefined;
           this.post({ type: 'approval:clear' });
           this.syncApprovalsForActiveThread();
           this.postTurnState('idle');
@@ -600,10 +615,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private async handleSend(msg: Extract<WebviewToHostMessage, { type: 'turn:send' }>): Promise<void> {
     await this.ensureStarted();
-    if (!this.ready || this.transport.isTurning) {
+    if (!this.ready || this.transport.isTurning || this.runningThreadId) {
       this.post({
         type: 'error:banner',
-        message: 'Turn already in progress.',
+        message: this.runningThreadId
+          ? 'Another tab is running or awaiting approval — click the active tab to respond or stop.'
+          : 'Turn already in progress.',
         recoverable: true,
       });
       return;
@@ -679,6 +696,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.currentTurnId = turnId;
     this.currentAssistant = '';
     this.currentTurnSteps.clear();
+    this.runningThreadId = threadId;
     this.threads.appendMessage(threadId, { role: 'user', text: msg.text, turnId });
     this.pushThreads();
 
@@ -694,14 +712,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       .map((f) => (f.startsWith('@') ? f : `@${f}`));
     const prompt = [msg.text.trim(), ...attachments].filter(Boolean).join('\n');
 
+    const expectedSessionId = this.resolveThread(threadId)?.nativeSessionId;
     try {
-      await this.transport.sendTurn(turnId, prompt);
+      await this.transport.sendTurn(turnId, prompt, { expectedSessionId });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      acpLog.warn('sendTurn blocked / failed', { threadId, expectedSessionId, message });
+      this.post({ type: 'error:banner', message, recoverable: true });
     } finally {
       this.finalizeAssistantTurn();
       this.review?.endTurn();
-      this.post({ type: 'review:files', files: this.review?.listPending() ?? [] });
+      // Persist review under the thread that owned the turn (may not be visible).
+      if (this.review) {
+        this.reviewByThread.set(threadId, this.review.exportSnapshots());
+      }
+      if (this.activeThreadId === threadId) {
+        this.post({ type: 'review:files', files: this.review?.listPending() ?? [] });
+      }
       this.threads.bindNativeSession(threadId, this.transport.nativeSessionId);
-      this.activeSessionId = this.transport.nativeSessionId ?? this.activeSessionId;
+      if (this.activeThreadId === threadId) {
+        this.activeSessionId = this.transport.nativeSessionId ?? this.activeSessionId;
+      }
+      this.runningThreadId = undefined;
       this.pushThreads();
       await this.refreshStats();
       this.postTurnState('idle', decision.reason);
@@ -808,9 +840,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Persist only the lightweight StepSummary — never args payloads / stdout.
     const step = sanitizeStepSummary(event);
     upsertStep(this.currentTurnSteps, step);
-    if (this.activeThreadId && this.currentTurnId) {
+    const ownerThreadId = this.runningThreadId || this.activeThreadId;
+    if (ownerThreadId && this.currentTurnId) {
       this.threads.setTurnSteps(
-        this.activeThreadId,
+        ownerThreadId,
         this.currentTurnId,
         [...this.currentTurnSteps.values()],
       );
@@ -826,20 +859,33 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private finalizeAssistantTurn(): void {
-    if (!this.activeThreadId || !this.currentTurnId) {
+    // Always attribute the reply to the thread that owns the ACP turn —
+    // the visible tab may have changed mid-stream.
+    const threadId = this.runningThreadId || this.activeThreadId;
+    if (!threadId || !this.currentTurnId) {
       return;
     }
     const steps = [...this.currentTurnSteps.values()];
     if (!this.currentAssistant.trim() && steps.length === 0) {
       return;
     }
-    this.threads.upsertAssistant(this.activeThreadId, this.currentTurnId, this.currentAssistant, {
+    this.threads.upsertAssistant(threadId, this.currentTurnId, this.currentAssistant, {
       model: this.activeModel,
       effort: this.activeEffort || undefined,
       routeReason: this.lastRouteReason,
       steps: steps.length ? steps : undefined,
     });
     this.pushThreads();
+    if (threadId === this.activeThreadId) {
+      const thread = this.resolveThread(threadId);
+      if (thread) {
+        this.post({
+          type: 'thread:show',
+          thread: this.toThreadSummary(thread),
+          freshContext: this.freshContext,
+        });
+      }
+    }
   }
 
   private async handleSession(
@@ -898,6 +944,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /**
    * `sessionId` may be a UI thread id or a native Auggie session id.
    * UI messages always restore from ThreadStore; native ACP resume is best-effort.
+   * While another tab owns an in-flight turn/approval, switching is view-only —
+   * never disrupt that ACP stream or rebind the live session.
    */
   private async resumeThreadOrSession(sessionId?: string): Promise<void> {
     if (!sessionId) {
@@ -912,11 +960,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.threads.get(sessionId) ??
       this.threads.listHistory().find((t) => t.nativeSessionId === sessionId);
 
+    const viewOnly =
+      Boolean(this.runningThreadId) ||
+      this.transport.isTurning ||
+      this.approvalsByThread.threadIdsWithPending().length > 0;
+
     this.freshContext = false;
     if (thread) {
       this.activeThreadId = thread.id;
       this.ensureTabOpen(thread.id);
-      this.currentTurnSteps.clear();
+      if (!viewOnly) {
+        this.currentTurnSteps.clear();
+      }
       // Swap in this thread's in-memory review (or empty) so Session A never leaks into B.
       this.review?.importSnapshots(this.reviewByThread.get(thread.id) ?? new Map());
       // Always paint UI history first — native ACP resume is best-effort on 1.x.
@@ -928,6 +983,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.pushThreads();
       this.pushReviewForActiveThread();
       this.syncApprovalsForActiveThread();
+    }
+
+    if (viewOnly) {
+      // Visible thread only — keep ACP bound to the busy tab's session.
+      this.postTurnState(this.transport.isTurning || this.runningThreadId ? 'running' : 'idle');
+      return;
     }
 
     // Unused draft tabs have no ACP session yet — skip resume/new until first send.
@@ -953,9 +1014,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.threads.bindNativeSession(thread.id, nativeId);
         }
         this.freshContext = false;
-      } catch {
-        // Preserve priorNative on the thread so a later retry can still resume.
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        acpLog.warn('thread switch session/resume failed', { nativeId, message });
         this.activeSessionId = priorNative;
+        this.post({
+          type: 'error:banner',
+          message: `Failed to resume ACP session: ${message}`,
+          recoverable: true,
+        });
         this.markFreshContext('Native session resume failed; agent context may be empty until retry');
       }
     } else if (thread) {
@@ -983,7 +1050,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.pushThreads();
     this.syncApprovalsForActiveThread();
     await this.refreshSessions();
-    this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
+    this.postTurnState(this.transport.isTurning || this.runningThreadId ? 'running' : 'idle');
   }
 
   private async handleThreadAction(
@@ -1534,9 +1601,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private postTurnState(status: 'idle' | 'running', routeReason?: string): void {
+    const effective: 'idle' | 'running' =
+      this.runningThreadId || this.transport.isTurning ? 'running' : status;
     this.post({
       type: 'turn:state',
-      status,
+      status: effective,
       activeModel: this.activeModel || '—',
       activeEffort: this.activeEffort || undefined,
       routeReason,
@@ -1544,6 +1613,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       cost: this.cost,
       freshContext: this.freshContext,
       activeThreadId: this.activeThreadId,
+      runningThreadId: this.runningThreadId,
     });
   }
 

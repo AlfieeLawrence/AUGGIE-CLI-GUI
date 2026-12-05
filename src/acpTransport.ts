@@ -22,6 +22,9 @@ import {
 import { isSessionFilePath, isSessionUuid, sessionFileHasContent } from './sessionFiles';
 import { formatToolArgsPreview, isExecuteToolMeta } from './mcpGuardrails';
 import {
+  listLocalToolPermissions,
+} from './augmentSettings';
+import {
   permissionCliArgs,
   shouldAutoAllowPermission,
   type PermissionPreset,
@@ -30,7 +33,9 @@ import {
 import { rejectAllPendingPermissionWaiters } from './pendingApprovals';
 import { classifyStepKind, isSyntheticApprovalEcho, type StepKind } from './stepSummary';
 import type { TaskTerminalService } from './taskTerminal';
+import { canonicalToolName, workspaceAllowedToolSet } from './toolIdentity';
 import type { PendingApproval, StepStatus } from './types';
+import { formatApprovalDisplay } from './approvalDisplay';
 
 export { rejectAllPendingPermissionWaiters };
 
@@ -201,9 +206,12 @@ export class AcpTransport {
           this.handlers?.onReady?.(binding.sessionId);
           return;
         }
-        acpLog.warn('setSessionBinding live resume failed; respawning', {
+        acpLog.warn('setSessionBinding live resume failed; will not fall through to another session', {
           sessionId: binding.sessionId,
         });
+        throw new Error(
+          `Failed to resume ACP session ${binding.sessionId}. Refusing to send into a different session.`,
+        );
       }
 
       this.options = {
@@ -212,7 +220,48 @@ export class AcpTransport {
         forkFrom: binding.forkFrom,
       };
       await this.respawnUnlocked({ reason: 'setSessionBinding' });
+      if (
+        binding.sessionId &&
+        isSessionUuid(binding.sessionId) &&
+        this.runtimeAcpSessionId &&
+        this.runtimeAcpSessionId !== binding.sessionId
+      ) {
+        acpLog.warn('setSessionBinding respawn bound wrong session', {
+          wanted: binding.sessionId,
+          got: this.runtimeAcpSessionId,
+        });
+        throw new Error(
+          `ACP bound to ${this.runtimeAcpSessionId} instead of ${binding.sessionId}. Prompt blocked.`,
+        );
+      }
     });
+  }
+
+  /**
+   * Before every session/prompt: assert the live ACP session matches the target thread.
+   * Draft / unbound threads must use a fresh session (caller should have called newSession).
+   */
+  async ensureBoundForPrompt(targetSessionId: string | undefined): Promise<void> {
+    const wanted = nativeSessionRef(targetSessionId);
+    const current = this.runtimeAcpSessionId;
+    acpLog.info('ensureBoundForPrompt', { wanted: wanted ?? '(new)', current: current ?? '(none)' });
+    if (wanted) {
+      if (current === wanted) {
+        return;
+      }
+      await this.setSessionBinding({ sessionId: wanted });
+      if (this.runtimeAcpSessionId !== wanted) {
+        throw new Error(
+          `ACP session mismatch after bind (wanted ${wanted}, got ${this.runtimeAcpSessionId ?? 'none'}).`,
+        );
+      }
+      return;
+    }
+    // No target UUID — must not reuse another thread's live session.
+    if (current) {
+      acpLog.info('ensureBoundForPrompt starting fresh session (draft/unbound thread)');
+      await this.newSession();
+    }
   }
 
   /**
@@ -575,6 +624,17 @@ export class AcpTransport {
       );
     } catch (err) {
       const text = err instanceof Error ? err.message : String(err);
+      // Explicit resume/load must never silently fall through to another session.
+      if (bootstrap.mode === 'resume' || bootstrap.mode === 'load') {
+        acpLog.warn('session/load|resume failed; refusing soft-new fallback', {
+          mode: bootstrap.mode,
+          sessionId: bootstrap.sessionId,
+          error: text,
+        });
+        throw new Error(
+          `Failed to ${bootstrap.mode} ACP session ${bootstrap.sessionId}: ${text}`,
+        );
+      }
       if (!hadSessionBinding || !/ACP connection closed|connection closed/i.test(text)) {
         throw err;
       }
@@ -604,7 +664,11 @@ export class AcpTransport {
     }
   }
 
-  async sendTurn(turnId: string, text: string): Promise<void> {
+  async sendTurn(
+    turnId: string,
+    text: string,
+    opts?: { expectedSessionId?: string },
+  ): Promise<void> {
     if (!this.client) {
       throw new Error('Auggie ACP is not ready.');
     }
@@ -612,13 +676,16 @@ export class AcpTransport {
       throw new Error('Turn already in progress.');
     }
 
+    await this.ensureBoundForPrompt(opts?.expectedSessionId);
+
     this.cancelRequested = false;
     this.turning = true;
     this.currentTurnId = turnId;
     this.seenToolCalls.clear();
 
     try {
-      await this.client.prompt(text);
+      const result = await this.client.prompt(text);
+      this.ingestPromptUsage(result);
     } catch (err) {
       if (!this.cancelRequested) {
         const message = err instanceof Error ? err.message : String(err);
@@ -912,10 +979,16 @@ export class AcpTransport {
 
     const tool = (request.toolCall ?? {}) as Record<string, unknown>;
     const kind = String(tool.kind ?? '');
-    const toolName = String(tool.name ?? '');
+    const rawToolName = String(tool.name ?? '');
     const title = String(tool.title ?? tool.name ?? 'Tool request');
     const command = extractCommand(tool.rawInput);
     const filePath = extractFilePath(tool.rawInput, tool.locations);
+    const toolName = canonicalToolName({
+      kind,
+      toolName: rawToolName,
+      title,
+      command: command || undefined,
+    });
     const preset: PermissionPreset =
       this.options?.permissionPreset === 'strict'
         ? 'strict'
@@ -924,8 +997,18 @@ export class AcpTransport {
           : 'assisted';
 
     const callId = String(tool.toolCallId ?? `perm-${Date.now()}`);
-    const label = command || filePath || title;
     const argsPreview = formatToolArgsPreview(tool.rawInput);
+    const display = formatApprovalDisplay({
+      kind,
+      toolName,
+      title,
+      command: command || undefined,
+      path: filePath,
+      argsPreview,
+      detail: title,
+      workspaceRoot: this.options?.workspaceRoot,
+    });
+    const label = display.headline;
     const stepKind = classifyStepKind({
       kind,
       toolName,
@@ -933,6 +1016,10 @@ export class AcpTransport {
       command: command || undefined,
       path: filePath,
     });
+
+    const workspaceAllowed = this.options?.workspaceRoot
+      ? workspaceAllowedToolSet(listLocalToolPermissions(this.options.workspaceRoot))
+      : undefined;
 
     // Path-gated Assisted policy lives here (handler installed via sdkPermissionBridge).
     const auto = allow
@@ -944,6 +1031,7 @@ export class AcpTransport {
           filePath,
           workspaceRoot: this.options?.workspaceRoot,
           sessionAllowed: this.sessionAllowedTools,
+          workspaceAllowed,
         })
       : undefined;
 
@@ -964,12 +1052,6 @@ export class AcpTransport {
       });
       return { outcome: { outcome: 'selected', optionId: allow.optionId } };
     }
-
-    const detail = command
-      ? `Run:\n${command}`
-      : filePath
-        ? `Affects ${filePath}`
-        : title;
 
     if (command) {
       this.terminals?.ensureTask({ callId, command, status: 'pending_approval' });
@@ -992,14 +1074,16 @@ export class AcpTransport {
       callId,
       // Host stamps the owning UI threadId before posting to the webview.
       threadId: '',
-      label,
-      detail,
+      label: display.headline,
+      detail: display.body,
       command: command || undefined,
       path: filePath,
       toolName: toolName || undefined,
       kind: kind || undefined,
       title,
       argsPreview,
+      headline: display.headline,
+      body: display.body,
       allowBroad: !isExecuteToolMeta(toolName, kind, title),
     };
     this.handlers?.onPermission(approval);
@@ -1010,11 +1094,11 @@ export class AcpTransport {
         allowId: allowOnce?.optionId ?? allow?.optionId,
         allowAlwaysId: allowAlways?.optionId,
         denyId: deny?.optionId,
-        label,
+        label: display.headline,
         command: command || undefined,
         path: filePath,
         kind: command ? 'command' : stepKind,
-        toolName: toolName || title,
+        toolName,
       });
     });
 
@@ -1113,29 +1197,118 @@ export class AcpTransport {
       case 'usage_update':
       case 'context_usage':
       case 'context_usage_updated': {
-        const used = Number(
-          update.used ??
-            update.tokens ??
-            (update as { contextUsage?: { tokens?: number } }).contextUsage?.tokens ??
-            0,
-        );
-        const size = Number(
-          update.size ??
-            update.contextWindow ??
-            (update as { contextUsage?: { contextWindow?: number } }).contextUsage?.contextWindow ??
-            0,
-        );
-        if (size > 0) {
-          this.handlers?.onUsage?.({
-            contextPct: Math.round((used / size) * 1000) / 10,
-          });
+        this.ingestUsageUpdate(update);
+        break;
+      }
+      default: {
+        // Log unknown usage-shaped payloads once for verification.
+        if (
+          update.used != null ||
+          update.size != null ||
+          update.cost != null ||
+          update._meta != null ||
+          (update as { usage?: unknown }).usage != null
+        ) {
+          this.ingestUsageUpdate(update);
         }
         break;
       }
-      default:
-        break;
     }
   }
+
+  private usageShapeLogged = false;
+
+  private ingestPromptUsage(result: unknown): void {
+    if (!result || typeof result !== 'object') {
+      return;
+    }
+    this.ingestUsageUpdate(result as Record<string, unknown>);
+  }
+
+  private ingestUsageUpdate(update: Record<string, unknown>): void {
+    if (!this.usageShapeLogged) {
+      this.usageShapeLogged = true;
+      acpLog.info('usage/context payload shape', {
+        keys: Object.keys(update),
+        metaKeys:
+          update._meta && typeof update._meta === 'object'
+            ? Object.keys(update._meta as object)
+            : undefined,
+        usageKeys:
+          update.usage && typeof update.usage === 'object'
+            ? Object.keys(update.usage as object)
+            : undefined,
+      });
+    }
+
+    const meta =
+      update._meta && typeof update._meta === 'object'
+        ? (update._meta as Record<string, unknown>)
+        : undefined;
+    const usage =
+      update.usage && typeof update.usage === 'object'
+        ? (update.usage as Record<string, unknown>)
+        : undefined;
+    const contextUsage =
+      update.contextUsage && typeof update.contextUsage === 'object'
+        ? (update.contextUsage as Record<string, unknown>)
+        : undefined;
+
+    const used = firstNumber(
+      update.used,
+      update.tokens,
+      usage?.used,
+      usage?.tokens,
+      usage?.inputTokens,
+      contextUsage?.tokens,
+      contextUsage?.used,
+      meta?.used,
+      meta?.tokens,
+    );
+    const size = firstNumber(
+      update.size,
+      update.contextWindow,
+      usage?.size,
+      usage?.contextWindow,
+      contextUsage?.contextWindow,
+      contextUsage?.size,
+      meta?.contextWindow,
+      meta?.size,
+    );
+    const costRaw =
+      update.cost ??
+      usage?.cost ??
+      meta?.cost ??
+      meta?.totalCost ??
+      (update as { costUsd?: unknown }).costUsd;
+    const cost =
+      typeof costRaw === 'number' && Number.isFinite(costRaw)
+        ? `$${costRaw.toFixed(4)}`
+        : typeof costRaw === 'string' && costRaw.trim()
+          ? costRaw.trim()
+          : undefined;
+
+    const info: { contextPct?: number; cost?: string } = {};
+    if (used != null && size != null && size > 0) {
+      info.contextPct = Math.round((used / size) * 1000) / 10;
+    }
+    if (cost) {
+      info.cost = cost;
+    }
+    if (info.contextPct != null || info.cost) {
+      this.handlers?.onUsage?.(info);
+    }
+  }
+}
+
+function firstNumber(...values: unknown[]): number | undefined {
+  for (const v of values) {
+    const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : NaN;
+    if (Number.isFinite(n) && n >= 0) {
+      return n;
+    }
+  }
+  return undefined;
 }
 
 function flattenSelectValuesForLog(option: SessionConfigOption | undefined): string[] {

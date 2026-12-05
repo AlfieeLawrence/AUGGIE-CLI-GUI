@@ -25,6 +25,20 @@ test('bash with pipes/redirects/subshells always falls back to Run terminal comm
   assert.equal(formatBashHeadline('ls && rm -rf foo'), 'Run terminal command');
   assert.equal(formatBashHeadline('ls | head'), 'Run terminal command');
   assert.equal(formatBashHeadline('echo `whoami`'), 'Run terminal command');
+  // Live bug: friendly "List workspace files" must NOT win when ; | > are present.
+  const chained =
+    'ls -la && find . -name "*.ts" 2>/dev/null; git status --short | head -20';
+  assert.equal(hasUnsafeShellMeta(chained), true);
+  assert.equal(formatBashHeadline(chained), 'Run terminal command');
+  assert.equal(
+    formatApprovalDisplay({
+      kind: 'bash',
+      toolName: 'bash',
+      command: chained,
+      title: 'Tool request',
+    }).headline,
+    'Run terminal command',
+  );
 });
 
 test('safe bash segments get friendly headlines; mixed chains fall back', () => {

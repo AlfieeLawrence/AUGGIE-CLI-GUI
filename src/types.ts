@@ -248,6 +248,8 @@ export type HostToWebviewMessage =
       cost?: string;
       freshContext?: boolean;
       activeThreadId?: string;
+      /** Thread that owns the in-flight ACP turn (may differ from activeThreadId). */
+      runningThreadId?: string;
     }
   | {
       type: 'review:files';

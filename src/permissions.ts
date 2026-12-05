@@ -173,9 +173,16 @@ export function shouldAutoAllowPermission(input: {
   filePath?: string;
   workspaceRoot?: string;
   sessionAllowed: ReadonlySet<string>;
+  /** Canonical names allowed in `.augment/settings.local.json` for this workspace. */
+  workspaceAllowed?: ReadonlySet<string>;
 }): 'allow_once' | undefined {
-  const toolKey = input.toolName.trim() || input.title.trim();
+  const toolKey = input.toolName.trim();
   if (toolKey && input.sessionAllowed.has(toolKey)) {
+    return 'allow_once';
+  }
+  // Workspace Allow must win over CLI `--permission *:ask-user` re-prompts.
+  // Native hard deny still blocks upstream before ACP asks.
+  if (toolKey && input.workspaceAllowed?.has(toolKey)) {
     return 'allow_once';
   }
   if (input.preset === 'autopilot') {

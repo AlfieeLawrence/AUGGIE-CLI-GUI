@@ -20,6 +20,7 @@ export interface ApprovalDisplay {
   body: string;
 }
 
+/** Pipes, semicolons, redirects, subshells — always force "Run terminal command". */
 const SHELL_META = /[|;<>`]|\$\(/;
 
 /** Strip synthetic ACP approval-echo wrappers from titles/labels. */
@@ -249,12 +250,22 @@ export function formatApprovalDisplay(input: ApprovalDisplayInput): ApprovalDisp
   const toolName = input.toolName ?? '';
   const title = stripApprovalEcho(input.title) || stripApprovalEcho(input.label) || '';
   const command = input.command?.trim() || '';
+  const looksLikeShell =
+    Boolean(command) ||
+    hasUnsafeShellMeta(title) ||
+    hasUnsafeShellMeta(stripApprovalEcho(input.detail)) ||
+    isBashOrShellTool(kind, toolName, title);
 
-  if (command || isBashOrShellTool(kind, toolName, title)) {
-    const raw = command || stripApprovalEcho(input.detail) || title;
+  if (looksLikeShell) {
+    const raw =
+      command ||
+      stripApprovalEcho(input.detail) ||
+      (hasUnsafeShellMeta(title) || /&&/.test(title) ? title : '') ||
+      title;
+    const body = raw || pickBody(input) || '(no command captured)';
     return {
-      headline: formatBashHeadline(raw),
-      body: raw || pickBody(input),
+      headline: formatBashHeadline(raw || body),
+      body,
     };
   }
 
@@ -263,15 +274,17 @@ export function formatApprovalDisplay(input: ApprovalDisplayInput): ApprovalDisp
     const headline = server
       ? `Run MCP tool: ${tool} (${server})`
       : `Run MCP tool: ${tool}`;
+    const body = pickBody(input) || toolName || title || '(no arguments)';
     return {
       headline,
-      body: pickBody(input),
+      body,
     };
   }
 
   const verb = fileOpVerb(kind, toolName, title);
+  const body = pickBody(input) || input.path || toolName || title || '(no path)';
   return {
     headline: formatFileHeadline(verb, input.path, input.workspaceRoot),
-    body: pickBody(input),
+    body,
   };
 }

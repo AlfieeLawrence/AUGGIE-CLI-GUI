@@ -483,6 +483,10 @@ button, select, textarea, input {
   background: var(--soft);
   color: var(--muted);
 }
+.banner.hidden,
+#busy-elsewhere-banner.hidden {
+  display: none;
+}
 .banner button {
   margin-left: auto;
   border: none;

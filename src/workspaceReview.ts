@@ -2,6 +2,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
+  clearBeforeBaselines,
+  provideBeforeBaselineContent,
+  setBeforeBaseline,
+} from './beforeBaseline';
+import {
   ReviewTracker,
   normalizeRel,
   shouldIgnore,
@@ -9,6 +14,12 @@ import {
   type TrackedChange,
 } from './reviewTracker';
 import type { ReviewFile, ReviewFileStatus } from './types';
+
+export {
+  clearBeforeBaselines,
+  getBeforeBaseline,
+  setBeforeBaseline,
+} from './beforeBaseline';
 
 /** Data-engineering ignore defaults (baked in) — used by @file search. */
 const IGNORE_GLOBS = [
@@ -30,6 +41,8 @@ const IGNORE_GLOBS = [
 ];
 
 const MAX_BASELINE_BYTES = 2 * 1024 * 1024;
+/** Cap for non-git workspace pre-turn disk scan (small folders only). */
+const MAX_NONGIT_SCAN_FILES = 500;
 
 const nodeFs: ReviewTrackerFs = {
   exists: (abs) => fs.existsSync(abs),
@@ -163,14 +176,17 @@ export class WorkspaceReview {
       await vscode.commands.executeCommand('vscode.open', right);
       return;
     }
-    const left = vscode.Uri.parse(
-      `auggie-review:${encodeURIComponent(key)}?c=${encodeURIComponent(change.before)}`,
-    );
+    setBeforeBaseline(key, change.before);
+    const left = vscode.Uri.from({
+      scheme: 'auggie-before',
+      path: `/${key}`,
+      query: `ws=${encodeURIComponent(this.workspaceRoot)}`,
+    });
     await vscode.commands.executeCommand(
       'vscode.diff',
       left,
       right,
-      `${path.basename(key)} (Keep/Undo)`,
+      `${path.basename(key)} (before ↔ current)`,
     );
   }
 
@@ -194,21 +210,52 @@ export class WorkspaceReview {
     this.tracker.clear();
     this.preTurnBaseline.clear();
     this.preTurnDirty.clear();
+    clearBeforeBaselines();
   }
 
   private async capturePreTurnBaseline(): Promise<void> {
-    const dirtyPaths = await gitPorcelainDirtyPaths(this.workspaceRoot);
-    for (const raw of dirtyPaths) {
-      const key = normalizeRel(raw);
-      if (!key || key.startsWith('..') || shouldIgnore(key)) {
+    const git = await gitPorcelainDirtyPaths(this.workspaceRoot);
+    if (git.ok) {
+      for (const raw of git.paths) {
+        this.rememberPreTurnPath(raw);
+      }
+      return;
+    }
+
+    // Non-git workspace: never fall through to before=null for existing files.
+    // 1) Open VS Code text documents in this workspace
+    // 2) Small capped disk scan of text files
+    for (const doc of vscode.workspace.textDocuments) {
+      if (doc.uri.scheme !== 'file') {
         continue;
       }
-      this.preTurnDirty.add(key);
-      const abs = path.join(this.workspaceRoot, key);
-      const content = this.readWorkingTreeText(abs);
-      if (content != null) {
-        this.preTurnBaseline.set(key, content);
+      const rel = path.relative(this.workspaceRoot, doc.uri.fsPath).replace(/\\/g, '/');
+      if (!rel || rel.startsWith('..') || shouldIgnore(rel)) {
+        continue;
       }
+      this.rememberPreTurnPath(rel, doc.isDirty ? doc.getText() : undefined);
+    }
+
+    const scanned = await scanWorkspaceTextFiles(this.workspaceRoot, MAX_NONGIT_SCAN_FILES);
+    for (const rel of scanned) {
+      this.rememberPreTurnPath(rel);
+    }
+  }
+
+  private rememberPreTurnPath(raw: string, contentOverride?: string): void {
+    const key = normalizeRel(raw);
+    if (!key || key.startsWith('..') || shouldIgnore(key)) {
+      return;
+    }
+    this.preTurnDirty.add(key);
+    if (this.preTurnBaseline.has(key)) {
+      return;
+    }
+    const abs = path.join(this.workspaceRoot, key);
+    const content = contentOverride ?? this.readWorkingTreeText(abs);
+    if (content != null) {
+      this.preTurnBaseline.set(key, content);
+      setBeforeBaseline(key, content);
     }
   }
 
@@ -290,9 +337,10 @@ export class WorkspaceReview {
   /**
    * Baseline priority:
    * 1) existing pending before (until Keep/Undo)
-   * 2) pre-turn dirty working-tree snapshot
-   * 3) git HEAD — only when the file was clean at turn start
-   * 4) null — agent-created file
+   * 2) pre-turn dirty / non-git snapshot
+   * 3) first-reference on-disk snapshot (non-git or missed dirty path)
+   * 4) git HEAD — only when the file was clean at turn start in a git repo
+   * 5) null — agent-created file (did not exist on disk)
    */
   private async resolveBeforeHint(
     key: string,
@@ -306,10 +354,26 @@ export class WorkspaceReview {
       return null;
     }
     if (this.preTurnDirty.has(key)) {
-      // Dirty/untracked at turn start — never fall back to HEAD.
+      // Dirty/untracked / non-git pre-turn snapshot — never fall back to HEAD.
       return this.preTurnBaseline.has(key) ? this.preTurnBaseline.get(key)! : null;
     }
-    return await gitShow(this.workspaceRoot, key);
+    const abs = path.join(this.workspaceRoot, key);
+    if (fs.existsSync(abs)) {
+      // First reference during the turn: snapshot current disk/editor content once.
+      const snap = this.readWorkingTreeText(abs);
+      if (snap != null) {
+        this.preTurnDirty.add(key);
+        this.preTurnBaseline.set(key, snap);
+        setBeforeBaseline(key, snap);
+        return snap;
+      }
+    }
+    const head = await gitShow(this.workspaceRoot, key);
+    if (head != null) {
+      return head;
+    }
+    // File did not exist — treat as created this turn.
+    return null;
   }
 
   private emit(): void {
@@ -317,11 +381,18 @@ export class WorkspaceReview {
   }
 }
 
-/** Content provider for left-hand Undo diff. */
+/** Legacy query-encoded baseline provider (kept for older open diffs). */
 export class ReviewContentProvider implements vscode.TextDocumentContentProvider {
   provideTextDocumentContent(uri: vscode.Uri): string {
     const encoded = new URLSearchParams(uri.query).get('c');
     return encoded ? decodeURIComponent(encoded) : '';
+  }
+}
+
+/** Native Diff Editor left side: recorded pre-edit baseline (`auggie-before://`). */
+export class BeforeBaselineContentProvider implements vscode.TextDocumentContentProvider {
+  provideTextDocumentContent(uri: vscode.Uri): string {
+    return provideBeforeBaselineContent(uri.path);
   }
 }
 
@@ -330,9 +401,11 @@ function escapeGlob(value: string): string {
 }
 
 /** Paths that are modified, staged, or untracked (respects .gitignore via porcelain). */
-async function gitPorcelainDirtyPaths(cwd: string): Promise<string[]> {
+async function gitPorcelainDirtyPaths(
+  cwd: string,
+): Promise<{ ok: boolean; paths: string[] }> {
   const { spawn } = await import('child_process');
-  return await new Promise<string[]>((resolve) => {
+  return await new Promise((resolve) => {
     const child = spawn('git', ['status', '--porcelain', '-z'], {
       cwd,
       windowsHide: true,
@@ -341,13 +414,47 @@ async function gitPorcelainDirtyPaths(cwd: string): Promise<string[]> {
     child.stdout?.on('data', (d: Buffer) => chunks.push(d));
     child.on('close', (code) => {
       if (code !== 0) {
-        resolve([]);
+        resolve({ ok: false, paths: [] });
         return;
       }
-      resolve(parsePorcelainZ(Buffer.concat(chunks)));
+      resolve({ ok: true, paths: parsePorcelainZ(Buffer.concat(chunks)) });
     });
-    child.on('error', () => resolve([]));
+    child.on('error', () => resolve({ ok: false, paths: [] }));
   });
+}
+
+/**
+ * Best-effort scan of small non-git workspaces for text files to baseline.
+ * Capped at `limit` files, each <= 2 MB, skipping ignore globs / binaries.
+ */
+async function scanWorkspaceTextFiles(cwd: string, limit: number): Promise<string[]> {
+  const exclude = `{${IGNORE_GLOBS.join(',')}}`;
+  try {
+    const uris = await vscode.workspace.findFiles('**/*', exclude, limit);
+    const out: string[] = [];
+    for (const uri of uris) {
+      const rel = path.relative(cwd, uri.fsPath).replace(/\\/g, '/');
+      if (!rel || rel.startsWith('..') || shouldIgnore(rel)) {
+        continue;
+      }
+      try {
+        const st = fs.statSync(uri.fsPath);
+        if (!st.isFile() || st.size > MAX_BASELINE_BYTES) {
+          continue;
+        }
+        const buf = fs.readFileSync(uri.fsPath);
+        if (buf.indexOf(0) !== -1) {
+          continue;
+        }
+        out.push(rel);
+      } catch {
+        // skip unreadable
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 /**

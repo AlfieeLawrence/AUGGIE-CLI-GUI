@@ -226,6 +226,15 @@ mcpPanel.id = 'mcp-panel';
 const settingsPanel = el('div', 'panel');
 settingsPanel.id = 'settings-panel';
 const bannerHost = el('div');
+const busyBanner = el('div', 'banner soft hidden');
+busyBanner.id = 'busy-elsewhere-banner';
+busyBanner.appendChild(
+  el(
+    'span',
+    '',
+    'Another tab is running or awaiting approval — click the active tab to respond or stop',
+  ),
+);
 const transcript = el('div', 'transcript');
 const reviewDock = el('div', 'review-dock hidden');
 const approvalDock = el('div', 'approval-dock hidden');
@@ -254,7 +263,8 @@ textarea.addEventListener('input', () => {
 textarea.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault();
-    if (!state.running) onSendOrStop();
+    if (isBusyElsewhere()) return;
+    if (!state.running || isViewingRunningTab()) onSendOrStop();
   }
 });
 
@@ -325,6 +335,7 @@ app.append(
   mcpPanel,
   settingsPanel,
   bannerHost,
+  busyBanner,
   transcript,
   reviewDock,
   approvalDock,
@@ -355,9 +366,37 @@ function autosize(): void {
   textarea.style.height = `${Math.min(160, Math.max(44, textarea.scrollHeight))}px`;
 }
 
+function isViewingRunningTab(): boolean {
+  if (!state.running) return false;
+  const busyId = state.runningThreadId || state.activeThreadId;
+  return Boolean(busyId && busyId === state.activeThreadId);
+}
+
+function isBusyElsewhere(): boolean {
+  if (!state.running) return false;
+  const busyId = state.runningThreadId;
+  return Boolean(busyId && state.activeThreadId && busyId !== state.activeThreadId);
+}
+
+function renderBusyElsewhereBanner(): void {
+  busyBanner.classList.toggle('hidden', !isBusyElsewhere());
+  const viewingBusy = isViewingRunningTab();
+  sendBtn.disabled = isBusyElsewhere();
+  sendBtn.classList.toggle('stop', viewingBusy);
+  sendBtn.title = viewingBusy ? 'Stop' : isBusyElsewhere() ? 'Another tab is busy' : 'Send';
+  sendBtn.innerHTML = viewingBusy ? ICONS.stop : ICONS.send;
+  textarea.disabled = isBusyElsewhere();
+}
+
 function onSendOrStop(): void {
-  if (state.running) {
+  if (isBusyElsewhere()) {
+    return;
+  }
+  if (state.running && isViewingRunningTab()) {
     post({ type: 'turn:stop' });
+    return;
+  }
+  if (state.running) {
     return;
   }
   const text = textarea.value.trim();
@@ -667,20 +706,20 @@ function renderChrome(): void {
 }
 
 function renderCtxRing(): void {
-  const pct = Math.max(0, Math.min(100, state.contextPct ?? 0));
+  const hasPct = state.contextPct != null && Number.isFinite(state.contextPct);
+  const pct = hasPct ? Math.max(0, Math.min(100, state.contextPct!)) : 0;
   const r = 8;
   const c = 2 * Math.PI * r;
-  const dash = (pct / 100) * c;
-  ctxBtn.classList.toggle('warn', pct >= 55 && pct < 85);
-  ctxBtn.classList.toggle('hot', pct >= 85);
+  const dash = hasPct ? (pct / 100) * c : 0;
+  ctxBtn.classList.toggle('warn', hasPct && pct >= 55 && pct < 85);
+  ctxBtn.classList.toggle('hot', hasPct && pct >= 85);
+  ctxBtn.title = hasPct ? `Context ${pct}%` : 'Context usage unavailable';
   ctxBtn.innerHTML = `<svg viewBox="0 0 22 22">
     <circle class="track" cx="11" cy="11" r="${r}" />
     <circle class="value" cx="11" cy="11" r="${r}"
       stroke-dasharray="${dash} ${c}" stroke-dashoffset="0" />
   </svg>`;
-  sendBtn.innerHTML = state.running ? ICONS.stop : ICONS.send;
-  sendBtn.classList.toggle('stop', state.running);
-  sendBtn.title = state.running ? 'Stop' : 'Send';
+  renderBusyElsewhereBanner();
 }
 
 function renderCtxPopover(): void {
@@ -1018,31 +1057,26 @@ function renderTabs(): void {
   tabBar.innerHTML = '';
   const openIds = resolveOpenThreadIds();
   const tabsRow = el('div', 'tab-bar-scroll');
-  const turnLocked =
-    state.running &&
-    Boolean(state.runningThreadId || state.activeThreadId) &&
-    (state.runningThreadId || state.activeThreadId) === state.activeThreadId;
+  // Tabs stay clickable while another tab streams / awaits approval.
 
   for (const threadId of openIds) {
     const thread = state.threads.find((t) => t.id === threadId);
     const title = thread?.title || 'New chat';
     const isActive = threadId === state.activeThreadId;
-    const lockedOther = turnLocked && !isActive;
-    const tab = el(
-      'div',
-      `tab${isActive ? ' active' : ''}${lockedOther ? ' muted' : ''}`,
-    );
-    tab.title = lockedOther ? `${title} (wait for turn to finish)` : title;
+    const isBusyTab =
+      state.running &&
+      (state.runningThreadId === threadId ||
+        (!state.runningThreadId && state.activeThreadId === threadId));
+    const tab = el('div', `tab${isActive ? ' active' : ''}`);
+    tab.title = title;
     tab.setAttribute('role', 'tab');
     tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
-    if (lockedOther) tab.setAttribute('aria-disabled', 'true');
 
     const label = el('button', 'tab-label', truncateTabTitle(title)) as HTMLButtonElement;
     label.type = 'button';
     label.title = tab.title;
-    label.disabled = lockedOther;
     label.addEventListener('click', () => {
-      if (lockedOther || threadId === state.activeThreadId) return;
+      if (threadId === state.activeThreadId) return;
       post({ type: 'thread:action', op: 'open', threadId });
     });
     tab.appendChild(label);
@@ -1054,12 +1088,7 @@ function renderTabs(): void {
       tab.appendChild(dot);
     }
 
-    if (
-      isActive &&
-      state.running &&
-      (state.runningThreadId === threadId ||
-        (!state.runningThreadId && state.activeThreadId === threadId))
-    ) {
+    if (isBusyTab) {
       tab.appendChild(el('span', 'tab-spinner'));
     }
 
@@ -1078,9 +1107,7 @@ function renderTabs(): void {
   addTab.type = 'button';
   addTab.title = 'New chat';
   addTab.innerHTML = ICONS.plus;
-  addTab.disabled = turnLocked;
   addTab.addEventListener('click', () => {
-    if (turnLocked) return;
     // Optimistic reset so + feels instant even when reusing an empty draft.
     state.historyOpen = false;
     state.mcpOpen = false;
@@ -1092,6 +1119,7 @@ function renderTabs(): void {
   });
 
   tabBar.append(tabsRow, addTab);
+  renderBusyElsewhereBanner();
 }
 
 function renderSettingsPanel(): void {
@@ -1573,7 +1601,8 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       if (msg.freshContext != null) state.freshContext = msg.freshContext;
       if (msg.activeThreadId) state.activeThreadId = msg.activeThreadId;
       if (msg.status === 'running') {
-        state.runningThreadId = msg.activeThreadId || state.activeThreadId;
+        state.runningThreadId =
+          msg.runningThreadId || state.runningThreadId || msg.activeThreadId || state.activeThreadId;
         state.streamModel = msg.activeModel;
         state.streamEffort = msg.activeEffort || state.thinkingEffort;
       } else {
@@ -1582,6 +1611,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       renderChrome();
       renderTabs();
       renderCtxRing();
+      renderBusyElsewhereBanner();
       if (msg.status === 'idle') {
         // Do not wipe pendingApprovals here — host `approvals:sync` / `approval:clear`
         // owns lifecycle so tab switches & sidebar toggles can restore open prompts.
