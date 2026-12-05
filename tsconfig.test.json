@@ -46,6 +46,7 @@
     "src/composerEffort.test.ts",
     "src/markdownRender.ts",
     "src/markdownRender.test.ts",
+    "src/extensionConfigKeys.ts",
     "src/packageConfig.test.ts",
     "src/pendingApprovals.ts",
     "src/pendingApprovals.test.ts",

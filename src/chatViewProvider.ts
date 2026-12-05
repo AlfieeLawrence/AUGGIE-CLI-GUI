@@ -34,6 +34,7 @@ import {
   normalizeStoredEffort,
   shouldAcceptComposerEffortUpdate,
 } from './composerEffort';
+import { updateExtConfigIfChanged } from './extensionConfig';
 import {
   CrossVendorModelRouter,
   detectHasImages,
@@ -246,7 +247,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         );
       }
     }
-    await config.update('permissionPreset', preset, vscode.ConfigurationTarget.Global);
+    await updateExtConfigIfChanged(
+      'permissionPreset',
+      preset,
+      vscode.ConfigurationTarget.Global,
+    );
   }
 
   /** VS Code override only — empty means defer to ~/.augment/settings.json. */
@@ -2545,19 +2550,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (!model) {
           break;
         }
-        const cfg = vscode.workspace.getConfiguration('auggieChat');
         const auto = normalizeAutoProfile(model);
         if (auto) {
           // Extension-only Auto default — never write virtual ids into ~/.augment/settings.json.
-          await cfg.update('autoRouterDefault', auto, vscode.ConfigurationTarget.Global);
-          await cfg.update('defaultModel', auto, vscode.ConfigurationTarget.Global);
+          // Isolate writes: one key failure must not block the other.
+          await updateExtConfigIfChanged('autoRouterDefault', auto);
+          await updateExtConfigIfChanged('defaultModel', auto);
           break;
         }
         // Concrete model: native Auggie settings + clear Auto preference.
         updateHomeAugmentSettings({ defaultModel: model });
-        await cfg.update('autoRouterDefault', '', vscode.ConfigurationTarget.Global);
+        await updateExtConfigIfChanged('autoRouterDefault', '');
         // One source of truth for concrete defaults: clear stale VS Code override.
-        await cfg.update('defaultModel', '', vscode.ConfigurationTarget.Global);
+        await updateExtConfigIfChanged('defaultModel', '');
         break;
       }
       case 'setRouterExcludedModels': {
@@ -2568,9 +2573,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               .split(',')
               .map((s) => s.trim())
               .filter(Boolean);
-        await vscode.workspace
-          .getConfiguration('auggieChat')
-          .update('routerExcludedModels', list, vscode.ConfigurationTarget.Global);
+        await updateExtConfigIfChanged('routerExcludedModels', list);
         break;
       }
       case 'setRouterExcludedVendors': {
@@ -2581,23 +2584,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               .split(',')
               .map((s) => s.trim().toLowerCase())
               .filter(Boolean);
-        await vscode.workspace
-          .getConfiguration('auggieChat')
-          .update('routerExcludedVendors', list, vscode.ConfigurationTarget.Global);
+        await updateExtConfigIfChanged('routerExcludedVendors', list);
         break;
       }
       case 'setRouterInclude500k':
       case 'setRouterIncludeLongContext': {
-        await vscode.workspace
-          .getConfiguration('auggieChat')
-          .update('routerInclude500k', Boolean(msg.value), vscode.ConfigurationTarget.Global);
+        await updateExtConfigIfChanged('routerInclude500k', Boolean(msg.value));
         break;
       }
       case 'setRouterStickyFollowUps':
       case 'setRouterStickiness': {
-        await vscode.workspace
-          .getConfiguration('auggieChat')
-          .update('routerStickyFollowUps', Boolean(msg.value), vscode.ConfigurationTarget.Global);
+        await updateExtConfigIfChanged('routerStickyFollowUps', Boolean(msg.value));
         break;
       }
       case 'setDefaultEffort': {
@@ -2606,9 +2603,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         // Write defaultThinkingLevel AND sync matching reasoningEffortPreferences
         // so a stale per-model entry cannot shadow the new default on next + tab.
         setHomeDefaultThinkingLevel(effort, snap.defaultModel);
-        await vscode.workspace
-          .getConfiguration('auggieChat')
-          .update('defaultEffort', '', vscode.ConfigurationTarget.Global);
+        // Clear VS Code effort override only when it actually differs.
+        await updateExtConfigIfChanged('defaultEffort', '');
         break;
       }
       case 'setPermissionPreset': {
