@@ -63,6 +63,11 @@
     "src/usageParse.ts",
     "src/usageParse.test.ts",
     "src/sessionUsageFile.ts",
+    "src/sessionTelemetry.ts",
+    "src/sessionTelemetry.test.ts",
+    "src/pathCanonical.ts",
+    "src/workspaceReview.external.test.ts",
+    "src/beforeBaseline.ts",
     "src/types.ts"
   ],
   "exclude": [],

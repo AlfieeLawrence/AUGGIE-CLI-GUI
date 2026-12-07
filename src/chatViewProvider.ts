@@ -83,7 +83,11 @@ import {
   getLastAgentVersion,
   setActivePermissionModeGetter,
 } from './sdkPermissionBridge';
-import { readSessionUsageFromDisk } from './sessionUsageFile';
+import {
+  formatContextLabel,
+  refreshModelContextWindows,
+  resolveSessionTelemetry,
+} from './sessionTelemetry';
 import { sanitizeStepSummary, upsertStep, type StepSummary } from './stepSummary';
 import { TaskTerminalService } from './taskTerminal';
 import {
@@ -157,7 +161,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /** In-memory composer selections per open tab — deleted when the tab closes. */
   private readonly openTabPrefs = new OpenTabPrefsStore();
   private contextPct?: number;
+  private contextUsed?: number;
+  private contextSize?: number;
   private cost?: string;
+  private contextLabel?: string;
   private ready = false;
   private startPromise: Promise<void> | undefined;
   private currentAssistant = '';
@@ -871,6 +878,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.activeSessionId = resumeTarget;
 
       this.transport.setTerminalService(this.terminals);
+      this.transport.setReviewFsBridge({
+        readTextFile: (params) =>
+          this.review?.handleFsReadTextFile(params) ?? Promise.resolve({ content: '' }),
+        writeTextFile: async (params) => {
+          await this.review?.handleFsWriteTextFile(params.path, params.content);
+          return {};
+        },
+      });
+      void refreshModelContextWindows({ auggiePath, cwd: root });
       this.transport.setHandlers({
         onChunk: (turnId, delta) => {
           if (turnId !== this.currentTurnId) {
@@ -901,10 +917,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           if (info.contextPct != null) {
             this.contextPct = info.contextPct;
           }
+          if (info.contextUsed != null) {
+            this.contextUsed = info.contextUsed;
+          }
+          if (info.contextSize != null) {
+            this.contextSize = info.contextSize;
+          }
           if (info.cost) {
             this.cost = info.cost;
           }
+          this.contextLabel = formatContextLabel(
+            this.contextUsed,
+            this.contextSize,
+            this.contextPct,
+          );
           this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
+        },
+        onFileMutationHint: (hint) => {
+          void this.handleFileMutationHint(hint);
         },
         onError: (message, recoverable) => {
           if (/native session resume failed|ui history is unchanged|started a fresh acp session/i.test(message)) {
@@ -1197,16 +1227,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     // Snapshot on-disk baselines before Auggie runs (never dirty TextDocument buffers).
     this.turnEditPaths.clear();
-    await this.review?.startTurn();
-    this.maybeHintUnsavedActiveEditor();
-    this.postTurnState('running', decision.reason);
-
-    // User text + @-file references only — never assemble system prompts.
     const root = this.workspaceRoot();
     const attachedAbs = msg.attachedFiles
       .map((f) => f.trim().replace(/^@/, ''))
       .filter(Boolean)
       .map((f) => resolveAttachmentPath(f, root));
+    await this.review?.startTurn({ attachedPaths: attachedAbs });
+    this.maybeHintUnsavedActiveEditor();
+    this.postTurnState('running', decision.reason);
+
+    // User text + @-file references only — never assemble system prompts.
     this.transport.setAttachedReadAllowlist(attachedAbs);
 
     const attachments = msg.attachedFiles
@@ -1675,6 +1705,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     if (op === 'open') {
       await this.resumeThreadOrSession(threadId);
+      void this.refreshStats().then(() => this.postTurnState('idle'));
       return;
     }
 
@@ -3082,49 +3113,77 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async refreshStats(opts?: { preferAcpUsage?: boolean }): Promise<void> {
-    // ACP usage_update already filled Context/Cost — only fill gaps from native sources.
-    const needPct = this.contextPct == null;
-    const needCost = !this.cost;
-    if (!needPct && !needCost) {
-      return;
-    }
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    const auggiePath = cfg.get<string>('auggiePath') || 'auggie';
+    void refreshModelContextWindows({
+      auggiePath,
+      cwd: this.workspaceRoot(),
+    });
 
-    // Optional read-only session file probe (never estimates tokens locally).
-    if (!opts?.preferAcpUsage || needPct || needCost) {
-      const fromFile = readSessionUsageFromDisk(
-        this.transport.nativeSessionId ?? this.activeSessionId,
-      );
-      if (fromFile) {
-        if (needPct && fromFile.contextPct != null) {
-          this.contextPct = fromFile.contextPct;
-        }
-        if (needCost && fromFile.cost) {
-          this.cost = fromFile.cost;
-        }
-      }
-    }
+    const acp =
+      opts?.preferAcpUsage && (this.contextPct != null || this.cost)
+        ? {
+            contextPct: this.contextPct,
+            cost: this.cost,
+            used: this.contextUsed,
+            size: this.contextSize,
+          }
+        : undefined;
 
-    if (this.contextPct != null && this.cost) {
+    const telem = await resolveSessionTelemetry({
+      acp,
+      sessionId: this.transport.nativeSessionId ?? this.activeSessionId,
+      modelId: this.lastResolvedModelId || this.activeModel,
+      auggiePath,
+      cwd: this.workspaceRoot(),
+    });
+
+    if (telem.contextPct != null) this.contextPct = telem.contextPct;
+    if (telem.contextUsed != null) this.contextUsed = telem.contextUsed;
+    if (telem.contextSize != null) this.contextSize = telem.contextSize;
+    if (telem.cost) this.cost = telem.cost;
+    this.contextLabel = formatContextLabel(
+      this.contextUsed,
+      this.contextSize,
+      this.contextPct,
+    );
+
+    acpLog.info('telemetry.session_usage', {
+      source: telem.source,
+      contextPct: this.contextPct,
+      contextUsed: this.contextUsed,
+      contextSize: this.contextSize,
+      cost: this.cost,
+      modelId: telem.modelId,
+      cliVersion: getLastAgentVersion(),
+    });
+  }
+
+  private async handleFileMutationHint(hint: {
+    path: string;
+    phase: 'start' | 'diff' | 'done';
+    kind?: string;
+    oldText?: string | null;
+    newText?: string | null;
+  }): Promise<void> {
+    if (!this.review) return;
+    if (hint.phase === 'start') {
+      await this.review.snapshotPath(hint.path, `acp-tool:${hint.kind || 'edit'}`);
+      this.turnEditPaths.add(hint.path);
       return;
     }
-    if (!this.sessions) {
+    if (hint.phase === 'diff') {
+      await this.review.seedFromDiff({
+        rawPath: hint.path,
+        oldText: hint.oldText,
+        newText: hint.newText,
+        source: 'acp-diff',
+      });
+      this.turnEditPaths.add(hint.path);
       return;
     }
-    try {
-      const stats = await this.sessions.sessionStats(this.activeSessionId);
-      if (this.contextPct == null && stats?.contextPct != null) {
-        this.contextPct = stats.contextPct;
-      }
-      if (!this.cost) {
-        if (stats?.cost) {
-          this.cost = stats.cost;
-        } else if (stats?.creditsUsed != null) {
-          this.cost = `${stats.creditsUsed} cr`;
-        }
-      }
-    } catch {
-      // stats are best-effort after a turn
-    }
+    await this.review.recomputeFile(hint.path);
+    this.turnEditPaths.add(hint.path);
   }
 
   private markFreshContext(reason: string): void {
@@ -3153,7 +3212,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       routeProfile: this.lastRouteProfile,
       badgeEffort: this.lastThoughtApplied ? this.lastBadgeEffort : undefined,
       contextPct: this.contextPct,
+      contextUsed: this.contextUsed,
+      contextSize: this.contextSize,
+      contextLabel: this.contextLabel,
       cost: this.cost,
+      cliVersion: getLastAgentVersion(),
       freshContext: this.freshContext,
       activeThreadId: this.activeThreadId,
       runningThreadId: this.runningThreadId,

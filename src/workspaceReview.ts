@@ -1,6 +1,8 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { acpLog } from './acpLog';
 import {
   buildNativeReviewDiff,
   clearBeforeBaseline,
@@ -10,6 +12,12 @@ import {
   provideBeforeBaselineContent,
 } from './beforeBaseline';
 import { logReviewBaselineEvent } from './reviewDiag';
+import {
+  absFromReviewKey,
+  canonicalizeFsPath,
+  shortenHomePath,
+  toReviewKey,
+} from './pathCanonical';
 import {
   ReviewTracker,
   normalizeRel,
@@ -30,6 +38,7 @@ export {
   setBaselineAuthority,
   notifyBaselineChanged,
 } from './beforeBaseline';
+export { canonicalizeFsPath } from './pathCanonical';
 
 /** Data-engineering ignore defaults (baked in) — used by @file search. */
 const IGNORE_GLOBS = [
@@ -102,9 +111,14 @@ export class WorkspaceReview {
   private activeThreadId?: string;
   /** Paths whose Undo applyEdit+save is in flight — suppress re-entrant watcher/live-sync. */
   private readonly selfEditGuard = new Set<string>();
+  /** Targeted Node fs.watch for external pending files (workspace watcher blind spot). */
+  private readonly externalWatchers = new Map<string, fs.FSWatcher>();
+  private readonly externalWatchTimers = new Map<string, NodeJS.Timeout>();
+  private readonly fsImpl: ReviewTrackerFs;
 
   constructor(workspaceRoot: string, fsImpl: ReviewTrackerFs = nodeFs) {
     this.workspaceRoot = path.resolve(workspaceRoot);
+    this.fsImpl = fsImpl;
     this.workspaceFolder = vscode.workspace.workspaceFolders?.find(
       (f) => path.resolve(f.uri.fsPath) === this.workspaceRoot,
     );
@@ -124,7 +138,7 @@ export class WorkspaceReview {
    * Begin tracking for a turn. Captures an in-memory baseline of already-dirty
    * working-tree files so Undo restores pre-turn content, not HEAD.
    */
-  async startTurn(): Promise<void> {
+  async startTurn(opts?: { attachedPaths?: string[] }): Promise<void> {
     // Keep pending Keep/Undo items across turns — only clear via keep()/undo().
     this.tracking = true;
     this.activeTurn = true;
@@ -132,6 +146,11 @@ export class WorkspaceReview {
     this.preTurnDirty.clear();
     this.dirtyConflictNotified.clear();
     await this.capturePreTurnBaseline();
+    // Snapshot open external tabs + @ / Attach paths (do not wait for workspace watcher).
+    await this.snapshotOpenExternalTabs();
+    for (const raw of opts?.attachedPaths ?? []) {
+      await this.snapshotPath(raw, 'attach');
+    }
     this.ensureWatcher();
     this.emit();
   }
@@ -144,6 +163,8 @@ export class WorkspaceReview {
     if (editedPaths?.length) {
       await this.reconcileEditedPaths(editedPaths);
     }
+    // Reconcile every snapshotted / pending external path against live disk/editor.
+    await this.reconcileExternalSnapshots();
     this.activeTurn = false;
     // Stay tracking between turns so already-pending files can still recompute.
     this.emit();
@@ -190,19 +211,20 @@ export class WorkspaceReview {
   /** Compare current on-disk content to recorded baselines for step-reported edits. */
   async reconcileEditedPaths(editedPaths: string[]): Promise<void> {
     for (const raw of editedPaths) {
-      const key = toWorkspaceRel(this.workspaceRoot, raw) ?? normalizeRel(raw);
-      if (!key || key.startsWith('..') || shouldIgnore(key)) {
+      const ref = toReviewKey(this.workspaceRoot, raw, this.workspaceRoot);
+      if (!ref) {
         continue;
       }
-      const abs = path.join(this.workspaceRoot, key);
+      const key = ref.key;
+      const abs = ref.absPath;
       const after = await this.readDiskText(abs);
       const existing = this.tracker.get(key);
       let before = existing?.before;
       if (before == null && this.preTurnBaseline.has(key)) {
         before = this.preTurnBaseline.get(key)!;
       }
-      if (before == null && !existing?.createdThisTurn) {
-        // Still no baseline — try git HEAD for clean files; otherwise leave null.
+      if (before == null && !existing?.createdThisTurn && !ref.external) {
+        // Still no baseline — try git HEAD for clean workspace files; otherwise leave null.
         before = (await gitShow(this.workspaceRoot, key)) ?? undefined;
       }
       const existingBefore = existing?.before;
@@ -251,7 +273,16 @@ export class WorkspaceReview {
   }
 
   listPending(): ReviewFile[] {
-    return this.tracker.listPending();
+    return this.tracker.listPending().map((f) => {
+      const external = Boolean(f.external);
+      const absPath = f.absPath || absFromReviewKey(this.workspaceRoot, f.path);
+      return {
+        ...f,
+        external,
+        absPath,
+        displayPath: external ? shortenHomePath(absPath) : f.path,
+      };
+    });
   }
 
   getChange(filePath: string): TrackedChange | undefined {
@@ -402,7 +433,14 @@ export class WorkspaceReview {
    * Created files use an empty left baseline so all new lines highlight green.
    */
   async openDiff(filePath: string, threadId?: string): Promise<void> {
-    const key = normalizeRel(filePath);
+    const ref =
+      toReviewKey(this.workspaceRoot, filePath, this.workspaceRoot) ||
+      ({
+        key: normalizeRel(filePath),
+        absPath: absFromReviewKey(this.workspaceRoot, filePath),
+        external: false,
+      } as const);
+    const key = ref.key;
     const change = this.tracker.get(key);
     const thread = (threadId || this.activeThreadId || '').trim() || undefined;
     const plan = buildNativeReviewDiff({
@@ -411,8 +449,9 @@ export class WorkspaceReview {
       before: change?.before,
       createdThisTurn: change?.createdThisTurn,
       threadId: thread,
-      absPath: path.join(this.workspaceRoot, key),
+      absPath: ref.absPath,
       pathSep: path.sep,
+      external: ref.external || Boolean(change && path.isAbsolute(change.path)),
     });
     // Provider reads tracker via authority — only invalidate, never copy into a side cache.
     notifyBaselineChanged(key, thread);
@@ -454,10 +493,264 @@ export class WorkspaceReview {
   dispose(): void {
     this.watcher?.dispose();
     this.watcher = undefined;
+    this.clearAllExternalWatches();
     this.tracker.clear();
     this.preTurnBaseline.clear();
     this.preTurnDirty.clear();
     clearBeforeBaselines();
+  }
+
+  /**
+   * Snapshot a path (workspace or external) before mutation.
+   * Returns the review key when snapshotted.
+   */
+  async snapshotPath(
+    rawPath: string,
+    source: string,
+    opts?: { baselineText?: string | null; existedBefore?: boolean },
+  ): Promise<string | undefined> {
+    const ref = toReviewKey(this.workspaceRoot, rawPath, this.workspaceRoot);
+    if (!ref) return undefined;
+    const { key, absPath, external } = ref;
+    if (this.preTurnBaseline.has(key) && opts?.baselineText == null) {
+      return key;
+    }
+
+    let baseline = opts?.baselineText;
+    let existedBefore = opts?.existedBefore;
+    if (baseline === undefined) {
+      const open = vscode.workspace.textDocuments.find(
+        (d) => d.uri.scheme === 'file' && canonicalizeFsPath(d.uri.fsPath, this.workspaceRoot) === absPath,
+      );
+      if (open) {
+        baseline = open.getText();
+        existedBefore = true;
+      } else {
+        const disk = await this.readDiskText(absPath);
+        if (disk != null) {
+          baseline = disk;
+          existedBefore = true;
+        } else {
+          baseline = '';
+          existedBefore = false;
+        }
+      }
+    }
+    if (existedBefore == null) {
+      existedBefore = baseline != null && baseline !== '' ? true : this.fsImpl.exists(absPath);
+    }
+
+    this.preTurnDirty.add(key);
+    if (!this.preTurnBaseline.has(key) || opts?.baselineText != null) {
+      this.preTurnBaseline.set(key, baseline ?? '');
+    }
+
+    if (external) {
+      this.ensureExternalWatch(absPath, key);
+    }
+
+    const liveLines = countLinesQuick(baseline ?? '');
+    acpLog.info('review.external_track', {
+      source,
+      path: absPath,
+      external,
+      existedBefore,
+      baselineLines: liveLines,
+      liveLines,
+      pendingHunkCount: this.tracker.get(key) ? 1 : 0,
+    });
+    return key;
+  }
+
+  /** Seed baseline from ACP diff oldText when no prior snapshot exists. */
+  async seedFromDiff(opts: {
+    rawPath: string;
+    oldText: string | null | undefined;
+    newText?: string | null;
+    source?: string;
+  }): Promise<void> {
+    const ref = toReviewKey(this.workspaceRoot, opts.rawPath, this.workspaceRoot);
+    if (!ref) return;
+    const existedBefore = opts.oldText != null;
+    const baseline = opts.oldText == null ? '' : opts.oldText;
+    await this.snapshotPath(opts.rawPath, opts.source || 'acp-diff', {
+      baselineText: baseline,
+      existedBefore,
+    });
+    const after =
+      opts.newText !== undefined
+        ? opts.newText
+        : await this.readLiveText(ref.absPath);
+    reconcileDiskEdit(this.tracker, ref.key, baseline, after);
+    if (ref.external) {
+      this.ensureExternalWatch(ref.absPath, ref.key);
+    }
+    notifyBaselineChanged(ref.key, this.activeThreadId);
+    this.emit();
+  }
+
+  async recomputeFile(rawPath: string): Promise<void> {
+    const ref = toReviewKey(this.workspaceRoot, rawPath, this.workspaceRoot);
+    if (!ref) return;
+    const before =
+      this.tracker.get(ref.key)?.before ??
+      this.preTurnBaseline.get(ref.key) ??
+      null;
+    const after = await this.readLiveText(ref.absPath);
+    reconcileDiskEdit(this.tracker, ref.key, before, after);
+    if (ref.external) {
+      this.ensureExternalWatch(ref.absPath, ref.key);
+    }
+    this.emit();
+  }
+
+  /** ACP fs/write_text_file: snapshot first, write, recompute. */
+  async handleFsWriteTextFile(rawPath: string, content: string): Promise<void> {
+    const ref = toReviewKey(this.workspaceRoot, rawPath, this.workspaceRoot);
+    if (!ref) return;
+    await this.snapshotPath(rawPath, 'acp.fs_write');
+    const open = vscode.workspace.textDocuments.find(
+      (d) =>
+        d.uri.scheme === 'file' &&
+        canonicalizeFsPath(d.uri.fsPath, this.workspaceRoot) === ref.absPath,
+    );
+    if (open && !open.isClosed) {
+      const edit = new vscode.WorkspaceEdit();
+      const full = new vscode.Range(open.positionAt(0), open.positionAt(open.getText().length));
+      edit.replace(open.uri, full, content);
+      await vscode.workspace.applyEdit(edit);
+    } else {
+      this.fsImpl.mkdirp(path.dirname(ref.absPath));
+      this.fsImpl.write(ref.absPath, content);
+    }
+    acpLog.info('acp.fs_write', { path: ref.absPath, external: ref.external });
+    await this.recomputeFile(ref.absPath);
+  }
+
+  async handleFsReadTextFile(opts: {
+    path: string;
+    line?: number;
+    limit?: number;
+  }): Promise<{ content: string }> {
+    const abs = canonicalizeFsPath(opts.path, this.workspaceRoot);
+    const open = vscode.workspace.textDocuments.find(
+      (d) =>
+        d.uri.scheme === 'file' &&
+        canonicalizeFsPath(d.uri.fsPath, this.workspaceRoot) === abs,
+    );
+    let text = open && !open.isClosed ? open.getText() : (await this.readDiskText(abs)) ?? '';
+    if (opts.line != null || opts.limit != null) {
+      const lines = text.split(/\r?\n/);
+      const start = Math.max(0, (opts.line ?? 1) - 1);
+      const end =
+        opts.limit != null ? start + Math.max(0, opts.limit) : lines.length;
+      text = lines.slice(start, end).join('\n');
+    }
+    return { content: text };
+  }
+
+  private async snapshotOpenExternalTabs(): Promise<void> {
+    for (const group of vscode.window.tabGroups.all) {
+      for (const tab of group.tabs) {
+        const input = tab.input;
+        if (!(input instanceof vscode.TabInputText)) continue;
+        if (input.uri.scheme !== 'file') continue;
+        const abs = canonicalizeFsPath(input.uri.fsPath, this.workspaceRoot);
+        const rel = toWorkspaceRel(this.workspaceRoot, abs);
+        if (rel) continue; // workspace files handled by capturePreTurnBaseline
+        await this.snapshotPath(abs, 'open-external-tab');
+      }
+    }
+  }
+
+  private async reconcileExternalSnapshots(): Promise<void> {
+    for (const key of this.preTurnDirty) {
+      const abs = absFromReviewKey(this.workspaceRoot, key);
+      const rel = toWorkspaceRel(this.workspaceRoot, abs);
+      if (rel) continue;
+      await this.recomputeFile(abs);
+    }
+    for (const f of this.tracker.listPending()) {
+      if (!f.external && !path.isAbsolute(f.path)) continue;
+      await this.recomputeFile(f.absPath || f.path);
+    }
+  }
+
+  private ensureExternalWatch(absPath: string, key: string): void {
+    if (this.externalWatchers.has(absPath)) return;
+    try {
+      const dir = path.dirname(absPath);
+      const base = path.basename(absPath);
+      const watcher = fs.watch(dir, { persistent: false }, (event, filename) => {
+        if (filename && String(filename) !== base && path.basename(String(filename)) !== base) {
+          return;
+        }
+        const prev = this.externalWatchTimers.get(absPath);
+        if (prev) clearTimeout(prev);
+        this.externalWatchTimers.set(
+          absPath,
+          setTimeout(() => {
+            this.externalWatchTimers.delete(absPath);
+            if (!this.tracker.get(key) && !this.preTurnDirty.has(key)) {
+              this.disposeExternalWatch(absPath);
+              return;
+            }
+            void this.recomputeFile(absPath);
+          }, 120),
+        );
+      });
+      watcher.on('error', () => this.disposeExternalWatch(absPath));
+      this.externalWatchers.set(absPath, watcher);
+    } catch {
+      // fail-silent
+    }
+  }
+
+  private disposeExternalWatch(absPath: string): void {
+    const w = this.externalWatchers.get(absPath);
+    if (w) {
+      try {
+        w.close();
+      } catch {
+        // ignore
+      }
+      this.externalWatchers.delete(absPath);
+    }
+    const t = this.externalWatchTimers.get(absPath);
+    if (t) {
+      clearTimeout(t);
+      this.externalWatchTimers.delete(absPath);
+    }
+  }
+
+  private clearAllExternalWatches(): void {
+    for (const abs of [...this.externalWatchers.keys()]) {
+      this.disposeExternalWatch(abs);
+    }
+  }
+
+  /** Dispose external watch when pending entry clears. */
+  private syncExternalWatchesAfterEmit(files: ReviewFile[]): void {
+    const pendingAbs = new Set(
+      files.filter((f) => f.external || path.isAbsolute(f.path)).map((f) => f.absPath || f.path),
+    );
+    for (const abs of [...this.externalWatchers.keys()]) {
+      if (!pendingAbs.has(abs) && !this.preTurnDirty.has(abs)) {
+        this.disposeExternalWatch(abs);
+      }
+    }
+  }
+
+  private async readLiveText(absPath: string): Promise<string | null> {
+    const open = vscode.workspace.textDocuments.find(
+      (d) =>
+        d.uri.scheme === 'file' &&
+        canonicalizeFsPath(d.uri.fsPath, this.workspaceRoot) === absPath,
+    );
+    if (open && !open.isClosed) {
+      return open.getText();
+    }
+    return this.readDiskText(absPath);
   }
 
   private async capturePreTurnBaseline(): Promise<void> {
@@ -465,6 +758,12 @@ export class WorkspaceReview {
     if (git.ok) {
       for (const raw of git.paths) {
         await this.rememberPreTurnPath(raw);
+      }
+      // Still snapshot open workspace docs not in porcelain.
+      for (const doc of vscode.workspace.textDocuments) {
+        if (doc.uri.scheme !== 'file') continue;
+        const rel = toWorkspaceRel(this.workspaceRoot, doc.uri.fsPath);
+        if (rel) await this.rememberPreTurnPath(rel);
       }
       return;
     }
@@ -493,15 +792,16 @@ export class WorkspaceReview {
   }
 
   private async rememberPreTurnPath(raw: string): Promise<void> {
-    const key = toWorkspaceRel(this.workspaceRoot, raw) ?? normalizeRel(raw);
-    if (!key || key.startsWith('..') || shouldIgnore(key)) {
+    const ref = toReviewKey(this.workspaceRoot, raw, this.workspaceRoot);
+    if (!ref) {
       return;
     }
+    const key = ref.key;
     this.preTurnDirty.add(key);
     if (this.preTurnBaseline.has(key)) {
       return;
     }
-    const abs = path.join(this.workspaceRoot, key);
+    const abs = ref.absPath;
     const content = await this.readDiskText(abs);
     if (content != null) {
       // preTurnBaseline is ONLY for seeding NEW pending entries — never overwrites
@@ -575,14 +875,15 @@ export class WorkspaceReview {
     if (!this.tracking) {
       return;
     }
-    const key = toWorkspaceRel(this.workspaceRoot, uri.fsPath);
-    if (!key || shouldIgnore(key)) {
+    const ref = toReviewKey(this.workspaceRoot, uri.fsPath, this.workspaceRoot);
+    if (!ref) {
       return;
     }
+    const key = ref.key;
     if (this.selfEditGuard.has(key)) {
       return;
     }
-    const abs = path.join(this.workspaceRoot, key);
+    const abs = ref.absPath;
     const existing = this.tracker.get(key);
 
     // Outside an active agent turn: ONLY recompute files already in the pending map.
@@ -655,13 +956,15 @@ export class WorkspaceReview {
       // Dirty/untracked / non-git pre-turn snapshot — never fall back to HEAD.
       return this.preTurnBaseline.has(key) ? this.preTurnBaseline.get(key)! : null;
     }
-    // Prefer git HEAD for clean tracked files (true pre-edit). Do NOT snapshot
-    // current disk here — by the time the watcher fires, Auggie may have already written.
-    const head = await gitShow(this.workspaceRoot, key);
-    if (head != null) {
-      return head;
+    // Prefer git HEAD for clean tracked workspace files (true pre-edit).
+    // Do NOT snapshot current disk here — by the time the watcher fires, Auggie may have already written.
+    const abs = absFromReviewKey(this.workspaceRoot, key);
+    if (!path.isAbsolute(key) && !key.startsWith('/') && !/^[A-Za-z]:/.test(key)) {
+      const head = await gitShow(this.workspaceRoot, key);
+      if (head != null) {
+        return head;
+      }
     }
-    const abs = path.join(this.workspaceRoot, key);
     if (fs.existsSync(abs)) {
       // Non-git / untracked: if we somehow missed pre-turn capture, we cannot
       // recover true before. Leave undefined so applyEvent can still record after;
@@ -673,8 +976,17 @@ export class WorkspaceReview {
   }
 
   private emit(): void {
-    this.onChange?.(this.listPending());
+    const files = this.listPending();
+    this.syncExternalWatchesAfterEmit(files);
+    this.onChange?.(files);
   }
+}
+
+function countLinesQuick(text: string): number {
+  if (!text) return 0;
+  const parts = text.split(/\r?\n/);
+  if (parts.length && parts[parts.length - 1] === '') parts.pop();
+  return parts.length;
 }
 
 /** Legacy query-encoded baseline provider (kept for older open diffs). */

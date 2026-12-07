@@ -100,15 +100,20 @@ export function provideBeforeBaselineContent(
   uriPath: string,
   query?: string,
 ): string {
-  const rel = normalizeRel(uriPath.replace(/^\//, ''));
   let threadId: string | undefined;
+  let fsPath: string | undefined;
   if (query) {
     try {
-      threadId = new URLSearchParams(query).get('thread') || undefined;
+      const params = new URLSearchParams(query);
+      threadId = params.get('thread') || undefined;
+      fsPath = params.get('fsPath') || undefined;
     } catch {
       threadId = undefined;
+      fsPath = undefined;
     }
   }
+  // Prefer explicit absolute fsPath query (external files); else URI path.
+  const rel = normalizeRel(fsPath || uriPath.replace(/^\//, ''));
   if (baselineAuthority) {
     const scoped = baselineAuthority(rel, threadId);
     if (scoped != null) {
@@ -155,12 +160,19 @@ export function buildNativeReviewDiff(opts: {
   threadId?: string;
   absPath?: string;
   pathSep?: string;
+  external?: boolean;
 }): ReviewDiffPlan {
   const sep = opts.pathSep ?? '/';
   const rel = normalizeRel(opts.relPath);
   const root = opts.workspaceRoot.replace(/[\\/]+$/, '');
+  const external =
+    Boolean(opts.external) ||
+    (opts.absPath
+      ? normalizeRel(opts.absPath) === rel && (rel.startsWith('/') || /^[A-Za-z]:/.test(rel))
+      : false);
   const afterFsPath =
-    opts.absPath || `${root}${sep}${rel.split('/').join(sep)}`;
+    opts.absPath ||
+    (external ? rel : `${root}${sep}${rel.split('/').join(sep)}`);
   const beforeContent = opts.before != null ? opts.before : '';
   const thread = (opts.threadId || '').trim();
   const params = new URLSearchParams();
@@ -168,10 +180,14 @@ export function buildNativeReviewDiff(opts: {
   if (thread) {
     params.set('thread', thread);
   }
-  const base = rel.split('/').pop() || rel;
+  // External rows must never path.join(workspaceRoot, …) — encode absolute fsPath.
+  if (external || opts.absPath) {
+    params.set('fsPath', afterFsPath);
+  }
+  const base = rel.split(/[\\/]/).pop() || rel;
   return {
     scheme: 'auggie-before',
-    beforePath: `/${rel}`,
+    beforePath: external ? `/${base}` : `/${rel}`,
     beforeQuery: params.toString(),
     afterFsPath,
     beforeContent,

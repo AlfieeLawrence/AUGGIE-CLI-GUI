@@ -18,6 +18,7 @@ import {
   getLastBootstrapMode,
   getLastSessionConfigOptions,
   resumeSessionOnClient,
+  type AcpFsBridge,
   type PermissionRequest,
   type SessionBootstrap,
 } from './sdkPermissionBridge';
@@ -98,13 +99,26 @@ export interface AcpTransportHandlers {
   onPermission: (approval: PendingApproval) => void;
   onPermissionResolved?: (requestId: string) => void;
   onPermissionsCleared?: () => void;
-  onUsage?: (info: { contextPct?: number; cost?: string }) => void;
+  onUsage?: (info: {
+    contextPct?: number;
+    cost?: string;
+    contextUsed?: number;
+    contextSize?: number;
+  }) => void;
   onError: (message: string, recoverable: boolean) => void;
   onReady?: (sessionId: string | undefined) => void;
   /** Native `--session` failed and ACP was restarted fresh (UI history unchanged). */
   onSoftResume?: () => void;
   /** Model/effort change forced a respawn without guaranteed continuity. */
   onContextBreak?: (reason: string) => void;
+  /** Hint WorkspaceReview about file mutations (external-safe tracking). */
+  onFileMutationHint?: (hint: {
+    path: string;
+    phase: 'start' | 'diff' | 'done';
+    kind?: string;
+    oldText?: string | null;
+    newText?: string | null;
+  }) => void;
 }
 
 interface PendingPermission {
@@ -152,9 +166,14 @@ export class AcpTransport {
   private usageReportedThisTurn = false;
   /** Absolute paths the user attached via `@` / paperclip for the in-flight turn. */
   private attachedReadAllowlist: string[] = [];
+  private reviewFsBridge: AcpFsBridge | undefined;
 
   get isTurning(): boolean {
     return this.turning;
+  }
+
+  setReviewFsBridge(bridge: AcpFsBridge | undefined): void {
+    this.reviewFsBridge = bridge;
   }
 
   /** Set before `sendTurn` so Assisted can auto-allow read on exact attached externals. */
@@ -706,6 +725,7 @@ export class AcpTransport {
         (request) => this.handlePermissionRequest(request),
         this.terminals,
         bootstrap,
+        this.reviewFsBridge,
       );
     } catch (err) {
       const text = err instanceof Error ? err.message : String(err);
@@ -745,6 +765,7 @@ export class AcpTransport {
         (request) => this.handlePermissionRequest(request),
         this.terminals,
         { mode: 'new' },
+        this.reviewFsBridge,
       );
     }
   }
@@ -1456,10 +1477,13 @@ export class AcpTransport {
         }
         const statusRaw = String(update.status ?? cached?.status ?? '');
         const command = extractCommand(cached?.rawInput ?? update.rawInput);
-        const filePath = extractFilePath(
+        const contentBlocks = cached?.content ?? update.content;
+        const filePaths = collectToolFilePaths(
           cached?.rawInput ?? update.rawInput,
           cached?.locations ?? update.locations,
+          contentBlocks,
         );
+        const filePath = filePaths[0];
         const callId = this.resolveStepCallId(rawCallId, command, filePath);
         const label = command || filePath || title;
         const output = extractToolOutput(update);
@@ -1476,6 +1500,29 @@ export class AcpTransport {
           statusRaw === 'failed' ||
           statusRaw === 'cancelled' ||
           statusRaw === 'error';
+        const pendingLike =
+          !terminal &&
+          (/pending|in_progress|running/i.test(statusRaw) || !statusRaw);
+        const mutating = isMutatingFileTool(toolKind, toolName, title, stepKind);
+
+        if (mutating && pendingLike) {
+          for (const p of filePaths) {
+            this.handlers?.onFileMutationHint?.({
+              path: p,
+              phase: 'start',
+              kind: toolKind || toolName,
+            });
+          }
+        }
+        for (const diff of collectDiffBlocks(contentBlocks)) {
+          this.handlers?.onFileMutationHint?.({
+            path: diff.path,
+            phase: 'diff',
+            kind: toolKind || toolName,
+            oldText: diff.oldText,
+            newText: diff.newText,
+          });
+        }
 
         let status: StepStatus = 'running';
         if (terminal) {
@@ -1497,6 +1544,15 @@ export class AcpTransport {
         }
         if (terminal) {
           this.terminals?.markStatus(callId, status, status === 'error' ? 1 : 0);
+          if (mutating) {
+            for (const p of filePaths) {
+              this.handlers?.onFileMutationHint?.({
+                path: p,
+                phase: 'done',
+                kind: toolKind || toolName,
+              });
+            }
+          }
         }
 
         this.seenToolCalls.add(callId);
@@ -1570,6 +1626,8 @@ export class AcpTransport {
       this.handlers?.onUsage?.({
         contextPct: info.contextPct,
         cost: info.cost,
+        contextUsed: info.used,
+        contextSize: info.size,
       });
     }
   }
@@ -1757,24 +1815,86 @@ function extractCommand(rawInput: unknown): string | undefined {
 }
 
 function extractFilePath(rawInput: unknown, locations: unknown): string | undefined {
+  return collectToolFilePaths(rawInput, locations, undefined)[0];
+}
+
+function collectToolFilePaths(
+  rawInput: unknown,
+  locations: unknown,
+  content: unknown,
+): string[] {
+  const out: string[] = [];
+  const push = (p: unknown) => {
+    if (typeof p === 'string' && p.trim()) {
+      const t = p.trim();
+      if (!out.includes(t)) out.push(t);
+    }
+  };
   if (Array.isArray(locations)) {
     for (const loc of locations) {
       if (loc && typeof loc === 'object') {
-        const p = (loc as { path?: string }).path;
-        if (typeof p === 'string' && p.length > 0) {
-          return p;
-        }
+        push((loc as { path?: string }).path);
       }
     }
   }
   if (rawInput && typeof rawInput === 'object') {
     const obj = rawInput as Record<string, unknown>;
-    for (const key of ['path', 'filePath', 'file', 'filename', 'target']) {
-      const v = obj[key];
-      if (typeof v === 'string' && v.length > 0) {
-        return v;
+    for (const key of [
+      'path',
+      'filePath',
+      'file_path',
+      'file',
+      'filename',
+      'target',
+      'target_path',
+      'destination',
+    ]) {
+      push(obj[key]);
+    }
+    if (Array.isArray(obj.files)) {
+      for (const f of obj.files) {
+        if (typeof f === 'string') push(f);
+        else if (f && typeof f === 'object') {
+          push((f as { path?: string }).path);
+        }
       }
     }
   }
-  return undefined;
+  for (const diff of collectDiffBlocks(content)) {
+    push(diff.path);
+  }
+  return out;
+}
+
+function collectDiffBlocks(
+  content: unknown,
+): Array<{ path: string; oldText: string | null; newText: string | null }> {
+  const out: Array<{ path: string; oldText: string | null; newText: string | null }> = [];
+  if (!Array.isArray(content)) return out;
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue;
+    const b = block as Record<string, unknown>;
+    if (String(b.type ?? '') !== 'diff') continue;
+    const p = typeof b.path === 'string' ? b.path.trim() : '';
+    if (!p) continue;
+    out.push({
+      path: p,
+      oldText: b.oldText == null ? null : String(b.oldText),
+      newText: b.newText == null ? null : String(b.newText),
+    });
+  }
+  return out;
+}
+
+function isMutatingFileTool(
+  kind: string,
+  toolName: string,
+  title: string,
+  stepKind?: string,
+): boolean {
+  const blob = `${kind} ${toolName} ${title} ${stepKind || ''}`.toLowerCase();
+  if (/\b(edit|write|delete|remove|str-replace|str_replace|save-file|save_file)\b/.test(blob)) {
+    return true;
+  }
+  return kind.trim().toLowerCase() === 'edit' || stepKind === 'edit';
 }

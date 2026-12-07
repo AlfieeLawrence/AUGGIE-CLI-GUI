@@ -143,7 +143,9 @@ const state = {
   thinkingEffort: 'medium' as ThinkingEffort,
   permissionPreset: 'assisted' as PermissionPreset,
   contextPct: undefined as number | undefined,
+  contextLabel: undefined as string | undefined,
   cost: undefined as string | undefined,
+  cliVersion: undefined as string | undefined,
   freshContext: false,
   /** Live steps for the in-flight turn only (keyed by callId). */
   liveSteps: new Map<string, StepSummary>() as Map<string, StepState>,
@@ -990,20 +992,17 @@ function renderCtxPopover(): void {
   if (!state.ctxOpen) return;
   ctxPopover.innerHTML = '';
   const pctRow = el('div', 'row');
-  pctRow.append(
-    el('span', '', 'Context'),
-    el('strong', '', state.contextPct != null ? `${state.contextPct}%` : '—'),
-  );
+  const contextText =
+    state.contextLabel ||
+    (state.contextPct != null ? `${state.contextPct}%` : '—');
+  pctRow.append(el('span', '', 'Context'), el('strong', '', contextText));
   const costRow = el('div', 'row');
   costRow.append(el('span', '', 'Cost'), el('strong', '', state.cost || '—'));
   ctxPopover.append(pctRow, costRow);
   if (state.contextPct == null && !state.cost) {
+    const ver = state.cliVersion ? ` ${state.cliVersion}` : ' 1.2.3';
     ctxPopover.appendChild(
-      el(
-        'div',
-        'ctx-note',
-        'Not reported by Auggie CLI 1.2.3 over ACP',
-      ),
+      el('div', 'ctx-note', `Not reported by Auggie CLI${ver} over ACP`),
     );
   }
   const compact = el('button', 'primary-btn', 'Compact') as HTMLButtonElement;
@@ -1294,11 +1293,15 @@ function renderReview(): void {
   const body = el('div', 'review-body');
   for (const file of state.review) {
     const row = el('div', 'review-row');
-    const pathBtn = el('span', 'path', basename(file.path));
-    pathBtn.title = file.path;
+    const label = file.displayPath || basename(file.path);
+    const pathBtn = el('span', 'path', label);
+    pathBtn.title = file.absPath || file.path;
     pathBtn.addEventListener('click', () =>
       post({ type: 'review:action', op: 'diff', paths: [file.path] }),
     );
+    if (file.external) {
+      pathBtn.appendChild(el('span', 'suggest-badge', 'External'));
+    }
     const stats = el('span', 'stats');
     stats.innerHTML = `<span class="add">+${file.additions ?? 0}</span> <span class="del">−${file.deletions ?? 0}</span>`;
     const rowActions = el('div', 'row-actions');
@@ -2432,7 +2435,9 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       if (msg.routeReason != null) state.streamRouteReason = msg.routeReason;
       if (msg.routeProfile != null) state.streamRouteProfile = msg.routeProfile;
       state.contextPct = msg.contextPct;
+      state.contextLabel = msg.contextLabel;
       state.cost = msg.cost;
+      if (msg.cliVersion != null) state.cliVersion = msg.cliVersion;
       if (msg.freshContext != null) state.freshContext = msg.freshContext;
       if (msg.activeThreadId) state.activeThreadId = msg.activeThreadId;
       if (msg.status === 'running') {

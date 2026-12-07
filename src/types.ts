@@ -63,6 +63,12 @@ export interface ReviewFile {
   status: ReviewFileStatus;
   additions?: number;
   deletions?: number;
+  /** True when the file lives outside the workspace root. */
+  external?: boolean;
+  /** Canonical absolute path (set for external rows; optional for workspace). */
+  absPath?: string;
+  /** Short display path (`~/…/file` for external). */
+  displayPath?: string;
 }
 
 export interface SessionSummary {
@@ -311,7 +317,12 @@ export type HostToWebviewMessage =
       /** Effort for the turn badge only when ACP thought_level was applied. */
       badgeEffort?: string;
       contextPct?: number;
+      contextUsed?: number;
+      contextSize?: number;
+      /** e.g. `18.4k / 1M (2%)` */
+      contextLabel?: string;
       cost?: string;
+      cliVersion?: string;
       freshContext?: boolean;
       activeThreadId?: string;
       /** Thread that owns the in-flight ACP turn (may differ from activeThreadId). */

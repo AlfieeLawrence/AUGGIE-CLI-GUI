@@ -86,6 +86,15 @@ export type SessionBootstrap =
   | { mode: 'resume'; sessionId: string }
   | { mode: 'load'; sessionId: string };
 
+export type AcpFsBridge = {
+  readTextFile: (params: {
+    path: string;
+    line?: number;
+    limit?: number;
+  }) => Promise<{ content: string }>;
+  writeTextFile: (params: { path: string; content: string }) => Promise<Record<string, never>>;
+};
+
 type RuntimeClient = {
   requestPermission?: PermissionHandler;
   sessionUpdate?: (params: unknown) => Promise<void>;
@@ -103,6 +112,8 @@ type RuntimeClient = {
   waitForTerminalExit?: (params: { terminalId: string }) => Promise<{ exitCode: number }>;
   killTerminal?: (params: { terminalId: string }) => Promise<Record<string, never>>;
   releaseTerminal?: (params: { terminalId: string }) => Promise<Record<string, never>>;
+  readTextFile?: AcpFsBridge['readTextFile'];
+  writeTextFile?: AcpFsBridge['writeTextFile'];
   [key: string]: unknown;
 };
 
@@ -141,6 +152,7 @@ type RuntimePrototype = {
 
 let handlerForNextClient: PermissionHandler | undefined;
 let terminalServiceForNextClient: TaskTerminalService | undefined;
+let fsBridgeForNextClient: AcpFsBridge | undefined;
 let pendingBootstrap: SessionBootstrap = { mode: 'new' };
 let lastConfigOptions: SessionConfigOption[] = [];
 let lastBootstrapMode: SessionBootstrap['mode'] = 'new';
@@ -189,6 +201,7 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
     const client = originalCreateClient.call(this, agent);
     const capturedHandler = handlerForNextClient;
     const terminals = terminalServiceForNextClient;
+    const fsBridge = fsBridgeForNextClient;
     if (capturedHandler) {
       // Assisted/Strict/Autopilot come from getActivePermissionMode() (per open tab).
       // Path-gated file ops / MCP ask-user are enforced in AcpTransport → shouldAutoAllowPermission.
@@ -200,6 +213,10 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
       client.waitForTerminalExit = async (params) => terminals.waitAcpTerminal(params.terminalId);
       client.killTerminal = async (params) => terminals.killAcpTerminal(params.terminalId);
       client.releaseTerminal = async (params) => terminals.releaseAcpTerminal(params.terminalId);
+    }
+    if (fsBridge) {
+      client.readTextFile = (params) => fsBridge.readTextFile(params);
+      client.writeTextFile = async (params) => fsBridge.writeTextFile(params);
     }
     return client;
   };
@@ -218,12 +235,13 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
           ? { ...(base.clientCapabilities as Record<string, unknown>) }
           : {};
       caps.terminal = true;
+      caps.fs = { readTextFile: true, writeTextFile: true };
       const next = {
         ...base,
         protocolVersion: base.protocolVersion ?? PROTOCOL_VERSION,
         clientInfo: {
           name: 'auggie-local-chat',
-          version: '2.3.9',
+          version: '2.3.10',
         },
         clientCapabilities: caps,
       };
@@ -412,17 +430,20 @@ export async function createAuggieWithPermissionHandler(
   handler: PermissionHandler,
   terminalService?: TaskTerminalService,
   bootstrap: SessionBootstrap = { mode: 'new' },
+  fsBridge?: AcpFsBridge,
 ): Promise<Auggie> {
   const { Auggie: AuggieClass } = await import('@augmentcode/auggie-sdk');
   installBridge(AuggieClass);
   handlerForNextClient = handler;
   terminalServiceForNextClient = terminalService;
+  fsBridgeForNextClient = fsBridge;
   setPendingSessionBootstrap(bootstrap);
   try {
     return await AuggieClass.create(options);
   } finally {
     handlerForNextClient = undefined;
     terminalServiceForNextClient = undefined;
+    fsBridgeForNextClient = undefined;
     pendingBootstrap = { mode: 'new' };
   }
 }

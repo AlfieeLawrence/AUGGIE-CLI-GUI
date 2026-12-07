@@ -43,11 +43,14 @@ export class ReviewTracker {
         continue;
       }
       const { additions, deletions } = lineDiffStats(change.before, change.after);
+      const external = isAbsKey(change.path);
       files.push({
         path: change.path,
         status: change.status,
         additions,
         deletions,
+        external,
+        absPath: external ? change.path : undefined,
       });
     }
     return files.sort((a, b) => a.path.localeCompare(b.path));
@@ -249,7 +252,7 @@ export class ReviewTracker {
       if (!change) {
         continue;
       }
-      const abs = this.joinPath(this.workspaceRoot, key);
+      const abs = this.absPathForKey(key);
       try {
         if (change.status === 'added' || (change.createdThisTurn && change.before == null)) {
           if (this.fs.exists(abs)) {
@@ -269,9 +272,27 @@ export class ReviewTracker {
       this.changes.delete(key);
     }
   }
+
+  /** Absolute disk path for a tracker key (workspace-relative or absolute/external). */
+  absPathForKey(key: string): string {
+    const k = normalizeRel(key);
+    if (isAbsKey(k) || isAbsKey(key)) {
+      return path.resolve(key);
+    }
+    return this.joinPath(this.workspaceRoot, k);
+  }
+}
+
+function isAbsKey(p: string): boolean {
+  const n = p.trim();
+  return path.isAbsolute(n) || /^[A-Za-z]:[\\/]/.test(n) || n.startsWith('/');
 }
 
 export function normalizeRel(p: string): string {
+  // Preserve absolute keys (external files) — only normalize separators.
+  if (isAbsKey(p)) {
+    return path.resolve(p);
+  }
   return p.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/\/+$/, '');
 }
 
