@@ -5,12 +5,15 @@ import * as path from 'path';
 import test from 'node:test';
 import {
   BUILTIN_SLASH_ACTIONS,
+  LOCAL_SLASH_ACTIONS,
   clearSlashCommandCaches,
   discoverSlashCommands,
   filterSlashCommands,
+  isLocalSlashAction,
   mergeSlashCommands,
   parseAuggieCommandList,
   parseFrontmatter,
+  parseLeadingSlashCommand,
   scanCommandMarkdownDirs,
   scanSkills,
   setAcpAvailableCommands,
@@ -26,13 +29,35 @@ test('built-in ACTIONS include fork/terminal/export', () => {
 
 test('mergeSlashCommands dedupes by name preferring earlier sources', () => {
   const merged = mergeSlashCommands([
-    [{ id: 'a', name: 'review', description: 'gui', group: 'actions' }],
-    [{ id: 'b', name: 'review', description: 'cli', group: 'commands' }],
-    [{ id: 'c', name: 'skill:sql', description: 'skill', group: 'commands' }],
+    [{ id: 'a', name: 'review', description: 'gui', group: 'actions', creditTag: 'llm' }],
+    [{ id: 'b', name: 'review', description: 'cli', group: 'commands', creditTag: 'llm' }],
+    [{ id: 'c', name: 'skill:sql', description: 'skill', group: 'commands', creditTag: 'llm' }],
   ]);
   assert.equal(merged.length, 2);
   assert.equal(merged[0]?.description, 'gui');
   assert.equal(merged[1]?.name, 'skill:sql');
+});
+
+test('local slash actions are tagged Local and never LLM', () => {
+  for (const name of LOCAL_SLASH_ACTIONS) {
+    assert.equal(isLocalSlashAction(name), true);
+    const builtin = BUILTIN_SLASH_ACTIONS.find((c) => c.name === name);
+    assert.equal(builtin?.creditTag, 'local');
+  }
+  assert.equal(isLocalSlashAction('compact'), false);
+  assert.equal(BUILTIN_SLASH_ACTIONS.find((c) => c.name === 'compact')?.creditTag, 'llm');
+});
+
+test('parseLeadingSlashCommand extracts local actions for host interception', () => {
+  assert.deepEqual(parseLeadingSlashCommand('/new'), { name: 'new', rest: '' });
+  assert.deepEqual(parseLeadingSlashCommand('/terminal'), { name: 'terminal', rest: '' });
+  assert.deepEqual(parseLeadingSlashCommand('/fork extra'), { name: 'fork', rest: 'extra' });
+  assert.equal(parseLeadingSlashCommand('hello'), undefined);
+  // Host must intercept these before ACP:
+  for (const raw of ['/new', '/clear', '/terminal', '/export', '/fork']) {
+    const parsed = parseLeadingSlashCommand(raw)!;
+    assert.equal(isLocalSlashAction(parsed.name), true);
+  }
 });
 
 test('filterSlashCommands fuzzy-matches name and description', () => {

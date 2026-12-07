@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import test, { beforeEach } from 'node:test';
 import {
   clearSessionTelemetryCaches,
+  findSessionJsonlPath,
   formatContextLabel,
   formatTokenCount,
+  getCachedContextWindow,
+  normalizeModelId,
   parseJsonlSessionUsage,
   parseSessionStatsText,
   resolveSessionTelemetry,
@@ -12,6 +15,7 @@ import {
 } from './sessionTelemetry';
 import { parseAcpUsageFields } from './usageParse';
 import { canonicalizeFsPath } from './pathCanonical';
+import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
@@ -58,6 +62,83 @@ test('jsonl usage uses last assistant turn only; compaction resets; cost sums', 
   assert.equal(parsed.contextPct, 0.2);
   assert.equal(parsed.costSum, 0.05);
   assert.ok(parsed.cost?.startsWith('$'));
+});
+
+test('jsonl occupancy matches TUI 1.8% · 1.0M with snake_case usage keys', () => {
+  // TUI: ↑5.8k(R83k W86k) ↓3.0k 1.8%/1.0M — fill uses latest turn occupancy (~18k), not cumulative.
+  const used =
+    tokensFromUsage({
+      input_tokens: 5_800,
+      output_tokens: 3_000,
+      cache_read_input_tokens: 8_300,
+      cache_creation_input_tokens: 900,
+    }) ?? 0;
+  assert.equal(used, 18_000);
+  seedModelContextWindows([
+    { id: 'augment/claude-haiku-5-5', name: 'Claude Haiku 5.5', contextWindow: 1_000_000 },
+  ]);
+  assert.equal(normalizeModelId('augment/claude-haiku-5-5'), 'claude-haiku-5-5');
+  assert.equal(getCachedContextWindow('claude-haiku-5-5'), 1_000_000);
+  assert.equal(getCachedContextWindow('augment/claude-haiku-5-5'), 1_000_000);
+
+  const jsonl = [
+    JSON.stringify({
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model: 'augment/claude-haiku-5-5',
+        usage: {
+          input_tokens: 5_800,
+          output_tokens: 3_000,
+          cache_read_input_tokens: 8_300,
+          cache_creation_input_tokens: 900,
+          cost: { total: 0.01 },
+        },
+      },
+    }),
+  ].join('\n');
+  const parsed = parseJsonlSessionUsage(jsonl, {
+    contextWindow: getCachedContextWindow('claude-haiku-5-5'),
+  });
+  assert.equal(parsed.used, 18_000);
+  assert.equal(parsed.size, 1_000_000);
+  assert.equal(parsed.contextPct, 1.8);
+  assert.equal(formatContextLabel(parsed.used, parsed.size, parsed.contextPct), '18k / 1M (1.8%)');
+});
+
+test('findSessionJsonlPath matches nested filename or first-line session header', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auggie-telem-'));
+  const prev = process.env.AUGMENT_CACHE_DIR;
+  process.env.AUGMENT_CACHE_DIR = root;
+  try {
+    clearSessionTelemetryCaches();
+    const nest = path.join(root, 'sessions', 'pi', 'deep');
+    fs.mkdirSync(nest, { recursive: true });
+    const uuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const byName = path.join(nest, `chat-${uuid}.jsonl`);
+    fs.writeFileSync(byName, `${JSON.stringify({ type: 'session', id: uuid })}\n`);
+    assert.equal(findSessionJsonlPath(uuid, { homeDir: os.homedir() }), byName);
+
+    clearSessionTelemetryCaches();
+    const byHeader = path.join(nest, 'opaque-name.jsonl');
+    const headerId = 'ffffffff-1111-2222-3333-444444444444';
+    fs.writeFileSync(
+      byHeader,
+      `${JSON.stringify({ type: 'session', sessionId: headerId })}\n${JSON.stringify({
+        type: 'message',
+        message: { role: 'assistant', usage: { totalTokens: 10 } },
+      })}\n`,
+    );
+    // Touch mtime so header scan prefers this file.
+    const now = Date.now() / 1000;
+    fs.utimesSync(byHeader, now, now);
+    assert.equal(findSessionJsonlPath(headerId, { homeDir: os.homedir() }), byHeader);
+  } finally {
+    if (prev === undefined) delete process.env.AUGMENT_CACHE_DIR;
+    else process.env.AUGMENT_CACHE_DIR = prev;
+    fs.rmSync(root, { recursive: true, force: true });
+    clearSessionTelemetryCaches();
+  }
 });
 
 test('auggie session stats text + model windows + ACP precedence', async () => {

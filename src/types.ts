@@ -28,6 +28,8 @@ export interface SlashCommandView {
   action?: 'new' | 'clear' | 'compact' | 'fork' | 'terminal' | 'export';
   takesArgs?: boolean;
   argumentHint?: string;
+  /** `local` = 0 credits (GUI-only); `llm` = may use credits via ACP. */
+  creditTag: 'local' | 'llm';
 }
 
 export type ThreadOp = 'rename' | 'delete' | 'open' | 'closeTab';
@@ -267,6 +269,13 @@ export type WebviewToHostMessage =
   | {
       /** Open active session in integrated terminal (TUI handoff). */
       type: 'terminal:handoff';
+      /** Currently visible webview tab — never trust a stale host global. */
+      activeTabId?: string;
+    }
+  | {
+      /** Immediate tab-focus sync (before resume finishes). */
+      type: 'tab:focus';
+      threadId: string;
     }
   | {
       /** Reload session transcript after Terminal handoff. */

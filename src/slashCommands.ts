@@ -5,6 +5,8 @@ import { runAuggie } from './cli';
 
 export type SlashGroup = 'actions' | 'commands';
 
+export type SlashCreditTag = 'local' | 'llm';
+
 export type SlashCommand = {
   id: string;
   /** Display name without leading slash, e.g. `fork` or `skill:sql-audit`. */
@@ -23,7 +25,36 @@ export type SlashCommand = {
   takesArgs?: boolean;
   argumentHint?: string;
   source?: 'builtin' | 'acp' | 'augment-cmd' | 'claude-cmd' | 'auggie-cli' | 'skill';
+  /** Credit transparency for the slash popover. */
+  creditTag: SlashCreditTag;
 };
+
+/** Local GUI actions — never forwarded to ACP `session/prompt` (0 credits). */
+export const LOCAL_SLASH_ACTIONS = new Set([
+  'new',
+  'clear',
+  'fork',
+  'terminal',
+  'export',
+]);
+
+export function isLocalSlashAction(name: string | undefined): boolean {
+  const n = String(name || '')
+    .trim()
+    .replace(/^\//, '')
+    .toLowerCase();
+  return LOCAL_SLASH_ACTIONS.has(n);
+}
+
+/** Parse a composer draft that is exactly `/cmd` or `/cmd …`. */
+export function parseLeadingSlashCommand(text: string): {
+  name: string;
+  rest: string;
+} | undefined {
+  const m = text.trim().match(/^\/([A-Za-z0-9_.:-]+)(?:\s+([\s\S]*))?$/);
+  if (!m) return undefined;
+  return { name: m[1]!, rest: (m[2] || '').trim() };
+}
 
 export const BUILTIN_SLASH_ACTIONS: SlashCommand[] = [
   {
@@ -33,6 +64,7 @@ export const BUILTIN_SLASH_ACTIONS: SlashCommand[] = [
     group: 'actions',
     action: 'new',
     source: 'builtin',
+    creditTag: 'local',
   },
   {
     id: 'action:clear',
@@ -41,6 +73,7 @@ export const BUILTIN_SLASH_ACTIONS: SlashCommand[] = [
     group: 'actions',
     action: 'clear',
     source: 'builtin',
+    creditTag: 'local',
   },
   {
     id: 'action:compact',
@@ -49,6 +82,7 @@ export const BUILTIN_SLASH_ACTIONS: SlashCommand[] = [
     group: 'actions',
     action: 'compact',
     source: 'builtin',
+    creditTag: 'llm',
   },
   {
     id: 'action:fork',
@@ -57,6 +91,7 @@ export const BUILTIN_SLASH_ACTIONS: SlashCommand[] = [
     group: 'actions',
     action: 'fork',
     source: 'builtin',
+    creditTag: 'local',
   },
   {
     id: 'action:terminal',
@@ -65,6 +100,7 @@ export const BUILTIN_SLASH_ACTIONS: SlashCommand[] = [
     group: 'actions',
     action: 'terminal',
     source: 'builtin',
+    creditTag: 'local',
   },
   {
     id: 'action:export',
@@ -73,6 +109,7 @@ export const BUILTIN_SLASH_ACTIONS: SlashCommand[] = [
     group: 'actions',
     action: 'export',
     source: 'builtin',
+    creditTag: 'local',
   },
 ];
 
@@ -97,6 +134,7 @@ export function setAcpAvailableCommands(
       takesArgs: Boolean(e.input?.hint),
       argumentHint: e.input?.hint || undefined,
       source: 'acp',
+      creditTag: 'llm',
     });
   }
   acpCommands = next;
@@ -265,6 +303,7 @@ function walkMarkdownCommands(
       takesArgs: Boolean(argumentHint),
       argumentHint,
       source,
+      creditTag: 'llm',
     });
   }
 }
@@ -305,6 +344,7 @@ export function scanSkills(
         description,
         group: 'commands',
         source: 'skill',
+        creditTag: 'llm',
       });
     }
   }
@@ -337,6 +377,7 @@ export function parseAuggieCommandList(stdout: string): SlashCommand[] {
           takesArgs: Boolean(r.argumentHint || r['argument-hint']),
           argumentHint: String(r.argumentHint ?? r['argument-hint'] ?? '') || undefined,
           source: 'auggie-cli',
+          creditTag: 'llm',
         });
       }
       return out;
@@ -354,6 +395,7 @@ export function parseAuggieCommandList(stdout: string): SlashCommand[] {
       description: m[2].trim() || 'Auggie command',
       group: 'commands',
       source: 'auggie-cli',
+      creditTag: 'llm',
     });
   }
   return out;

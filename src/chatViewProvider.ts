@@ -91,6 +91,8 @@ import {
 } from './sessionTelemetry';
 import {
   discoverSlashCommands,
+  isLocalSlashAction,
+  parseLeadingSlashCommand,
   setAcpAvailableCommands,
   type SlashCommand,
 } from './slashCommands';
@@ -100,7 +102,7 @@ import {
   FORK_BUSY_MESSAGE,
   TERMINAL_BUSY_MESSAGE,
   buildTerminalHandoffCommand,
-  resolveSessionPathForHandoff,
+  resolveTabSessionForHandoff,
 } from './terminalHandoff';
 import {
   createDraftThread,
@@ -1083,16 +1085,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           }
           break;
         case 'terminal:handoff':
-          await this.handleTerminalHandoff();
+          await this.handleTerminalHandoff(msg.activeTabId);
           break;
         case 'terminal:refresh':
           await this.refreshAfterTerminalHandoff(this.activeThreadId);
+          break;
+        case 'tab:focus':
+          this.syncActiveTabId(msg.threadId);
+          void this.refreshStats().then(() =>
+            this.postTurnState(this.transport.isTurning ? 'running' : 'idle'),
+          );
           break;
         case 'slash:list':
           await this.pushSlashCommands();
           break;
         case 'slash:action':
-          await this.handleSlashAction(msg.action);
+          await this.handleSlashAction(msg.action, msg.action === 'terminal' ? this.activeThreadId : undefined);
           break;
         case 'config:set':
           await this.handleConfigSet(msg);
@@ -1108,6 +1116,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async handleSend(msg: Extract<WebviewToHostMessage, { type: 'turn:send' }>): Promise<void> {
+    // Credit safety: local GUI slash actions never reach ACP session/prompt.
+    const leading = parseLeadingSlashCommand(msg.text || '');
+    if (leading && isLocalSlashAction(leading.name)) {
+      const action = leading.name as 'new' | 'clear' | 'fork' | 'terminal' | 'export';
+      await this.handleSlashAction(action, this.activeThreadId);
+      return;
+    }
+
     await this.ensureStarted();
     if (!this.ready || this.transport.isTurning || this.runningThreadId) {
       this.post({
@@ -1590,6 +1606,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private async handleSlashAction(
     action: 'new' | 'clear' | 'compact' | 'fork' | 'terminal' | 'export',
+    activeTabId?: string,
   ): Promise<void> {
     switch (action) {
       case 'new':
@@ -1602,16 +1619,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         await this.handleSession('compact');
         break;
       case 'fork':
-        await this.forkActiveSession();
+        await this.forkActiveSession(undefined, activeTabId);
         break;
       case 'terminal':
-        await this.handleTerminalHandoff();
+        await this.handleTerminalHandoff(activeTabId);
         break;
       case 'export':
-        await this.exportActiveSession();
+        await this.exportActiveSession(activeTabId);
         break;
       default:
         break;
+    }
+  }
+
+  /** Keep host activeThreadId aligned with the tab currently visible in the webview. */
+  private syncActiveTabId(threadId: string | undefined): void {
+    const id = threadId?.trim();
+    if (!id) return;
+    if (this.activeThreadId === id) return;
+    this.persistActiveReview();
+    this.activeThreadId = id;
+    this.ensureTabOpen(id);
+    const thread = this.resolveThread(id);
+    // Bind host activeSessionId to THIS tab only — never keep a stale global UUID.
+    this.activeSessionId = resumeTargetForThread(thread?.nativeSessionId);
+    const prefs = this.openTabPrefs.get(id);
+    if (prefs) {
+      this.activeModel = prefs.model || this.activeModel;
+      this.activeEffort = prefs.effort || this.activeEffort;
+      this.permissionPreset = prefs.permissionMode || this.permissionPreset;
+    }
+    if (this.review) {
+      this.review.setActiveThreadId(id);
+      this.review.importSnapshots(this.reviewByThread.get(id));
+      this.pushReviewForActiveThread();
     }
   }
 
@@ -1629,19 +1670,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
-  private async forkActiveSession(explicitSessionId?: string): Promise<void> {
+  private async forkActiveSession(
+    explicitSessionId?: string,
+    activeTabId?: string,
+  ): Promise<void> {
     if (this.transport.isTurning || this.runningThreadId) {
       this.post({ type: 'error:banner', message: FORK_BUSY_MESSAGE, recoverable: true });
       return;
     }
+    if (activeTabId) this.syncActiveTabId(activeTabId);
     await this.ensureStarted();
     const sourceThreadId = this.activeThreadId;
     const sourceThread = sourceThreadId ? this.resolveThread(sourceThreadId) : undefined;
+    // Fork source is ONLY the active tab's session — never transport's live UUID from another tab.
     const forkFrom =
-      explicitSessionId?.trim() ||
-      resumeTargetForThread(sourceThread?.nativeSessionId) ||
-      this.activeSessionId ||
-      this.transport.nativeSessionId;
+      explicitSessionId?.trim() || resumeTargetForThread(sourceThread?.nativeSessionId);
     if (!forkFrom) {
       throw new Error('Nothing to fork yet — send a message first.');
     }
@@ -1769,7 +1812,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async exportActiveSession(): Promise<void> {
+  private async exportActiveSession(activeTabId?: string): Promise<void> {
+    if (activeTabId) this.syncActiveTabId(activeTabId);
     await this.ensureStarted();
     const thread = this.activeThreadId ? this.resolveThread(this.activeThreadId) : undefined;
     const target = await vscode.window.showSaveDialog({
@@ -1786,10 +1830,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const outPath = target.fsPath;
     const cfg = vscode.workspace.getConfiguration('auggieChat');
     const auggiePath = cfg.get<string>('auggiePath') || 'auggie';
-    const sessionRef =
-      resumeTargetForThread(thread?.nativeSessionId) ||
-      this.activeSessionId ||
-      this.transport.nativeSessionId;
+    const sessionRef = resumeTargetForThread(thread?.nativeSessionId);
     const args = sessionRef
       ? ['--export', outPath, '--session', sessionRef]
       : ['--export', outPath];
@@ -1810,36 +1851,50 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async handleTerminalHandoff(): Promise<void> {
+  private async handleTerminalHandoff(activeTabId?: string): Promise<void> {
     if (this.transport.isTurning || this.runningThreadId) {
       this.post({ type: 'error:banner', message: TERMINAL_BUSY_MESSAGE, recoverable: true });
       return;
     }
+    if (activeTabId) this.syncActiveTabId(activeTabId);
     const root = this.workspaceRoot();
     if (!root) {
       throw new Error('Open a workspace folder before handing off to Terminal.');
     }
-    const threadId = this.activeThreadId;
-    const thread = threadId ? this.resolveThread(threadId) : undefined;
-    const sessionPath = resolveSessionPathForHandoff(
-      resumeTargetForThread(thread?.nativeSessionId) || this.activeSessionId,
-    );
+    const threadId = activeTabId?.trim() || this.activeThreadId;
+    if (!threadId) {
+      throw new Error('No active chat tab.');
+    }
+    this.syncActiveTabId(threadId);
+    const thread = this.resolveThread(threadId);
+    // Strictly this tab's session — never transport.nativeSessionId / stale activeSessionId.
+    const sessionPath = resolveTabSessionForHandoff({
+      tabId: threadId,
+      title: thread?.title,
+      sessionId: resumeTargetForThread(thread?.nativeSessionId),
+      sessionFilePath: undefined,
+    });
     const cfg = vscode.workspace.getConfiguration('auggieChat');
     const auggiePath = cfg.get<string>('auggiePath') || 'auggie';
+    const prefs = this.openTabPrefs.get(threadId);
     const plan = buildTerminalHandoffCommand({
       auggiePath,
       sessionPath,
       tabTitle: thread?.title || 'Chat',
       cwd: root,
-      permissionPreset: this.permissionPreset,
+      permissionPreset: prefs?.permissionMode || this.permissionPreset,
+    });
+    acpLog.info('terminal.handoff', {
+      activeTabId: threadId,
+      sessionId: thread?.nativeSessionId,
+      sessionPath: sessionPath || null,
+      fresh: !sessionPath,
     });
     const terminal = vscode.window.createTerminal({
       name: plan.name,
       cwd: plan.cwd,
     });
-    if (threadId) {
-      this.handoffTerminals.set(terminal, { threadId, sessionPath });
-    }
+    this.handoffTerminals.set(terminal, { threadId, sessionPath });
     terminal.show(true);
     terminal.sendText(plan.commandLine, true);
     this.post({
@@ -3466,18 +3521,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           }
         : undefined;
 
+    const activeTabId = this.activeThreadId;
+    const activeThread = activeTabId ? this.resolveThread(activeTabId) : undefined;
+    // Telemetry always targets the visible tab's session — never a stale transport UUID.
+    const tabSessionId = resumeTargetForThread(activeThread?.nativeSessionId);
     const telem = await resolveSessionTelemetry({
       acp,
-      sessionId: this.transport.nativeSessionId ?? this.activeSessionId,
+      sessionId: tabSessionId,
       modelId: this.lastResolvedModelId || this.activeModel,
       auggiePath,
       cwd: this.workspaceRoot(),
     });
 
     if (telem.contextPct != null) this.contextPct = telem.contextPct;
+    else if (telem.source !== 'acp') this.contextPct = undefined;
     if (telem.contextUsed != null) this.contextUsed = telem.contextUsed;
+    else if (telem.source !== 'acp') this.contextUsed = undefined;
     if (telem.contextSize != null) this.contextSize = telem.contextSize;
+    else if (telem.source !== 'acp') this.contextSize = undefined;
     if (telem.cost) this.cost = telem.cost;
+    else if (telem.source !== 'acp') this.cost = undefined;
     this.contextLabel = formatContextLabel(
       this.contextUsed,
       this.contextSize,
@@ -3485,12 +3548,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     );
 
     acpLog.info('telemetry.session_usage', {
-      source: telem.source,
-      contextPct: this.contextPct,
-      contextUsed: this.contextUsed,
-      contextSize: this.contextSize,
+      activeTabId,
+      sessionId: tabSessionId,
+      jsonlPathFound: telem.jsonlPathFound,
+      modelFromJsonl: telem.modelId,
+      resolvedContextWindow: this.contextSize,
+      used: this.contextUsed,
+      pct: this.contextPct,
       cost: this.cost,
-      modelId: telem.modelId,
+      failureReason: telem.failureReason,
+      source: telem.source,
       cliVersion: getLastAgentVersion(),
     });
   }
@@ -3681,5 +3748,6 @@ function toSlashCommandView(cmd: SlashCommand): SlashCommandView {
     action: cmd.action,
     takesArgs: cmd.takesArgs,
     argumentHint: cmd.argumentHint,
+    creditTag: cmd.creditTag,
   };
 }

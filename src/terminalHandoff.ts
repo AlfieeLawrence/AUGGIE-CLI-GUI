@@ -12,20 +12,50 @@ export type TerminalHandoffPlan = {
   commandLine: string;
 };
 
-/** Prefer an on-disk `.jsonl` path; fall back to UUID / undefined for `--resume`. */
-export function resolveSessionPathForHandoff(
-  nativeSessionId: string | undefined,
+export type TabSessionRef = {
+  tabId: string;
+  title?: string;
+  /** Native Auggie UUID or on-disk session path owned by this tab only. */
+  sessionId?: string;
+  sessionFilePath?: string;
+};
+
+/**
+ * Resolve the session reference for Terminal handoff STRICTLY from the active tab.
+ * Never accepts a global/transport fallback — empty tabs return undefined (fresh auggie).
+ */
+export function resolveTabSessionForHandoff(
+  tab: TabSessionRef | undefined,
   options?: { homeDir?: string },
 ): string | undefined {
-  const id = nativeSessionId?.trim();
+  if (!tab?.tabId) return undefined;
+  const file = tab.sessionFilePath?.trim();
+  if (file && fs.existsSync(file)) {
+    return file;
+  }
+  const id = tab.sessionId?.trim();
   if (!id) return undefined;
   if (isSessionFilePath(id) && fs.existsSync(id)) {
     return id;
   }
-  if (isSessionUuid(id) || id.length >= 8) {
-    return findSessionJsonlPath(id, { homeDir: options?.homeDir }) || id;
-  }
-  return findSessionJsonlPath(id, { homeDir: options?.homeDir });
+  // Prefer on-disk jsonl for this tab's UUID; otherwise pass the UUID itself.
+  const jsonl = findSessionJsonlPath(id, { homeDir: options?.homeDir });
+  if (jsonl) return jsonl;
+  if (isSessionUuid(id) || id.length >= 8) return id;
+  return undefined;
+}
+
+/** @deprecated Prefer resolveTabSessionForHandoff — kept for older call sites. */
+export function resolveSessionPathForHandoff(
+  nativeSessionId: string | undefined,
+  options?: { homeDir?: string },
+): string | undefined {
+  return resolveTabSessionForHandoff(
+    nativeSessionId
+      ? { tabId: 'legacy', sessionId: nativeSessionId }
+      : undefined,
+    options,
+  );
 }
 
 /** Escape a single argument for the user's default shell (POSIX-ish + Windows-safe quotes). */
@@ -39,8 +69,10 @@ export function shellEscape(arg: string): string {
 }
 
 /**
- * Build the exact `auggie --session <path>` (or `--resume`) handoff command
- * with current permission flags.
+ * Build the Terminal handoff command for one tab.
+ * - With a session path/id → `auggie --session <ref> …`
+ * - Empty/new tab → plain `auggie …` (NO `--session`, NO `--resume`) so we never
+ *   reopen another tab's UUID.
  */
 export function buildTerminalHandoffCommand(options: {
   auggiePath?: string;
@@ -54,9 +86,8 @@ export function buildTerminalHandoffCommand(options: {
   const args: string[] = [bin];
   if (options.sessionPath?.trim()) {
     args.push('--session', options.sessionPath.trim());
-  } else {
-    args.push('--resume');
   }
+  // Intentionally no --resume fallback — that reused the wrong workspace session.
   for (const flag of permissionCliArgs(options.permissionPreset)) {
     args.push(flag);
   }

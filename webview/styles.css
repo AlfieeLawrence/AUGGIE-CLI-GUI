@@ -1,28 +1,29 @@
 :root {
   --gap: 8px;
-  --radius: 10px;
-  --radius-lg: 12px;
-  --radius-sm: 6px;
-  --surface-canvas: var(--vscode-sideBar-background, #1e1e1e);
-  --surface-elevated: color-mix(in srgb, var(--vscode-editor-background, #252526) 88%, var(--vscode-foreground) 4%);
-  --surface-code: var(--vscode-textCodeBlock-background, color-mix(in srgb, var(--vscode-editor-background) 92%, #000 8%));
-  --surface-hover: color-mix(in srgb, var(--vscode-foreground) 7%, transparent);
-  --border-subtle: color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+  --radius: 6px;
+  --radius-lg: 6px;
+  --radius-sm: 4px;
+  --surface-canvas: var(--vscode-sideBar-background, #181818);
+  --surface-elevated: var(--vscode-input-background, #1f1f1f);
+  --surface-code: var(--vscode-textCodeBlock-background, #1f1f1f);
+  --surface-hover: color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+  --border-subtle: var(--vscode-panel-border, #2b2b2b);
   --border: var(--border-subtle);
+  --focus-border: var(--vscode-focusBorder, #0078d4);
   --soft: color-mix(in srgb, var(--vscode-foreground) 4%, transparent);
   --soft-2: var(--surface-hover);
-  --text-primary: color-mix(in srgb, var(--vscode-foreground) 92%, #f5f2eb 8%);
+  --text-primary: var(--vscode-foreground);
   --text-secondary: var(--vscode-descriptionForeground, color-mix(in srgb, var(--vscode-foreground) 62%, transparent));
-  --text-muted: color-mix(in srgb, var(--vscode-descriptionForeground, var(--vscode-foreground)) 72%, transparent);
-  --ok: color-mix(in srgb, var(--vscode-testing-iconPassed, #3fb950) 82%, #9ae6b4 18%);
-  --danger: color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 78%, #feb2b2 22%);
-  --accent-primary: var(--vscode-button-background, #3b82c4);
+  --text-muted: color-mix(in srgb, var(--vscode-descriptionForeground, var(--vscode-foreground)) 75%, transparent);
+  --ok: var(--vscode-testing-iconPassed, #3fb950);
+  --danger: var(--vscode-errorForeground, #f14c4c);
+  --accent-primary: var(--vscode-focusBorder, var(--vscode-button-background, #0078d4));
   --accent: var(--accent-primary);
   --accent-fg: var(--vscode-button-foreground, #fff);
   --muted: var(--text-secondary);
-  --ease-micro: 140ms ease;
-  --pad-x: 15px;
-  --turn-gap: 18px;
+  --ease-micro: 120ms ease;
+  --pad-x: 12px;
+  --turn-gap: 14px;
 }
 
 * { box-sizing: border-box; }
@@ -92,22 +93,33 @@ button, select, textarea, input {
 
 .icon-btn {
   position: relative;
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: 4px;
   background: transparent;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  opacity: 0.72;
+  opacity: 0.78;
   color: var(--text-secondary);
   transition: background var(--ease-micro), opacity var(--ease-micro), color var(--ease-micro);
 }
 .icon-btn:hover { background: var(--surface-hover); opacity: 1; color: var(--text-primary); }
 .icon-btn.active { background: var(--surface-hover); opacity: 1; color: var(--text-primary); }
-.icon-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.icon-btn svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.flat-icon {
+  border: none !important;
+  border-radius: 4px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  color: var(--text-secondary);
+}
+.flat-icon:hover { background: var(--surface-hover) !important; color: var(--text-primary); }
 .icon-btn .update-dot {
   position: absolute;
   top: 5px;
@@ -692,13 +704,13 @@ button, select, textarea, input {
 .msg.user {
   align-self: stretch;
   position: relative;
-  padding: 12px 14px;
+  padding: 10px 12px;
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius);
-  background: var(--surface-elevated);
+  border-radius: 6px;
+  background: transparent;
   white-space: pre-wrap;
   margin: 2px 0 var(--turn-gap);
-  box-shadow: 0 1px 0 color-mix(in srgb, #000 18%, transparent);
+  box-shadow: none;
 }
 .msg.user .msg-actions {
   position: absolute;
@@ -768,8 +780,8 @@ button, select, textarea, input {
   border: 1px solid var(--border-subtle);
   background: transparent;
   color: var(--text-secondary);
-  border-radius: 999px;
-  padding: 6px 12px;
+  border-radius: 4px;
+  padding: 5px 10px;
   font-size: 12px;
   cursor: pointer;
   transition: background var(--ease-micro), color var(--ease-micro), border-color var(--ease-micro);
@@ -1095,53 +1107,58 @@ button, select, textarea, input {
 /* ── Unified composer card ──────────────────────────────────────────────── */
 
 .composer-wrap {
-  padding: 8px var(--pad-x) 12px;
+  padding: 6px var(--pad-x) 8px;
   flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .composer-card {
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
+  border-radius: 6px;
   background: var(--surface-elevated);
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px 10px;
+  gap: 4px;
+  padding: 8px 10px 6px;
   position: relative;
-  box-shadow: 0 8px 24px color-mix(in srgb, #000 18%, transparent);
-  transition: border-color var(--ease-micro), box-shadow var(--ease-micro);
+  box-shadow: none;
+  transition: border-color var(--ease-micro);
 }
 .composer-card:focus-within {
-  border-color: color-mix(in srgb, var(--accent-primary) 45%, var(--border-subtle));
+  border-color: var(--focus-border);
 }
 
 .attach-strip {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  padding-bottom: 2px;
+  min-height: 22px;
 }
-.attach-strip.hidden { display: none; }
-.attach-pill {
+.attach-chips {
   display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 999px;
-  padding: 2px 8px;
-  font-size: 11px;
-  color: var(--text-secondary);
-  background: var(--soft);
+  flex-wrap: wrap;
+  gap: 6px;
 }
-.attach-x {
-  border: none;
+.attach-chip {
+  border: 1px dashed var(--border-subtle);
+  border-radius: 4px;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-secondary);
+  font-size: 11px;
+  padding: 2px 8px;
   cursor: pointer;
-  padding: 0 2px;
-  line-height: 1;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.attach-x:hover { color: var(--text-primary); }
+.attach-chip:hover {
+  color: var(--text-primary);
+  border-color: color-mix(in srgb, var(--focus-border) 50%, var(--border-subtle));
+}
 
 .composer-card textarea {
   width: 100%;
@@ -1165,42 +1182,51 @@ button, select, textarea, input {
   padding-top: 2px;
 }
 
+.flat-select,
 .pill-select {
-  /* Keep native appearance — custom appearance:none / nested borderless selects break Win+Mac webviews. */
-  border: 1px solid var(--border);
-  background: var(--vscode-dropdown-background, var(--soft-2));
-  color: var(--vscode-dropdown-foreground, inherit);
-  border-radius: 999px;
-  padding: 3px 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 4px;
+  padding: 2px 4px;
   font-size: 11px;
   max-width: 160px;
-  min-width: 72px;
+  min-width: 0;
   cursor: pointer;
 }
+.flat-select:hover,
+.pill-select:hover {
+  color: var(--text-primary);
+  background: var(--surface-hover);
+}
+.flat-select:disabled,
 .pill-select:disabled {
   opacity: 0.55;
   cursor: default;
 }
+.flat-select.model-select,
 .pill-select.model-select {
   max-width: 150px;
   min-width: 96px;
-  flex: 1 1 110px;
+  color: var(--text-primary);
 }
+.flat-select.effort-select.effort-auto,
+.flat-select.effort-select:disabled,
 .pill-select.effort-select.effort-auto,
 .pill-select.effort-select:disabled {
   opacity: 0.55;
   cursor: not-allowed;
   color: var(--vscode-disabledForeground, var(--muted));
 }
+.flat-select.effort-select,
 .pill-select.effort-select {
-  max-width: 92px;
-  min-width: 70px;
+  max-width: 72px;
+  min-width: 48px;
   flex: 0 0 auto;
 }
-.pill-select.perm-select {
-  max-width: 110px;
-  min-width: 84px;
-  flex: 0 0 auto;
+.flat-select.status-perm {
+  max-width: 96px;
+  padding-left: 0;
 }
 
 .model-effort {
@@ -1357,22 +1383,46 @@ button, select, textarea, input {
   flex: 0 0 auto;
 }
 
-.composer-telemetry {
-  display: inline-flex;
+.toolbar-divider,
+.status-div {
+  color: var(--text-muted);
+  opacity: 0.55;
+  font-size: 11px;
+  user-select: none;
+  padding: 0 2px;
+}
+
+.status-strip {
+  display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  padding: 0 2px 2px;
   color: var(--text-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+  border: none;
+  background: transparent;
 }
-.cost-readout.hidden { display: none; }
+.status-telemetry {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+}
+.status-telemetry:hover { color: var(--text-primary); }
+.status-telemetry.warn { color: var(--vscode-editorWarning-foreground, #cca700); }
+.status-telemetry.hot { color: var(--danger); }
 
 .pill-btn {
   border: 1px solid var(--border-subtle);
   background: transparent;
   color: var(--text-secondary);
-  border-radius: 999px;
-  padding: 3px 10px;
+  border-radius: 4px;
+  padding: 3px 8px;
   font-size: 11px;
   cursor: pointer;
   transition: background var(--ease-micro), color var(--ease-micro);
@@ -1381,23 +1431,23 @@ button, select, textarea, input {
 .pill-btn.muted { opacity: 0.75; }
 
 .send-btn {
-  width: 32px;
-  height: 32px;
+  width: 24px;
+  height: 24px;
   border: none;
-  border-radius: 50%;
-  background: var(--accent-primary);
-  color: var(--accent-fg);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 1px 2px color-mix(in srgb, #000 18%, transparent);
-  transition: transform var(--ease-micro), background var(--ease-micro), opacity var(--ease-micro);
+  box-shadow: none;
+  transition: background var(--ease-micro), color var(--ease-micro), opacity var(--ease-micro);
 }
-.send-btn:hover { transform: translateY(-0.5px); }
-.send-btn.stop { background: var(--danger); color: #fff; }
-.send-btn:disabled { opacity: 0.45; cursor: default; transform: none; }
-.send-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.send-btn:hover { background: var(--surface-hover); color: var(--text-primary); }
+.send-btn.stop { background: transparent; color: var(--danger); }
+.send-btn:disabled { opacity: 0.45; cursor: default; }
+.send-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
 #attach-btn svg {
   fill: none;
@@ -1502,12 +1552,27 @@ button, select, textarea, input {
   max-height: 280px;
   overflow: auto;
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
+  border-radius: 6px;
   background: var(--surface-elevated);
-  box-shadow: 0 12px 32px color-mix(in srgb, #000 28%, transparent);
-  padding: 8px;
+  box-shadow: 0 8px 24px color-mix(in srgb, #000 28%, transparent);
+  padding: 6px;
   z-index: 20;
 }
+.slash-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.slash-credit {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+.slash-credit.local { color: var(--text-muted); }
+.slash-credit.llm { color: var(--text-secondary); }
 .slash-menu.open { display: block; }
 .slash-section + .slash-section { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
 .slash-label {

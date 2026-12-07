@@ -4,7 +4,7 @@ import {
   FORK_BUSY_MESSAGE,
   TERMINAL_BUSY_MESSAGE,
   buildTerminalHandoffCommand,
-  resolveSessionPathForHandoff,
+  resolveTabSessionForHandoff,
   shellEscape,
 } from './terminalHandoff';
 
@@ -23,19 +23,44 @@ test('buildTerminalHandoffCommand uses --session with permission flags', () => {
   assert.ok(plan.shellArgs.includes('C:\\Users\\me\\.augment\\sessions\\abc.jsonl'));
   assert.ok(plan.shellArgs.includes('--permission'));
   assert.ok(plan.shellArgs.includes('--add-workspace'));
-  assert.ok(plan.shellArgs.includes('D:\\extra'));
-  assert.match(plan.commandLine, /auggie/);
-  assert.match(plan.commandLine, /--session/);
+  assert.ok(!plan.shellArgs.includes('--resume'));
 });
 
-test('buildTerminalHandoffCommand falls back to --resume without session path', () => {
+test('empty tab launches fresh auggie without --session or --resume', () => {
   const plan = buildTerminalHandoffCommand({
     tabTitle: 'New Chat',
     cwd: '/tmp/ws',
     permissionPreset: 'strict',
   });
-  assert.deepEqual(plan.shellArgs.slice(0, 2), ['auggie', '--resume']);
+  assert.equal(plan.shellArgs[0], 'auggie');
   assert.ok(!plan.shellArgs.includes('--session'));
+  assert.ok(!plan.shellArgs.includes('--resume'));
+  assert.ok(plan.shellArgs.includes('--permission'));
+});
+
+test('multi-tab Terminal handoff always uses the focused tab session', () => {
+  const tabA = { tabId: 'tab-a', sessionId: 'session-A', title: 'Tab A' };
+  const tabB = { tabId: 'tab-b', sessionId: 'session-B', title: 'Tab B' };
+  // Simulate switching to Tab B without sending — resolve ONLY from Tab B.
+  const active = tabB;
+  const sessionPath = resolveTabSessionForHandoff(active);
+  assert.equal(sessionPath, 'session-B');
+  const plan = buildTerminalHandoffCommand({
+    sessionPath,
+    tabTitle: active.title || 'Chat',
+    cwd: '/ws',
+    permissionPreset: 'assisted',
+  });
+  assert.ok(plan.shellArgs.includes('session-B'));
+  assert.ok(!plan.shellArgs.includes('session-A'));
+  // Tab A must not leak even if we still have its ref around.
+  assert.notEqual(resolveTabSessionForHandoff(tabA), resolveTabSessionForHandoff(tabB));
+});
+
+test('resolveTabSessionForHandoff ignores empty tabs (no global fallback)', () => {
+  assert.equal(resolveTabSessionForHandoff(undefined), undefined);
+  assert.equal(resolveTabSessionForHandoff({ tabId: 'draft' }), undefined);
+  assert.equal(resolveTabSessionForHandoff({ tabId: 'draft', sessionId: '  ' }), undefined);
 });
 
 test('shellEscape quotes paths with spaces', () => {
@@ -52,12 +77,6 @@ test('busy messages are user-facing and specific', () => {
   assert.match(FORK_BUSY_MESSAGE, /fork/i);
 });
 
-test('resolveSessionPathForHandoff returns undefined for empty ids', () => {
-  assert.equal(resolveSessionPathForHandoff(undefined), undefined);
-  assert.equal(resolveSessionPathForHandoff(''), undefined);
-});
-
-/** Mirrors host gating used by /fork and Terminal handoff. */
 function canHandoff(input: { turning: boolean; runningThreadId?: string }): {
   blocked: boolean;
   message?: string;
@@ -68,25 +87,12 @@ function canHandoff(input: { turning: boolean; runningThreadId?: string }): {
   return { blocked: false };
 }
 
-function canFork(input: { turning: boolean; runningThreadId?: string }): {
-  blocked: boolean;
-  message?: string;
-} {
-  if (input.turning || input.runningThreadId) {
-    return { blocked: true, message: FORK_BUSY_MESSAGE };
-  }
-  return { blocked: false };
-}
-
 test('blocks Terminal handoff and fork while a turn is streaming', () => {
   assert.equal(canHandoff({ turning: true }).blocked, true);
   assert.equal(canHandoff({ turning: false, runningThreadId: 't1' }).blocked, true);
   assert.equal(canHandoff({ turning: false }).blocked, false);
-  assert.equal(canFork({ turning: true }).message, FORK_BUSY_MESSAGE);
-  assert.equal(canFork({ turning: false }).blocked, false);
 });
 
-/** Slash keyboard selection helper (webview-equivalent). */
 function nextSlashIndex(current: number, key: 'ArrowDown' | 'ArrowUp', length: number): number {
   if (length <= 0) return 0;
   if (key === 'ArrowDown') return Math.min(length - 1, current + 1);

@@ -128,8 +128,9 @@ const ICONS = {
   at: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M10.2 8v1.1a1.6 1.6 0 0 0 3.1-.6A5.3 5.3 0 1 1 8 2.7"/></svg>',
   paperclip:
     '<svg viewBox="0 0 16 16"><path d="M6.2 9.8 9.5 6.5a1.8 1.8 0 0 1 2.5 2.5l-4.2 4.2a3 3 0 0 1-4.2-4.2l5-5a2.2 2.2 0 0 1 3.1 3.1L7.2 11.6"/></svg>',
-  send: '<svg viewBox="0 0 16 16"><path d="M3 8h9M8 3.5 12.5 8 8 12.5"/></svg>',
-  stop: '<svg viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1.2"/></svg>',
+  send: '<svg viewBox="0 0 16 16"><path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7"/></svg>',
+  stop: '<svg viewBox="0 0 16 16"><rect x="4.5" y="4.5" width="7" height="7"/></svg>',
+  chevron: '<svg viewBox="0 0 16 16"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>',
   copy: '<svg viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="7" height="7" rx="1"/><path d="M3.5 10.5V3.5h7"/></svg>',
   revert:
     '<svg viewBox="0 0 16 16"><path d="M4 8h7.5A2.5 2.5 0 0 0 14 5.5v0A2.5 2.5 0 0 0 11.5 3H9"/><path d="M4 8 6.5 5.5M4 8l2.5 2.5"/></svg>',
@@ -262,7 +263,7 @@ actions.append(btnTerminal, btnHistory, btnSettings);
 chromeEl.append(freshPill, actions);
 
 btnTerminal.addEventListener('click', () => {
-  post({ type: 'terminal:handoff' });
+  post({ type: 'terminal:handoff', activeTabId: state.activeThreadId });
 });
 btnHistory.addEventListener('click', () => {
   state.historyOpen = !state.historyOpen;
@@ -407,9 +408,15 @@ terminalRefreshBtn.addEventListener('click', () => post({ type: 'terminal:refres
 terminalBanner.append(terminalBannerText, terminalRefreshBtn);
 
 const composerCard = el('div', 'composer-card');
-const attachStrip = el('div', 'attach-strip hidden');
+const attachStrip = el('div', 'attach-strip');
+const attachPlusTop = iconBtn('Attach context', ICONS.plus, 'attach-plus-top');
+attachPlusTop.classList.add('flat-icon');
+attachPlusTop.addEventListener('click', () => post({ type: 'files:pick' }));
+attachStrip.appendChild(attachPlusTop);
+const attachChips = el('div', 'attach-chips');
+attachStrip.appendChild(attachChips);
 const textarea = el('textarea') as HTMLTextAreaElement;
-textarea.placeholder = 'Ask Auggie, @ to attach, / for commands...';
+textarea.placeholder = 'Ask Auggie, @ for context, / for commands';
 textarea.rows = 2;
 textarea.addEventListener('input', () => {
   autosize();
@@ -476,7 +483,7 @@ const footer = el('div', 'composer-footer');
 
 const modelEffort = el('div', 'model-effort');
 modelEffort.title = 'Model · effort';
-const modelSelect = el('select', 'pill-select model-select') as HTMLSelectElement;
+const modelSelect = el('select', 'flat-select model-select') as HTMLSelectElement;
 modelSelect.setAttribute('aria-label', 'Model');
 modelSelect.addEventListener('change', () => {
   state.manualModel = modelSelect.value;
@@ -490,7 +497,7 @@ modelSelect.addEventListener('change', () => {
       : { thinkingEffort: state.thinkingEffort }),
   });
 });
-const effortSelect = el('select', 'pill-select effort-select') as HTMLSelectElement;
+const effortSelect = el('select', 'flat-select effort-select') as HTMLSelectElement;
 effortSelect.setAttribute('aria-label', 'Thinking effort');
 effortSelect.title = 'Thinking effort';
 effortSelect.addEventListener('change', () => {
@@ -504,28 +511,14 @@ effortSelect.addEventListener('change', () => {
     thinkingEffort: state.thinkingEffort,
   });
 });
-modelEffort.append(modelSelect, effortSelect);
+const attachBtn = iconBtn('Attach files', ICONS.plus, 'attach-btn');
+attachBtn.classList.add('flat-icon');
+attachBtn.addEventListener('click', () => post({ type: 'files:pick' }));
+const toolbarDivider = el('span', 'toolbar-divider', '|');
+modelEffort.append(attachBtn, modelSelect, toolbarDivider, effortSelect);
 
-const permSelect = el('select', 'pill-select perm-select') as HTMLSelectElement;
-permSelect.setAttribute('aria-label', 'Permission preset');
-permSelect.title =
-  'Per-tab mode (instant). Assisted: auto-allows workspace file ops (incl. pathless edit); asks on bash & MCP. Strict also asks on edit & write. Autopilot auto-answers ACP asks. Hard deny rules in Augment settings always apply.';
-permSelect.innerHTML = `<option value="assisted">Assisted</option><option value="strict">Strict</option><option value="autopilot">Autopilot</option>`;
-permSelect.value = state.permissionPreset;
-permSelect.addEventListener('change', () => {
-  state.permissionPreset = permSelect.value as PermissionPreset;
-  post({ type: 'config:set', permissionPreset: state.permissionPreset });
-});
-
-const mentionBtn = iconBtn('Mention file (@)', ICONS.at, 'mention-btn');
-mentionBtn.addEventListener('click', () => {
-  const v = textarea.value;
-  textarea.value = v && !/\s$/.test(v) ? `${v} @` : `${v}@`;
-  autosize();
-  textarea.focus();
-  post({ type: 'files:search', query: '' });
-});
 const slashBtn = iconBtn('Commands (/)', ICONS.slash, 'slash-btn');
+slashBtn.classList.add('flat-icon');
 slashBtn.addEventListener('click', () => {
   textarea.value = '/';
   state.slashQuery = '';
@@ -536,36 +529,42 @@ slashBtn.addEventListener('click', () => {
   post({ type: 'slash:list' });
   renderSlashMenu();
 });
-const attachBtn = iconBtn('Attach files', ICONS.paperclip);
-attachBtn.id = 'attach-btn';
-attachBtn.addEventListener('click', () => {
-  post({ type: 'files:pick' });
-});
 
 const spacer = el('span', 'spacer');
-const telemetry = el('div', 'composer-telemetry');
-const costReadout = el('span', 'cost-readout', '');
-const ctxBtn = el('button', 'ctx-ring-btn') as HTMLButtonElement;
-ctxBtn.type = 'button';
-ctxBtn.title = 'Context usage';
-ctxBtn.addEventListener('click', (e) => {
-  e.stopPropagation();
-  state.ctxOpen = !state.ctxOpen;
-  renderCtxPopover();
-});
-telemetry.append(costReadout, ctxBtn);
-
-const sendBtn = el('button', 'send-btn') as HTMLButtonElement;
+const sendBtn = el('button', 'send-btn flat-icon') as HTMLButtonElement;
 sendBtn.type = 'button';
 sendBtn.title = 'Send';
 sendBtn.innerHTML = ICONS.send;
 sendBtn.addEventListener('click', onSendOrStop);
 
 const leftTools = el('div', 'composer-left');
-leftTools.append(modelEffort, permSelect, mentionBtn, slashBtn, attachBtn);
+leftTools.append(modelEffort);
 const actionCluster = el('div', 'composer-actions');
-actionCluster.append(telemetry, sendBtn);
+actionCluster.append(slashBtn, sendBtn);
 footer.append(leftTools, spacer, actionCluster);
+
+const statusStrip = el('div', 'status-strip');
+const permSelect = el('select', 'flat-select status-perm') as HTMLSelectElement;
+permSelect.setAttribute('aria-label', 'Permission preset');
+permSelect.title =
+  'Per-tab mode (instant). Assisted: auto-allows workspace file ops; asks on bash & MCP. Strict also asks on edit & write. Autopilot auto-answers ACP asks.';
+permSelect.innerHTML = `<option value="assisted">Assisted</option><option value="strict">Strict</option><option value="autopilot">Autopilot</option>`;
+permSelect.value = state.permissionPreset;
+permSelect.addEventListener('change', () => {
+  state.permissionPreset = permSelect.value as PermissionPreset;
+  post({ type: 'config:set', permissionPreset: state.permissionPreset });
+});
+const statusDivider1 = el('span', 'status-div', '|');
+const costReadout = el('button', 'status-telemetry') as HTMLButtonElement;
+costReadout.type = 'button';
+costReadout.title = 'Context & cost';
+costReadout.addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.ctxOpen = !state.ctxOpen;
+  renderCtxPopover();
+});
+const ctxBtn = costReadout; // reuse ctx popover trigger
+statusStrip.append(permSelect, statusDivider1, costReadout);
 
 const ctxPopover = el('div', 'ctx-popover');
 ctxPopover.id = 'ctx-popover';
@@ -574,7 +573,7 @@ const slashMenu = el('div', 'slash-menu');
 slashMenu.id = 'slash-menu';
 
 composerCard.append(attachStrip, textarea, footer, ctxPopover, suggest, slashMenu);
-composerWrap.append(composerHint, terminalBanner, composerCard);
+composerWrap.append(composerHint, terminalBanner, composerCard, statusStrip);
 
 app.append(
   tabBar,
@@ -1093,32 +1092,35 @@ function renderChrome(): void {
 
 function renderCtxRing(): void {
   const hasPct = state.contextPct != null && Number.isFinite(state.contextPct);
-  const pct = hasPct ? Math.max(0, Math.min(100, state.contextPct!)) : 0;
-  const r = 8;
-  const c = 2 * Math.PI * r;
-  const dash = hasPct ? (pct / 100) * c : 0;
-  ctxBtn.classList.toggle('warn', hasPct && pct >= 55 && pct < 85);
-  ctxBtn.classList.toggle('hot', hasPct && pct >= 85);
+  const pct = hasPct ? Math.max(0, Math.min(100, state.contextPct!)) : undefined;
+  const sizeLabel =
+    state.contextSize != null && state.contextSize > 0
+      ? formatTokenCountShort(state.contextSize)
+      : undefined;
   const cost = (state.cost || '').trim();
-  const label = [
-    hasPct ? `${Math.round(pct)}%` : '',
-    cost || '',
-  ]
-    .filter(Boolean)
-    .join(' · ');
-  costReadout.textContent = label;
-  costReadout.classList.toggle('hidden', !label);
-  ctxBtn.title = hasPct
-    ? `Context ${pct}%${cost ? ` · ${cost}` : ''}`
-    : cost
-      ? cost
-      : 'Context usage unavailable';
-  ctxBtn.innerHTML = `<svg viewBox="0 0 22 22">
-    <circle class="track" cx="11" cy="11" r="${r}" />
-    <circle class="value" cx="11" cy="11" r="${r}"
-      stroke-dasharray="${dash} ${c}" stroke-dashoffset="0" />
-  </svg>`;
+  const bits: string[] = [];
+  if (pct != null) {
+    bits.push(sizeLabel ? `${pct}% · ${sizeLabel}` : `${pct}%`);
+  }
+  if (cost) bits.push(cost);
+  costReadout.textContent = bits.join('  |  ') || '—';
+  costReadout.title = state.contextLabel || costReadout.textContent;
+  costReadout.classList.toggle('warn', pct != null && pct >= 55 && pct < 85);
+  costReadout.classList.toggle('hot', pct != null && pct >= 85);
+  permSelect.value = state.permissionPreset;
   renderBusyElsewhereBanner();
+}
+
+function formatTokenCountShort(n: number): string {
+  if (n >= 1_000_000) {
+    const m = n / 1_000_000;
+    return `${Number.isInteger(m) ? m.toFixed(0) : m.toFixed(1).replace(/\.0$/, '')}M`;
+  }
+  if (n >= 1_000) {
+    const k = n / 1_000;
+    return `${Number.isInteger(k) ? k.toFixed(0) : k.toFixed(1).replace(/\.0$/, '')}k`;
+  }
+  return String(Math.round(n));
 }
 
 function renderCtxPopover(): void {
@@ -1492,6 +1494,10 @@ function renderTabs(): void {
     label.title = tab.title;
     label.addEventListener('click', () => {
       if (threadId === state.activeThreadId) return;
+      state.activeThreadId = threadId;
+      renderTabs();
+      // Sync host immediately so Terminal / fork / telemetry target this tab.
+      post({ type: 'tab:focus', threadId });
       post({ type: 'thread:action', op: 'open', threadId });
     });
     tab.appendChild(label);
@@ -2474,7 +2480,15 @@ function renderSlashMenu(): void {
       const idx = flatIndex++;
       const item = el('button', `slash-item${idx === state.slashIndex ? ' active' : ''}`) as HTMLButtonElement;
       item.type = 'button';
-      item.appendChild(el('span', 'slash-name', `/${cmd.name}`));
+      const row = el('div', 'slash-row');
+      row.appendChild(el('span', 'slash-name', `/${cmd.name}`));
+      const tag = el(
+        'span',
+        `slash-credit ${cmd.creditTag === 'local' ? 'local' : 'llm'}`,
+        cmd.creditTag === 'local' ? 'Local' : 'Uses credits',
+      );
+      row.appendChild(tag);
+      item.appendChild(row);
       item.appendChild(el('span', 'slash-desc', cmd.description));
       item.addEventListener('mousedown', (e) => {
         e.preventDefault();
@@ -2492,6 +2506,7 @@ function selectSlashCommand(cmd: import('../src/types').SlashCommandView): void 
   if (cmd.action) {
     textarea.value = '';
     autosize();
+    // Local actions never go through turn:send / ACP.
     post({ type: 'slash:action', action: cmd.action });
     return;
   }
@@ -2516,24 +2531,17 @@ function selectSlashCommand(cmd: import('../src/types').SlashCommandView): void 
 }
 
 function renderAttachStrip(): void {
-  attachStrip.innerHTML = '';
-  if (!state.attachedPills.length) {
-    attachStrip.classList.add('hidden');
-    return;
-  }
-  attachStrip.classList.remove('hidden');
+  attachChips.innerHTML = '';
   for (const file of state.attachedPills) {
-    const pill = el('span', 'attach-pill');
-    pill.appendChild(el('span', '', `@ ${basename(file)}`));
-    const x = el('button', 'attach-x', '×') as HTMLButtonElement;
-    x.type = 'button';
-    x.title = 'Remove';
-    x.addEventListener('click', () => {
+    const pill = el('button', 'attach-chip') as HTMLButtonElement;
+    pill.type = 'button';
+    pill.title = file;
+    pill.textContent = basename(file);
+    pill.addEventListener('click', () => {
       state.attachedPills = state.attachedPills.filter((f) => f !== file);
       renderAttachStrip();
     });
-    pill.appendChild(x);
-    attachStrip.appendChild(pill);
+    attachChips.appendChild(pill);
   }
 }
 

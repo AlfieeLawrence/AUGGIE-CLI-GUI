@@ -11,6 +11,9 @@ export type SessionTelemetry = {
   cost?: string;
   source: 'acp' | 'jsonl' | 'session-stats' | 'none';
   modelId?: string;
+  /** Diagnostic fields for Auggie ACP output channel. */
+  jsonlPathFound?: string;
+  failureReason?: string;
 };
 
 export type JsonlUsageTurn = {
@@ -74,16 +77,33 @@ export function formatContextLabel(used?: number, size?: number, pct?: number): 
 export function getCachedContextWindow(modelId: string | undefined): number | undefined {
   const key = normalizeModelId(modelId);
   if (!key) return undefined;
-  return modelWindows.get(key);
+  const exact = modelWindows.get(key);
+  if (exact != null) return exact;
+  // Flexible match: id contained in stored key or vice versa (alias / display name).
+  for (const [stored, win] of modelWindows) {
+    if (stored === key) return win;
+    if (stored.includes(key) || key.includes(stored)) return win;
+  }
+  return undefined;
 }
 
 export function seedModelContextWindows(
-  entries: Array<{ id: string; contextWindow?: number }>,
+  entries: Array<{
+    id: string;
+    contextWindow?: number;
+    name?: string;
+    label?: string;
+    alias?: string;
+    displayName?: string;
+  }>,
 ): void {
   for (const row of entries) {
-    const id = normalizeModelId(row.id);
     const win = Number(row.contextWindow);
-    if (id && Number.isFinite(win) && win > 0) {
+    if (!Number.isFinite(win) || win <= 0) continue;
+    const keys = [row.id, row.name, row.label, row.alias, row.displayName]
+      .map((v) => normalizeModelId(v))
+      .filter(Boolean);
+    for (const id of keys) {
       modelWindows.set(id, win);
     }
   }
@@ -117,7 +137,6 @@ export async function refreshModelContextWindows(options?: {
     };
     const next = new Map<string, number>();
     for (const row of parsed.models ?? []) {
-      const id = normalizeModelId(String(row.id ?? ''));
       const win = firstFinite(
         row.contextWindow,
         row.context_window,
@@ -126,7 +145,18 @@ export async function refreshModelContextWindows(options?: {
         row.contextSize,
         (row.limits as { contextWindow?: unknown } | undefined)?.contextWindow,
       );
-      if (id && win != null) {
+      if (win == null) continue;
+      const keys = [
+        row.id,
+        row.name,
+        row.label,
+        row.alias,
+        row.displayName,
+        row.display_name,
+      ]
+        .map((v) => normalizeModelId(String(v ?? '')))
+        .filter(Boolean);
+      for (const id of keys) {
         next.set(id, win);
       }
     }
@@ -141,8 +171,10 @@ export async function refreshModelContextWindows(options?: {
 }
 
 export function augmentCacheDir(homeDir = os.homedir()): string {
-  const env = process.env.AUGMENT_CACHE_DIR?.trim();
-  if (env) return path.resolve(env);
+  const cache = process.env.AUGMENT_CACHE_DIR?.trim();
+  if (cache) return path.resolve(cache);
+  const homeEnv = process.env.AUGMENT_HOME?.trim();
+  if (homeEnv) return path.resolve(homeEnv);
   return path.join(homeDir, '.augment');
 }
 
@@ -150,24 +182,58 @@ export function sessionsRoot(homeDir = os.homedir()): string {
   return path.join(augmentCacheDir(homeDir), 'sessions');
 }
 
-/** Locate nested Pi `*<sessionId>*.jsonl` under ~/.augment/sessions (cached). */
+function readJsonlHeaderIds(filePath: string): string[] {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(4_096);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      const head = buf.slice(0, n).toString('utf8');
+      const firstLine = head.split(/\r?\n/).find((l) => l.trim()) || '';
+      if (!firstLine) return [];
+      const raw = JSON.parse(firstLine) as Record<string, unknown>;
+      const ids = [
+        raw.id,
+        raw.sessionId,
+        raw.session_id,
+        (raw.session as { id?: unknown } | undefined)?.id,
+      ]
+        .map((v) => String(v ?? '').trim().toLowerCase())
+        .filter(Boolean);
+      return [...new Set(ids)];
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Locate nested `*<sessionId>*.jsonl` under ~/.augment (AUGMENT_CACHE_DIR / AUGMENT_HOME).
+ * 1) Filename / path substring match
+ * 2) First-line header `id` / `sessionId` match on recently modified .jsonl files
+ */
 export function findSessionJsonlPath(
   sessionId: string | undefined,
   options?: { homeDir?: string; cache?: Map<string, string>; maxFiles?: number },
 ): string | undefined {
   const id = sessionId?.trim();
   if (!id) return undefined;
+  if (isLikelyJsonlPath(id) && fs.existsSync(id)) return id;
+
   const cache = options?.cache ?? jsonlPathCache;
   const hit = cache.get(id);
   if (hit && fs.existsSync(hit)) return hit;
 
-  const root = sessionsRoot(options?.homeDir);
+  const root = augmentCacheDir(options?.homeDir);
   if (!fs.existsSync(root)) return undefined;
 
   const needle = id.toLowerCase();
   const maxFiles = options?.maxFiles ?? 8_000;
   let scanned = 0;
-  let best: { path: string; mtime: number } | undefined;
+  let bestName: { path: string; mtime: number } | undefined;
+  const headerCandidates: Array<{ path: string; mtime: number }> = [];
 
   const walk = (dir: string): void => {
     if (scanned >= maxFiles) return;
@@ -181,30 +247,51 @@ export function findSessionJsonlPath(
       if (scanned >= maxFiles) return;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
+        // Skip heavy/irrelevant trees.
+        if (/node_modules|\.git|Cache\\?Temp/i.test(entry.name)) continue;
         walk(full);
         continue;
       }
       scanned += 1;
       if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.jsonl')) continue;
-      if (!entry.name.toLowerCase().includes(needle) && !full.toLowerCase().includes(needle)) {
+      let mtime = 0;
+      try {
+        mtime = fs.statSync(full).mtimeMs;
+      } catch {
         continue;
       }
-      try {
-        const st = fs.statSync(full);
-        if (!best || st.mtimeMs > best.mtime) {
-          best = { path: full, mtime: st.mtimeMs };
+      const nameHit =
+        entry.name.toLowerCase().includes(needle) || full.toLowerCase().includes(needle);
+      if (nameHit) {
+        if (!bestName || mtime > bestName.mtime) {
+          bestName = { path: full, mtime };
         }
-      } catch {
-        // ignore
+        continue;
       }
+      headerCandidates.push({ path: full, mtime });
     }
   };
   walk(root);
-  if (best) {
-    cache.set(id, best.path);
-    return best.path;
+
+  if (bestName) {
+    cache.set(id, bestName.path);
+    return bestName.path;
+  }
+
+  // Newest-first header scan (cap to keep this cheap).
+  headerCandidates.sort((a, b) => b.mtime - a.mtime);
+  for (const cand of headerCandidates.slice(0, 400)) {
+    const ids = readJsonlHeaderIds(cand.path);
+    if (ids.some((h) => h === needle || h.includes(needle) || needle.includes(h))) {
+      cache.set(id, cand.path);
+      return cand.path;
+    }
   }
   return undefined;
+}
+
+function isLikelyJsonlPath(value: string): boolean {
+  return /[\\/]/.test(value) || /\.jsonl?$/i.test(value);
 }
 
 export function tokensFromUsage(usage: Record<string, unknown> | undefined): number | undefined {
@@ -212,10 +299,34 @@ export function tokensFromUsage(usage: Record<string, unknown> | undefined): num
   const total = firstFinite(usage.totalTokens, usage.total_tokens, usage.tokens);
   if (total != null) return total;
   const parts = [
-    firstFinite(usage.input, usage.inputTokens, usage.promptTokens),
-    firstFinite(usage.output, usage.outputTokens, usage.completionTokens),
-    firstFinite(usage.cacheRead, usage.cache_read, usage.cacheReadTokens),
-    firstFinite(usage.cacheWrite, usage.cache_write, usage.cacheWriteTokens),
+    firstFinite(
+      usage.input,
+      usage.inputTokens,
+      usage.input_tokens,
+      usage.promptTokens,
+      usage.prompt_tokens,
+    ),
+    firstFinite(
+      usage.output,
+      usage.outputTokens,
+      usage.output_tokens,
+      usage.completionTokens,
+      usage.completion_tokens,
+    ),
+    firstFinite(
+      usage.cacheRead,
+      usage.cache_read,
+      usage.cacheReadTokens,
+      usage.cache_read_input_tokens,
+      usage.cacheReadInputTokens,
+    ),
+    firstFinite(
+      usage.cacheWrite,
+      usage.cache_write,
+      usage.cacheWriteTokens,
+      usage.cache_creation_input_tokens,
+      usage.cacheCreationInputTokens,
+    ),
   ].filter((n): n is number => n != null);
   if (!parts.length) return undefined;
   return parts.reduce((a, b) => a + b, 0);
@@ -312,7 +423,14 @@ export function parseJsonlSessionUsage(
   const used = tokensFromUsage(lastAssistantUsage);
   const size =
     options?.contextWindow ??
-    firstFinite(lastAssistantUsage?.contextWindow, lastAssistantUsage?.contextSize);
+    firstFinite(
+      lastAssistantUsage?.contextWindow,
+      lastAssistantUsage?.context_window,
+      lastAssistantUsage?.contextSize,
+      lastAssistantUsage?.context_size,
+      lastAssistantUsage?.maxContextTokens,
+      lastAssistantUsage?.max_context_tokens,
+    );
   const out: ParsedUsage & { costSum?: number; modelId?: string } = {};
   if (used != null) out.used = used;
   if (size != null) out.size = size;
@@ -321,7 +439,7 @@ export function parseJsonlSessionUsage(
   }
   if (sawCost) {
     out.costSum = costSum;
-    out.cost = `$${costSum.toFixed(4)}`;
+    out.cost = `$${costSum.toFixed(2)}`;
   }
   if (lastModelId) out.modelId = lastModelId;
   return out;
@@ -423,46 +541,57 @@ export async function resolveSessionTelemetry(options: {
   }
 
   const sessionId = options.sessionId?.trim();
+  if (!sessionId) {
+    return {
+      source: 'none',
+      modelId: options.modelId,
+      failureReason: 'no_session_id',
+    };
+  }
+
   const find = options.findJsonl ?? findSessionJsonlPath;
   const jsonlPath = find(sessionId, { homeDir: options.homeDir });
   let jsonlParsed: (ParsedUsage & { costSum?: number; modelId?: string }) | undefined;
+  let parseError: string | undefined;
   if (jsonlPath) {
     try {
       const read = options.readFile ?? ((p: string) => fs.readFileSync(p, 'utf8'));
       const modelId = options.modelId || undefined;
-      const window =
-        getCachedContextWindow(modelId) ??
-        getCachedContextWindow(undefined);
+      const window = getCachedContextWindow(modelId);
       jsonlParsed = parseJsonlSessionUsage(read(jsonlPath), {
-        contextWindow: window ?? getCachedContextWindow(modelId),
+        contextWindow: window,
       });
-      // If window missing on first pass, try model from jsonl.
+      // If window missing on first pass, try model from jsonl (+ flexible normalize).
       if (jsonlParsed.contextPct == null && jsonlParsed.used != null) {
         const mid = jsonlParsed.modelId || modelId;
-        const w = getCachedContextWindow(mid);
+        const w = getCachedContextWindow(mid) ?? jsonlParsed.size;
         if (w) {
           jsonlParsed = parseJsonlSessionUsage(read(jsonlPath), { contextWindow: w });
         }
       }
-    } catch {
+      if (jsonlParsed.used == null) {
+        parseError = 'jsonl_no_assistant_usage';
+      } else if (jsonlParsed.contextPct == null) {
+        parseError = 'jsonl_missing_context_window';
+      }
+    } catch (err) {
       jsonlParsed = undefined;
+      parseError = err instanceof Error ? err.message : 'jsonl_read_failed';
     }
   }
 
   let cost: string | undefined;
-  if (sessionId) {
-    const fetchStats = options.fetchStats ?? fetchSessionStatsCost;
-    cost = await fetchStats({
-      sessionId,
-      auggiePath: options.auggiePath,
-      cwd: options.cwd,
-    });
-  }
+  const fetchStats = options.fetchStats ?? fetchSessionStatsCost;
+  cost = await fetchStats({
+    sessionId,
+    auggiePath: options.auggiePath,
+    cwd: options.cwd,
+  });
   if (!cost && jsonlParsed?.cost) {
     cost = jsonlParsed.cost;
   }
 
-  if (jsonlParsed?.contextPct != null || cost) {
+  if (jsonlParsed?.contextPct != null || jsonlParsed?.used != null || cost) {
     const size =
       jsonlParsed?.size ??
       getCachedContextWindow(jsonlParsed?.modelId || options.modelId);
@@ -477,12 +606,22 @@ export async function resolveSessionTelemetry(options: {
       contextUsed: used,
       contextSize: size,
       cost,
-      source: cost && !jsonlParsed?.contextPct ? 'session-stats' : 'jsonl',
+      source: cost && pct == null ? 'session-stats' : 'jsonl',
       modelId: jsonlParsed?.modelId || options.modelId,
+      jsonlPathFound: jsonlPath,
+      failureReason:
+        pct == null
+          ? parseError || (jsonlPath ? 'context_pct_unavailable' : 'jsonl_not_found')
+          : undefined,
     };
   }
 
-  return { source: 'none', modelId: options.modelId };
+  return {
+    source: 'none',
+    modelId: options.modelId,
+    jsonlPathFound: jsonlPath,
+    failureReason: !jsonlPath ? 'jsonl_not_found' : parseError || 'no_usage_or_cost',
+  };
 }
 
 function firstFinite(...values: unknown[]): number | undefined {
