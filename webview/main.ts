@@ -118,10 +118,13 @@ function isExecuteToolMetaName(toolName: string | undefined): boolean {
 
 const ICONS = {
   history:
-    '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>',
+    '<svg viewBox="0 0 16 16"><path d="M3.5 8a4.5 4.5 0 1 0 1.3-3.2"/><path d="M3.5 3.5v2.8H6.2"/><circle cx="8" cy="8" r="0.01"/></svg>',
   mcp: '<svg viewBox="0 0 16 16"><path d="M3 8h10M8 3v10"/><circle cx="8" cy="8" r="6"/></svg>',
   plus: '<svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg>',
   reload: '<svg viewBox="0 0 16 16"><path d="M3 8a5 5 0 0 1 8.5-3.5M13 8a5 5 0 0 1-8.5 3.5"/><path d="M11.5 2.5V4.5H9.5M4.5 13.5V11.5H6.5"/></svg>',
+  terminal:
+    '<svg viewBox="0 0 16 16"><path d="M3.5 4.5 7 8l-3.5 3.5"/><path d="M8.5 11.5h4"/></svg>',
+  slash: '<svg viewBox="0 0 16 16"><path d="M6.2 12.5 9.8 3.5"/></svg>',
   at: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M10.2 8v1.1a1.6 1.6 0 0 0 3.1-.6A5.3 5.3 0 1 1 8 2.7"/></svg>',
   paperclip:
     '<svg viewBox="0 0 16 16"><path d="M6.2 9.8 9.5 6.5a1.8 1.8 0 0 1 2.5 2.5l-4.2 4.2a3 3 0 0 1-4.2-4.2l5-5a2.2 2.2 0 0 1 3.1 3.1L7.2 11.6"/></svg>',
@@ -133,6 +136,7 @@ const ICONS = {
   rename: '<svg viewBox="0 0 16 16"><path d="M3 12.5 12.5 3l1.5 1.5L4.5 14H3z"/></svg>',
   trash: '<svg viewBox="0 0 16 16"><path d="M3.5 5h9M6 5V3.5h4V5M5 5.5l.5 7h5l.5-7"/></svg>',
   gear: '<svg viewBox="0 0 16 16"><path d="M6.4 1.8h3.2l.35 1.45 1.35.55 1.25-.9 1.6 1.6-.9 1.25.55 1.35 1.45.35v3.2l-1.45.35-.55 1.35.9 1.25-1.6 1.6-1.25-.9-1.35.55-.35 1.45H6.4l-.35-1.45-1.35-.55-1.25.9-1.6-1.6.9-1.25L2.2 9.6 1.8 9.25V6.05l1.45-.35.55-1.35-.9-1.25 1.6-1.6 1.25.9 1.35-.55z"/><circle cx="8" cy="8" r="2.1"/></svg>',
+  fork: '<svg viewBox="0 0 16 16"><path d="M5 3v6.5A2.5 2.5 0 0 0 7.5 12H11"/><circle cx="5" cy="3" r="1.4"/><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/></svg>',
 };
 
 const state = {
@@ -170,6 +174,13 @@ const state = {
   mcpOpen: false,
   settingsOpen: false,
   ctxOpen: false,
+  slashCommands: [] as import('../src/types').SlashCommandView[],
+  slashOpen: false,
+  slashQuery: '',
+  slashIndex: 0,
+  attachedPills: [] as string[],
+  terminalBanner: undefined as string | undefined,
+  terminalBannerRefresh: false,
   streamPlain: '',
   streamTurnId: '',
   streamModel: '' as string | undefined,
@@ -240,44 +251,47 @@ const freshPill = el('span', 'fresh-pill', 'Fresh context');
 freshPill.id = 'fresh-pill';
 freshPill.title = 'UI history is shown; the agent session started fresh';
 const actions = el('div', 'chrome-actions');
-const btnHistory = iconBtn('Chat history', ICONS.history, 'chrome-history');
-const btnMcp = iconBtn('MCP servers', ICONS.mcp, 'chrome-mcp');
+const btnTerminal = iconBtn('Open in Terminal', ICONS.terminal, 'chrome-terminal');
+const btnHistory = iconBtn('Session History', ICONS.history, 'chrome-history');
 const btnSettings = iconBtn('Settings', ICONS.gear, 'chrome-settings');
 const settingsUpdateDot = el('span', 'update-dot');
 settingsUpdateDot.hidden = true;
 settingsUpdateDot.setAttribute('aria-hidden', 'true');
 btnSettings.appendChild(settingsUpdateDot);
-const btnReload = iconBtn('Reload session', ICONS.reload, 'chrome-reload');
-actions.append(btnHistory, btnMcp, btnSettings, btnReload);
+actions.append(btnTerminal, btnHistory, btnSettings);
 chromeEl.append(freshPill, actions);
 
+btnTerminal.addEventListener('click', () => {
+  post({ type: 'terminal:handoff' });
+});
 btnHistory.addEventListener('click', () => {
   state.historyOpen = !state.historyOpen;
   state.mcpOpen = false;
   state.settingsOpen = false;
   state.ctxOpen = false;
+  state.slashOpen = false;
   renderPanels();
   renderCtxPopover();
+  renderSlashMenu();
   if (state.historyOpen) post({ type: 'session:action', op: 'list' });
-});
-btnMcp.addEventListener('click', () => {
-  state.mcpOpen = !state.mcpOpen;
-  state.historyOpen = false;
-  state.settingsOpen = false;
-  state.ctxOpen = false;
-  renderPanels();
-  renderCtxPopover();
-  if (state.mcpOpen) post({ type: 'mcp:action', op: 'refresh' });
 });
 btnSettings.addEventListener('click', () => {
   state.settingsOpen = !state.settingsOpen;
   state.historyOpen = false;
   state.mcpOpen = false;
   state.ctxOpen = false;
+  state.slashOpen = false;
   renderPanels();
   renderCtxPopover();
-  if (state.settingsOpen) post({ type: 'settings:action', op: 'get' });
+  renderSlashMenu();
+  if (state.settingsOpen) {
+    post({ type: 'settings:action', op: 'get' });
+    post({ type: 'mcp:action', op: 'refresh' });
+  }
 });
+// Keep a hidden MCP toggle for Settings panel section refresh compatibility.
+const btnMcp = iconBtn('MCP servers', ICONS.mcp, 'chrome-mcp');
+btnMcp.hidden = true;
 
 function updateCliBadge(): void {
   const show = Boolean(state.settings?.cliShowUpdateBadge);
@@ -326,8 +340,6 @@ function patchCliSettingsDom(settings: NonNullable<typeof state.settings>): void
     updateBtn.title = 'Auggie CLI is up to date';
   }
 }
-btnReload.addEventListener('click', () => post({ type: 'mcp:action', op: 'reloadSession' }));
-
 // ── App body ─────────────────────────────────────────────────────────────────
 
 const tabBar = el('div', 'tab-bar');
@@ -356,16 +368,66 @@ const reviewDock = el('div', 'review-dock hidden');
 const approvalDock = el('div', 'approval-dock hidden');
 approvalDock.id = 'approval-dock';
 const emptyState = el('div', 'empty-state');
-emptyState.innerHTML = `<strong>How can I help?</strong>Plan, build, or ask about your code. Use @ to attach files.`;
+emptyState.innerHTML = `
+  <div class="empty-emblem" aria-hidden="true">
+    <svg viewBox="0 0 64 64" width="56" height="56">
+      <polygon points="32,6 54,18 54,46 32,58 10,46 10,18" fill="none" stroke="currentColor" stroke-width="1.25"/>
+      <polygon points="32,14 46,22 46,42 32,50 18,42 18,22" fill="none" stroke="currentColor" stroke-width="1"/>
+      <line x1="32" y1="6" x2="32" y2="58" stroke="currentColor" stroke-width="0.75" opacity="0.55"/>
+      <line x1="10" y1="18" x2="54" y2="46" stroke="currentColor" stroke-width="0.75" opacity="0.4"/>
+      <line x1="54" y1="18" x2="10" y2="46" stroke="currentColor" stroke-width="0.75" opacity="0.4"/>
+    </svg>
+  </div>
+  <div class="empty-heading">What are we building?</div>
+  <div class="empty-actions"></div>
+`;
+const emptyActions = emptyState.querySelector('.empty-actions') as HTMLElement;
+for (const chip of [
+  { label: 'Review git diff', text: 'Review the current git diff and suggest focused fixes.' },
+  { label: 'Explain current file', text: 'Explain the currently open file and highlight the important parts.' },
+  { label: 'Write unit tests', text: 'Write unit tests for the current change or focused file.' },
+]) {
+  const btn = el('button', 'empty-chip', chip.label) as HTMLButtonElement;
+  btn.type = 'button';
+  btn.addEventListener('click', () => {
+    textarea.value = chip.text;
+    autosize();
+    onSendOrStop();
+  });
+  emptyActions.appendChild(btn);
+}
 
 const composerWrap = el('div', 'composer-wrap');
+const terminalBanner = el('div', 'banner soft hidden');
+terminalBanner.id = 'terminal-handoff-banner';
+const terminalBannerText = el('span', '', '');
+const terminalRefreshBtn = el('button', 'text-btn', 'Refresh Session') as HTMLButtonElement;
+terminalRefreshBtn.type = 'button';
+terminalRefreshBtn.addEventListener('click', () => post({ type: 'terminal:refresh' }));
+terminalBanner.append(terminalBannerText, terminalRefreshBtn);
+
 const composerCard = el('div', 'composer-card');
+const attachStrip = el('div', 'attach-strip hidden');
 const textarea = el('textarea') as HTMLTextAreaElement;
-textarea.placeholder = 'Plan, Build, @ for context';
+textarea.placeholder = 'Ask Auggie, @ to attach, / for commands...';
 textarea.rows = 2;
 textarea.addEventListener('input', () => {
   autosize();
   const value = textarea.value;
+  const slashMatch = value.match(/^\/([^\s]*)$/);
+  if (slashMatch) {
+    state.slashQuery = slashMatch[1] || '';
+    state.slashOpen = true;
+    state.slashIndex = 0;
+    if (!state.slashCommands.length) post({ type: 'slash:list' });
+    renderSlashMenu();
+    closeSuggest();
+    return;
+  }
+  if (state.slashOpen) {
+    state.slashOpen = false;
+    renderSlashMenu();
+  }
   const at = value.lastIndexOf('@');
   if (at >= 0) {
     const partial = value.slice(at + 1);
@@ -377,6 +439,32 @@ textarea.addEventListener('input', () => {
   closeSuggest();
 });
 textarea.addEventListener('keydown', (event) => {
+  if (state.slashOpen) {
+    const filtered = filteredSlashCommands();
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      state.slashIndex = Math.min(filtered.length - 1, state.slashIndex + 1);
+      renderSlashMenu();
+      return;
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      state.slashIndex = Math.max(0, state.slashIndex - 1);
+      renderSlashMenu();
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      state.slashOpen = false;
+      renderSlashMenu();
+      return;
+    }
+    if ((event.key === 'Enter' || event.key === 'Tab') && filtered.length) {
+      event.preventDefault();
+      selectSlashCommand(filtered[Math.max(0, Math.min(state.slashIndex, filtered.length - 1))]!);
+      return;
+    }
+  }
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault();
     if (isBusyElsewhere()) return;
@@ -402,7 +490,6 @@ modelSelect.addEventListener('change', () => {
       : { thinkingEffort: state.thinkingEffort }),
   });
 });
-const effortDot = el('span', 'model-effort-dot', '·');
 const effortSelect = el('select', 'pill-select effort-select') as HTMLSelectElement;
 effortSelect.setAttribute('aria-label', 'Thinking effort');
 effortSelect.title = 'Thinking effort';
@@ -417,7 +504,7 @@ effortSelect.addEventListener('change', () => {
     thinkingEffort: state.thinkingEffort,
   });
 });
-modelEffort.append(modelSelect, effortDot, effortSelect);
+modelEffort.append(modelSelect, effortSelect);
 
 const permSelect = el('select', 'pill-select perm-select') as HTMLSelectElement;
 permSelect.setAttribute('aria-label', 'Permission preset');
@@ -430,7 +517,34 @@ permSelect.addEventListener('change', () => {
   post({ type: 'config:set', permissionPreset: state.permissionPreset });
 });
 
+const mentionBtn = iconBtn('Mention file (@)', ICONS.at, 'mention-btn');
+mentionBtn.addEventListener('click', () => {
+  const v = textarea.value;
+  textarea.value = v && !/\s$/.test(v) ? `${v} @` : `${v}@`;
+  autosize();
+  textarea.focus();
+  post({ type: 'files:search', query: '' });
+});
+const slashBtn = iconBtn('Commands (/)', ICONS.slash, 'slash-btn');
+slashBtn.addEventListener('click', () => {
+  textarea.value = '/';
+  state.slashQuery = '';
+  state.slashOpen = true;
+  state.slashIndex = 0;
+  autosize();
+  textarea.focus();
+  post({ type: 'slash:list' });
+  renderSlashMenu();
+});
+const attachBtn = iconBtn('Attach files', ICONS.paperclip);
+attachBtn.id = 'attach-btn';
+attachBtn.addEventListener('click', () => {
+  post({ type: 'files:pick' });
+});
+
 const spacer = el('span', 'spacer');
+const telemetry = el('div', 'composer-telemetry');
+const costReadout = el('span', 'cost-readout', '');
 const ctxBtn = el('button', 'ctx-ring-btn') as HTMLButtonElement;
 ctxBtn.type = 'button';
 ctxBtn.title = 'Context usage';
@@ -439,27 +553,28 @@ ctxBtn.addEventListener('click', (e) => {
   state.ctxOpen = !state.ctxOpen;
   renderCtxPopover();
 });
-const attachBtn = iconBtn('Attach files', ICONS.paperclip);
-attachBtn.id = 'attach-btn';
-attachBtn.addEventListener('click', () => {
-  post({ type: 'files:pick' });
-});
+telemetry.append(costReadout, ctxBtn);
+
 const sendBtn = el('button', 'send-btn') as HTMLButtonElement;
 sendBtn.type = 'button';
 sendBtn.title = 'Send';
 sendBtn.innerHTML = ICONS.send;
 sendBtn.addEventListener('click', onSendOrStop);
 
+const leftTools = el('div', 'composer-left');
+leftTools.append(modelEffort, permSelect, mentionBtn, slashBtn, attachBtn);
 const actionCluster = el('div', 'composer-actions');
-actionCluster.append(ctxBtn, attachBtn, sendBtn);
-footer.append(modelEffort, permSelect, spacer, actionCluster);
+actionCluster.append(telemetry, sendBtn);
+footer.append(leftTools, spacer, actionCluster);
 
 const ctxPopover = el('div', 'ctx-popover');
 ctxPopover.id = 'ctx-popover';
 const suggest = el('div', 'suggest');
+const slashMenu = el('div', 'slash-menu');
+slashMenu.id = 'slash-menu';
 
-composerCard.append(textarea, footer, ctxPopover, suggest);
-composerWrap.append(composerHint, composerCard);
+composerCard.append(attachStrip, textarea, footer, ctxPopover, suggest, slashMenu);
+composerWrap.append(composerHint, terminalBanner, composerCard);
 
 app.append(
   tabBar,
@@ -534,11 +649,17 @@ function onSendOrStop(): void {
   const text = textarea.value.trim();
   if (!text) return;
   hideEmptyState();
-  const attachedFiles = extractAtFiles(text);
+  const attachedFiles = [
+    ...new Set([...extractAtFiles(text), ...state.attachedPills]),
+  ];
   appendUserMessage(text);
   textarea.value = '';
+  state.attachedPills = [];
+  renderAttachStrip();
   autosize();
   closeSuggest();
+  state.slashOpen = false;
+  renderSlashMenu();
   state.streamPlain = '';
   state.streamTurnId = '';
   assistantEl = null;
@@ -656,7 +777,7 @@ function setAssistantBadge(
   const modelBit = modelLabelFor(meta?.model);
   const profile = (meta?.routeProfile || '').trim();
   const base = profile
-    ? `${profile} → ${modelBit}`
+    ? `${profile} · ${modelBit}`
     : formatModelEffortBadge(modelBit, meta?.effort);
   const text = profile
     ? formatModelEffortBadge(base, meta?.effort)
@@ -978,7 +1099,20 @@ function renderCtxRing(): void {
   const dash = hasPct ? (pct / 100) * c : 0;
   ctxBtn.classList.toggle('warn', hasPct && pct >= 55 && pct < 85);
   ctxBtn.classList.toggle('hot', hasPct && pct >= 85);
-  ctxBtn.title = hasPct ? `Context ${pct}%` : 'Context usage unavailable';
+  const cost = (state.cost || '').trim();
+  const label = [
+    hasPct ? `${Math.round(pct)}%` : '',
+    cost || '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  costReadout.textContent = label;
+  costReadout.classList.toggle('hidden', !label);
+  ctxBtn.title = hasPct
+    ? `Context ${pct}%${cost ? ` · ${cost}` : ''}`
+    : cost
+      ? cost
+      : 'Context usage unavailable';
   ctxBtn.innerHTML = `<svg viewBox="0 0 22 22">
     <circle class="track" cx="11" cy="11" r="${r}" />
     <circle class="value" cx="11" cy="11" r="${r}"
@@ -1265,26 +1399,28 @@ function renderReview(): void {
     reviewDock.classList.remove('open');
     return;
   }
+  // Slim Change Review dock stays expanded while pending changes exist.
+  state.reviewOpen = true;
   reviewDock.classList.remove('hidden');
-  reviewDock.classList.toggle('open', state.reviewOpen);
+  reviewDock.classList.add('open');
 
-  const totals = totalDiff(state.review);
   const bar = el('div', 'review-bar');
   const toggle = el(
     'button',
     'toggle',
-    `${state.reviewOpen ? '∨' : '>'} ${state.review.length} File${state.review.length === 1 ? '' : 's'} (+${totals.add} −${totals.del})`,
+    `${state.review.length} file${state.review.length === 1 ? '' : 's'} changed`,
   ) as HTMLButtonElement;
   toggle.type = 'button';
   toggle.addEventListener('click', () => {
     state.reviewOpen = !state.reviewOpen;
+    reviewDock.classList.toggle('open', state.reviewOpen);
     renderReview();
   });
   const actionsRow = el('div', 'actions');
-  const undoAll = el('button', 'text-btn muted', 'Undo All') as HTMLButtonElement;
+  const undoAll = el('button', 'pill-btn muted', 'Undo All') as HTMLButtonElement;
   undoAll.type = 'button';
   undoAll.addEventListener('click', () => post({ type: 'review:action', op: 'undo' }));
-  const keepAll = el('button', 'primary-btn', 'Keep All') as HTMLButtonElement;
+  const keepAll = el('button', 'pill-btn', 'Keep All') as HTMLButtonElement;
   keepAll.type = 'button';
   keepAll.addEventListener('click', () => post({ type: 'review:action', op: 'keep' }));
   actionsRow.append(undoAll, keepAll);
@@ -1611,7 +1747,7 @@ function renderSettingsPanel(): void {
   compactRow.appendChild(compactToggle);
   body.appendChild(compactRow);
 
-  body.appendChild(el('div', 'settings-section-title', 'Model Router & Exclusions'));
+  body.appendChild(el('div', 'settings-section-title', 'Enabled Providers & Models'));
   body.appendChild(
     el(
       'div',
@@ -2053,6 +2189,16 @@ function renderSettingsPanel(): void {
     post({ type: 'settings:action', op: 'openLocalSettings' }),
   );
   fileActions.append(openHome, openLocal);
+  const openMcp = el('button', 'text-btn', 'MCP status') as HTMLButtonElement;
+  openMcp.type = 'button';
+  openMcp.addEventListener('click', () => {
+    state.mcpOpen = true;
+    state.settingsOpen = false;
+    state.historyOpen = false;
+    renderPanels();
+    post({ type: 'mcp:action', op: 'refresh' });
+  });
+  fileActions.appendChild(openMcp);
   body.appendChild(fileActions);
 
   body.appendChild(el('div', 'settings-section-title', 'Indexed Directories'));
@@ -2116,6 +2262,11 @@ function renderPanels(): void {
         el('span', 'history-sub', count ? `${count} message${count === 1 ? '' : 's'}` : 'Empty chat'),
       );
       const rowActions = el('div', 'history-actions');
+      const fork = iconBtn('Fork session', ICONS.fork);
+      fork.addEventListener('click', (e) => {
+        e.stopPropagation();
+        post({ type: 'session:action', op: 'fork', sessionId: thread.nativeSessionId || thread.id });
+      });
       const rename = iconBtn('Rename', ICONS.rename);
       rename.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -2128,7 +2279,7 @@ function renderPanels(): void {
         // Host shows modal confirm — webview confirm() is unsupported.
         post({ type: 'thread:action', op: 'delete', threadId: thread.id });
       });
-      rowActions.append(rename, del);
+      rowActions.append(fork, rename, del);
       item.append(main, rowActions);
       const openThread = () => {
         paintThread(thread);
@@ -2281,6 +2432,118 @@ function closeSuggest(): void {
   suggest.innerHTML = '';
 }
 
+function filteredSlashCommands(): import('../src/types').SlashCommandView[] {
+  const q = state.slashQuery.trim().toLowerCase();
+  const all = state.slashCommands;
+  if (!q) return all.slice();
+  return all.filter((c) => {
+    const hay = `${c.name} ${c.description}`.toLowerCase();
+    if (hay.includes(q)) return true;
+    let i = 0;
+    for (const ch of c.name.toLowerCase()) {
+      if (ch === q[i]) i += 1;
+      if (i >= q.length) return true;
+    }
+    return false;
+  });
+}
+
+function renderSlashMenu(): void {
+  slashMenu.innerHTML = '';
+  if (!state.slashOpen) {
+    slashMenu.classList.remove('open');
+    return;
+  }
+  const filtered = filteredSlashCommands();
+  slashMenu.classList.add('open');
+  if (!filtered.length) {
+    slashMenu.appendChild(el('div', 'slash-empty', 'No matching commands'));
+    return;
+  }
+  const groups: Array<{ key: 'actions' | 'commands'; label: string }> = [
+    { key: 'actions', label: 'ACTIONS' },
+    { key: 'commands', label: 'COMMANDS & SKILLS' },
+  ];
+  let flatIndex = 0;
+  for (const group of groups) {
+    const items = filtered.filter((c) => c.group === group.key);
+    if (!items.length) continue;
+    const section = el('div', 'slash-section');
+    section.appendChild(el('div', 'slash-label', group.label));
+    for (const cmd of items) {
+      const idx = flatIndex++;
+      const item = el('button', `slash-item${idx === state.slashIndex ? ' active' : ''}`) as HTMLButtonElement;
+      item.type = 'button';
+      item.appendChild(el('span', 'slash-name', `/${cmd.name}`));
+      item.appendChild(el('span', 'slash-desc', cmd.description));
+      item.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        selectSlashCommand(cmd);
+      });
+      section.appendChild(item);
+    }
+    slashMenu.appendChild(section);
+  }
+}
+
+function selectSlashCommand(cmd: import('../src/types').SlashCommandView): void {
+  state.slashOpen = false;
+  renderSlashMenu();
+  if (cmd.action) {
+    textarea.value = '';
+    autosize();
+    post({ type: 'slash:action', action: cmd.action });
+    return;
+  }
+  if (cmd.takesArgs) {
+    textarea.value = `/${cmd.name} `;
+    autosize();
+    textarea.focus();
+    return;
+  }
+  textarea.value = '';
+  autosize();
+  hideEmptyState();
+  appendUserMessage(`/${cmd.name}`);
+  beginLiveTurn();
+  post({
+    type: 'turn:send',
+    text: `/${cmd.name}`,
+    attachedFiles: [],
+    manualModel: modelSelect.value || state.manualModel || undefined,
+    ...(isAutoProfileId(modelSelect.value) ? {} : { thinkingEffort: state.thinkingEffort }),
+  });
+}
+
+function renderAttachStrip(): void {
+  attachStrip.innerHTML = '';
+  if (!state.attachedPills.length) {
+    attachStrip.classList.add('hidden');
+    return;
+  }
+  attachStrip.classList.remove('hidden');
+  for (const file of state.attachedPills) {
+    const pill = el('span', 'attach-pill');
+    pill.appendChild(el('span', '', `@ ${basename(file)}`));
+    const x = el('button', 'attach-x', '×') as HTMLButtonElement;
+    x.type = 'button';
+    x.title = 'Remove';
+    x.addEventListener('click', () => {
+      state.attachedPills = state.attachedPills.filter((f) => f !== file);
+      renderAttachStrip();
+    });
+    pill.appendChild(x);
+    attachStrip.appendChild(pill);
+  }
+}
+
+function renderTerminalBanner(): void {
+  const show = Boolean(state.terminalBanner);
+  terminalBanner.classList.toggle('hidden', !show);
+  terminalBannerText.textContent = state.terminalBanner || '';
+  terminalRefreshBtn.classList.toggle('hidden', !state.terminalBannerRefresh);
+}
+
 function insertAtMention(token: string): void {
   const value = textarea.value;
   const at = value.lastIndexOf('@');
@@ -2293,10 +2556,8 @@ function insertAtMention(token: string): void {
 
 function insertPickedFiles(files: string[]): void {
   if (!files.length) return;
-  const chunk = files.map((f) => `@${f}`).join(' ');
-  const v = textarea.value;
-  textarea.value = v && !/\s$/.test(v) ? `${v} ${chunk} ` : `${v}${chunk} `;
-  autosize();
+  state.attachedPills = [...new Set([...state.attachedPills, ...files])];
+  renderAttachStrip();
   closeSuggest();
   textarea.focus();
 }
@@ -2633,6 +2894,15 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       state.freshContext = true;
       renderChrome();
       break;
+    case 'slash:commands':
+      state.slashCommands = Array.isArray(msg.commands) ? msg.commands : [];
+      if (state.slashOpen) renderSlashMenu();
+      break;
+    case 'terminal:banner':
+      state.terminalBanner = msg.message?.trim() || undefined;
+      state.terminalBannerRefresh = Boolean(msg.showRefresh && state.terminalBanner);
+      renderTerminalBanner();
+      break;
     default:
       break;
   }
@@ -2651,4 +2921,7 @@ function appendDivider(text: string, reason?: string): void {
 }
 
 renderModelOptions();
+renderAttachStrip();
+renderTerminalBanner();
 post({ type: 'session:action', op: 'list' });
+post({ type: 'slash:list' });

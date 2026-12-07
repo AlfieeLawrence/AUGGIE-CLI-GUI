@@ -17,7 +17,18 @@ export type StepStatus = 'running' | 'done' | 'error' | 'pending_approval';
 
 export type ReviewFileStatus = 'added' | 'modified' | 'deleted';
 
-export type SessionOp = 'list' | 'new' | 'resume' | 'fork' | 'compact';
+export type SessionOp = 'list' | 'new' | 'resume' | 'fork' | 'compact' | 'clear' | 'export';
+
+/** Serializable slash menu row for the webview popover. */
+export interface SlashCommandView {
+  id: string;
+  name: string;
+  description: string;
+  group: 'actions' | 'commands';
+  action?: 'new' | 'clear' | 'compact' | 'fork' | 'terminal' | 'export';
+  takesArgs?: boolean;
+  argumentHint?: string;
+}
 
 export type ThreadOp = 'rename' | 'delete' | 'open' | 'closeTab';
 
@@ -254,6 +265,23 @@ export type WebviewToHostMessage =
       callId?: string;
     }
   | {
+      /** Open active session in integrated terminal (TUI handoff). */
+      type: 'terminal:handoff';
+    }
+  | {
+      /** Reload session transcript after Terminal handoff. */
+      type: 'terminal:refresh';
+    }
+  | {
+      /** Request merged slash command catalog. */
+      type: 'slash:list';
+    }
+  | {
+      /** Execute a built-in GUI slash action. */
+      type: 'slash:action';
+      action: 'new' | 'clear' | 'compact' | 'fork' | 'terminal' | 'export';
+    }
+  | {
       type: 'config:set';
       permissionPreset?: PermissionPreset;
       manualModel?: string;
@@ -397,6 +425,16 @@ export type HostToWebviewMessage =
       type: 'feed:divider';
       text: string;
       reason?: string;
+    }
+  | {
+      type: 'slash:commands';
+      commands: SlashCommandView[];
+    }
+  | {
+      /** Subtle Terminal handoff banner above the composer. */
+      type: 'terminal:banner';
+      message?: string;
+      showRefresh?: boolean;
     };
 
 export type ExtensionMessage = WebviewToHostMessage | HostToWebviewMessage;

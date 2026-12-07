@@ -119,6 +119,10 @@ export interface AcpTransportHandlers {
     oldText?: string | null;
     newText?: string | null;
   }) => void;
+  /** ACP `available_commands_update` — feed the slash menu COMMANDS group. */
+  onAvailableCommands?: (
+    commands: Array<{ name?: string; description?: string; input?: { hint?: string } | null }>,
+  ) => void;
 }
 
 interface PendingPermission {
@@ -1570,6 +1574,18 @@ export class AcpTransport {
       case 'context_usage':
       case 'context_usage_updated': {
         this.ingestUsageUpdate(update);
+        break;
+      }
+      case 'available_commands_update': {
+        const raw =
+          (update as { availableCommands?: unknown }).availableCommands ??
+          (update as { commands?: unknown }).commands ??
+          (update as { available_commands?: unknown }).available_commands;
+        if (Array.isArray(raw)) {
+          this.handlers?.onAvailableCommands?.(
+            raw as Array<{ name?: string; description?: string; input?: { hint?: string } | null }>,
+          );
+        }
         break;
       }
       default: {

@@ -68,7 +68,13 @@
     "src/pathCanonical.ts",
     "src/workspaceReview.external.test.ts",
     "src/beforeBaseline.ts",
-    "src/types.ts"
+    "src/types.ts",
+    "src/cli.ts",
+    "src/auggiePath.ts",
+    "src/slashCommands.ts",
+    "src/slashCommands.test.ts",
+    "src/terminalHandoff.ts",
+    "src/terminalHandoff.test.ts"
   ],
   "exclude": [],
   "compilerOptions": {

@@ -65,6 +65,7 @@ import {
   shouldApplyDefaultPermissionToTab,
   type OpenTabComposerPrefs,
 } from './openTabPrefs';
+import { runAuggie } from './cli';
 import { resumeTargetForThread } from './sessionFiles';
 import { SessionService } from './sessionService';
 import {
@@ -88,8 +89,19 @@ import {
   refreshModelContextWindows,
   resolveSessionTelemetry,
 } from './sessionTelemetry';
+import {
+  discoverSlashCommands,
+  setAcpAvailableCommands,
+  type SlashCommand,
+} from './slashCommands';
 import { sanitizeStepSummary, upsertStep, type StepSummary } from './stepSummary';
 import { TaskTerminalService } from './taskTerminal';
+import {
+  FORK_BUSY_MESSAGE,
+  TERMINAL_BUSY_MESSAGE,
+  buildTerminalHandoffCommand,
+  resolveSessionPathForHandoff,
+} from './terminalHandoff';
 import {
   createDraftThread,
   focusOrCreateDraft,
@@ -100,6 +112,7 @@ import type {
   HostToWebviewMessage,
   PendingApproval,
   SettingsView,
+  SlashCommandView,
   ThreadSummary,
   ToolPermissionView,
   WebviewToHostMessage,
@@ -183,6 +196,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private cliUpdating = false;
   /** Session-dismissed target version for the subtle gear badge. */
   private dismissedCliUpdateVersion: string | undefined;
+  /** Terminals created by GUI → TUI handoff, keyed for close/refresh. */
+  private readonly handoffTerminals = new Map<
+    vscode.Terminal,
+    { threadId: string; sessionPath?: string }
+  >();
+  private terminalCloseSub?: vscode.Disposable;
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.threads = new ThreadStore(context);
@@ -197,6 +216,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // auggie-before:// reads ONLY tracker/reviewByThread baselines — never a side cache.
     setBaselineAuthority((rel, threadId) => this.resolveBaselineAuthority(rel, threadId));
     bindReviewDiagLogger((event, detail) => acpLog.info(event, detail));
+    this.terminalCloseSub = vscode.window.onDidCloseTerminal((term) => {
+      const meta = this.handoffTerminals.get(term);
+      if (!meta) return;
+      this.handoffTerminals.delete(term);
+      void this.refreshAfterTerminalHandoff(meta.threadId);
+    });
   }
 
   private readSettingsIntoState(): void {
@@ -715,6 +740,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     void this.transport.dispose();
     this.terminals.dispose();
     this.review?.dispose();
+    this.terminalCloseSub?.dispose();
+    this.handoffTerminals.clear();
     acpLog.dispose();
   }
 
@@ -936,6 +963,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         onFileMutationHint: (hint) => {
           void this.handleFileMutationHint(hint);
         },
+        onAvailableCommands: (commands) => {
+          setAcpAvailableCommands(commands);
+          void this.pushSlashCommands();
+        },
         onError: (message, recoverable) => {
           if (/native session resume failed|ui history is unchanged|started a fresh acp session/i.test(message)) {
             this.markFreshContext(message);
@@ -1050,6 +1081,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           } else {
             focusAuggieTerminal();
           }
+          break;
+        case 'terminal:handoff':
+          await this.handleTerminalHandoff();
+          break;
+        case 'terminal:refresh':
+          await this.refreshAfterTerminalHandoff(this.activeThreadId);
+          break;
+        case 'slash:list':
+          await this.pushSlashCommands();
+          break;
+        case 'slash:action':
+          await this.handleSlashAction(msg.action);
           break;
         case 'config:set':
           await this.handleConfigSet(msg);
@@ -1498,12 +1541,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async handleSession(
-    op: 'list' | 'new' | 'resume' | 'fork' | 'compact',
+    op: 'list' | 'new' | 'resume' | 'fork' | 'compact' | 'clear' | 'export',
     sessionId?: string,
   ): Promise<void> {
     // Draft tabs must appear immediately — never block + on ACP startup.
     if (op === 'new') {
       await this.newTask();
+      return;
+    }
+    if (op === 'clear') {
+      await this.handleSlashAction('clear');
+      return;
+    }
+    if (op === 'export') {
+      await this.handleSlashAction('export');
       return;
     }
     await this.ensureStarted();
@@ -1513,26 +1564,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         // Re-push catalog — startup models:catalog can race the webview listener.
         await this.refreshModels();
         await this.refreshSessions();
+        void this.pushSlashCommands();
         break;
       case 'resume':
         await this.resumeThreadOrSession(sessionId);
         break;
       case 'fork':
-        if (!sessionId) {
-          throw new Error('fork requires sessionId');
-        }
-        await this.transport.setSessionBinding({ forkFrom: sessionId });
-        this.activeSessionId = this.transport.nativeSessionId;
-        this.persistActiveReview();
-        const forked = this.threads.create('Fork');
-        this.activeThreadId = forked.id;
-        this.reviewByThread.set(forked.id, new Map());
-        this.review?.importSnapshots(new Map());
-        this.threads.bindNativeSession(forked.id, this.activeSessionId);
-        this.pushThreads();
-        this.pushReviewForActiveThread();
-        await this.refreshSessions();
-        this.postTurnState('idle');
+        await this.forkActiveSession(sessionId);
         break;
       case 'compact': {
         const turnId = `compact-${Date.now()}`;
@@ -1548,6 +1586,304 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       default:
         break;
     }
+  }
+
+  private async handleSlashAction(
+    action: 'new' | 'clear' | 'compact' | 'fork' | 'terminal' | 'export',
+  ): Promise<void> {
+    switch (action) {
+      case 'new':
+        await this.newTask();
+        break;
+      case 'clear':
+        await this.clearActiveTabSession();
+        break;
+      case 'compact':
+        await this.handleSession('compact');
+        break;
+      case 'fork':
+        await this.forkActiveSession();
+        break;
+      case 'terminal':
+        await this.handleTerminalHandoff();
+        break;
+      case 'export':
+        await this.exportActiveSession();
+        break;
+      default:
+        break;
+    }
+  }
+
+  private async pushSlashCommands(): Promise<void> {
+    const root = this.workspaceRoot();
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    const auggiePath = cfg.get<string>('auggiePath') || 'auggie';
+    const commands = await discoverSlashCommands({
+      workspaceRoot: root,
+      auggiePath,
+    });
+    this.post({
+      type: 'slash:commands',
+      commands: commands.map(toSlashCommandView),
+    });
+  }
+
+  private async forkActiveSession(explicitSessionId?: string): Promise<void> {
+    if (this.transport.isTurning || this.runningThreadId) {
+      this.post({ type: 'error:banner', message: FORK_BUSY_MESSAGE, recoverable: true });
+      return;
+    }
+    await this.ensureStarted();
+    const sourceThreadId = this.activeThreadId;
+    const sourceThread = sourceThreadId ? this.resolveThread(sourceThreadId) : undefined;
+    const forkFrom =
+      explicitSessionId?.trim() ||
+      resumeTargetForThread(sourceThread?.nativeSessionId) ||
+      this.activeSessionId ||
+      this.transport.nativeSessionId;
+    if (!forkFrom) {
+      throw new Error('Nothing to fork yet — send a message first.');
+    }
+
+    const sourceTitle = (sourceThread?.title || 'Chat').trim() || 'Chat';
+    const sourcePrefs = sourceThreadId ? this.openTabPrefs.get(sourceThreadId) : undefined;
+
+    // Keep the source tab's review map intact; fork starts with a clean review slate.
+    this.persistActiveReview();
+    await this.transport.setSessionBinding({ forkFrom });
+    this.activeSessionId = this.transport.nativeSessionId;
+
+    const forked = this.threads.create(`${sourceTitle} (fork)`);
+    this.activeThreadId = forked.id;
+    this.ensureTabOpen(forked.id);
+    this.reviewByThread.set(forked.id, new Map());
+    this.review?.importSnapshots(new Map());
+    this.threads.bindNativeSession(forked.id, this.activeSessionId);
+
+    // Preserve model / Auto profile + permission preset on the fork tab.
+    if (sourcePrefs) {
+      this.openTabPrefs.set(forked.id, { ...sourcePrefs });
+      this.activeModel = sourcePrefs.model || this.activeModel;
+      this.activeEffort = sourcePrefs.effort || this.activeEffort;
+      this.permissionPreset = sourcePrefs.permissionMode || this.permissionPreset;
+    } else if (this.activeModel) {
+      this.openTabPrefs.set(forked.id, {
+        model: this.activeModel,
+        effort: this.activeEffort,
+        permissionMode: this.permissionPreset,
+      });
+    }
+
+    // Copy UI transcript so the fork tab isn't blank while ACP loads history.
+    if (sourceThread?.messages?.length) {
+      for (const msg of sourceThread.messages) {
+        const extra = msg as {
+          model?: string;
+          effort?: string;
+          routeReason?: string;
+          routeProfile?: string;
+          steps?: StepSummary[];
+        };
+        this.threads.appendMessage(forked.id, {
+          role: msg.role,
+          text: msg.text,
+          turnId: msg.turnId,
+          at: msg.at,
+          model: extra.model,
+          effort: extra.effort,
+          routeReason: extra.routeReason,
+          routeProfile: extra.routeProfile,
+          steps: extra.steps,
+        });
+      }
+    }
+
+    this.pushThreads();
+    this.pushReviewForActiveThread();
+    await this.refreshSessions();
+    this.postTurnState('idle');
+    const shown = this.resolveThread(forked.id);
+    if (shown) {
+      this.post({
+        type: 'thread:show',
+        thread: this.toThreadSummary(shown),
+        freshContext: false,
+      });
+    }
+  }
+
+  private async clearActiveTabSession(): Promise<void> {
+    if (this.transport.isTurning || this.runningThreadId) {
+      this.post({
+        type: 'error:banner',
+        message: 'Wait for the current turn to finish before clearing.',
+        recoverable: true,
+      });
+      return;
+    }
+    await this.ensureStarted();
+    const threadId = this.activeThreadId;
+    if (!threadId) {
+      await this.newTask();
+      return;
+    }
+    this.persistActiveReview();
+    this.reviewByThread.set(threadId, new Map());
+    this.review?.importSnapshots(new Map());
+    this.approvalsByThread.clearThread(threadId);
+    this.transport.clearSessionAllowances();
+    await this.transport.newSession();
+    this.activeSessionId = this.transport.nativeSessionId;
+    if (this.activeSessionId) {
+      this.threads.bindNativeSession(threadId, this.activeSessionId);
+    }
+    // Wipe UI transcript for this tab.
+    const thread = this.resolveThread(threadId);
+    if (thread) {
+      if ('isDraft' in thread && thread.isDraft) {
+        thread.messages = [];
+        thread.title = 'New Chat';
+        thread.updatedAt = new Date().toISOString();
+        thread.nativeSessionId = this.activeSessionId;
+      } else {
+        this.threads.persist({
+          id: thread.id,
+          title: 'New Chat',
+          updatedAt: new Date().toISOString(),
+          nativeSessionId: this.activeSessionId,
+          messages: [],
+        });
+      }
+    }
+    this.pushThreads();
+    this.pushReviewForActiveThread();
+    this.postTurnState('idle');
+    const shown = this.resolveThread(threadId);
+    if (shown) {
+      this.post({
+        type: 'thread:show',
+        thread: this.toThreadSummary(shown),
+        freshContext: true,
+      });
+    }
+  }
+
+  private async exportActiveSession(): Promise<void> {
+    await this.ensureStarted();
+    const thread = this.activeThreadId ? this.resolveThread(this.activeThreadId) : undefined;
+    const target = await vscode.window.showSaveDialog({
+      saveLabel: 'Export',
+      filters: { HTML: ['html'], All: ['*'] },
+      defaultUri: vscode.Uri.file(
+        path.join(
+          this.workspaceRoot() || os.homedir(),
+          `${(thread?.title || 'auggie-session').replace(/[<>:"/\\|?*]/g, '_').slice(0, 48)}.html`,
+        ),
+      ),
+    });
+    if (!target) return;
+    const outPath = target.fsPath;
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    const auggiePath = cfg.get<string>('auggiePath') || 'auggie';
+    const sessionRef =
+      resumeTargetForThread(thread?.nativeSessionId) ||
+      this.activeSessionId ||
+      this.transport.nativeSessionId;
+    const args = sessionRef
+      ? ['--export', outPath, '--session', sessionRef]
+      : ['--export', outPath];
+    const result = await runAuggie(args, {
+      auggiePath,
+      cwd: this.workspaceRoot(),
+      timeoutMs: 60_000,
+    });
+    if (result.code !== 0) {
+      throw new Error(result.stderr.trim() || result.stdout.trim() || 'auggie --export failed');
+    }
+    const open = await vscode.window.showInformationMessage(
+      `Exported transcript to ${outPath}`,
+      'Open',
+    );
+    if (open === 'Open') {
+      await vscode.env.openExternal(target);
+    }
+  }
+
+  private async handleTerminalHandoff(): Promise<void> {
+    if (this.transport.isTurning || this.runningThreadId) {
+      this.post({ type: 'error:banner', message: TERMINAL_BUSY_MESSAGE, recoverable: true });
+      return;
+    }
+    const root = this.workspaceRoot();
+    if (!root) {
+      throw new Error('Open a workspace folder before handing off to Terminal.');
+    }
+    const threadId = this.activeThreadId;
+    const thread = threadId ? this.resolveThread(threadId) : undefined;
+    const sessionPath = resolveSessionPathForHandoff(
+      resumeTargetForThread(thread?.nativeSessionId) || this.activeSessionId,
+    );
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    const auggiePath = cfg.get<string>('auggiePath') || 'auggie';
+    const plan = buildTerminalHandoffCommand({
+      auggiePath,
+      sessionPath,
+      tabTitle: thread?.title || 'Chat',
+      cwd: root,
+      permissionPreset: this.permissionPreset,
+    });
+    const terminal = vscode.window.createTerminal({
+      name: plan.name,
+      cwd: plan.cwd,
+    });
+    if (threadId) {
+      this.handoffTerminals.set(terminal, { threadId, sessionPath });
+    }
+    terminal.show(true);
+    terminal.sendText(plan.commandLine, true);
+    this.post({
+      type: 'terminal:banner',
+      message: 'Session opened in Terminal · Refresh when done',
+      showRefresh: true,
+    });
+  }
+
+  private async refreshAfterTerminalHandoff(threadId: string | undefined): Promise<void> {
+    if (!threadId) return;
+    await this.ensureStarted();
+    const thread = this.resolveThread(threadId);
+    const resumeTarget = resumeTargetForThread(thread?.nativeSessionId) || this.activeSessionId;
+    if (this.activeThreadId === threadId && resumeTarget) {
+      try {
+        await this.transport.setSessionBinding({ sessionId: resumeTarget });
+        this.activeSessionId = this.transport.nativeSessionId ?? resumeTarget;
+        if (this.activeSessionId) {
+          this.threads.bindNativeSession(threadId, this.activeSessionId);
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.post({
+          type: 'error:banner',
+          message: `Could not re-bind session after Terminal: ${message}`,
+          recoverable: true,
+        });
+      }
+    }
+    await this.refreshStats();
+    this.pushThreads();
+    if (this.activeThreadId === threadId) {
+      const shown = this.resolveThread(threadId);
+      if (shown) {
+        this.post({
+          type: 'thread:show',
+          thread: this.toThreadSummary(shown),
+          freshContext: this.freshContext,
+        });
+      }
+      this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
+    }
+    this.post({ type: 'terminal:banner', message: undefined, showRefresh: false });
   }
 
   /**
@@ -3334,4 +3670,16 @@ function isLikelyNativeSession(value: string | undefined): boolean {
     return false;
   }
   return /[\\/]/.test(v) || /\.jsonl?$/i.test(v) || /^[0-9a-f-]{8,}$/i.test(v);
+}
+
+function toSlashCommandView(cmd: SlashCommand): SlashCommandView {
+  return {
+    id: cmd.id,
+    name: cmd.name,
+    description: cmd.description,
+    group: cmd.group,
+    action: cmd.action,
+    takesArgs: cmd.takesArgs,
+    argumentHint: cmd.argumentHint,
+  };
 }

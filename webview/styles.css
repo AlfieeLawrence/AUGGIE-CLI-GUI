@@ -1,14 +1,28 @@
 :root {
   --gap: 8px;
   --radius: 10px;
-  --border: color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
-  --soft: color-mix(in srgb, var(--vscode-foreground) 5%, transparent);
-  --soft-2: color-mix(in srgb, var(--vscode-foreground) 9%, transparent);
-  --ok: var(--vscode-testing-iconPassed, #3fb950);
-  --danger: var(--vscode-errorForeground, #f14c4c);
-  --accent: var(--vscode-button-background);
-  --accent-fg: var(--vscode-button-foreground);
-  --muted: var(--vscode-descriptionForeground);
+  --radius-lg: 12px;
+  --radius-sm: 6px;
+  --surface-canvas: var(--vscode-sideBar-background, #1e1e1e);
+  --surface-elevated: color-mix(in srgb, var(--vscode-editor-background, #252526) 88%, var(--vscode-foreground) 4%);
+  --surface-code: var(--vscode-textCodeBlock-background, color-mix(in srgb, var(--vscode-editor-background) 92%, #000 8%));
+  --surface-hover: color-mix(in srgb, var(--vscode-foreground) 7%, transparent);
+  --border-subtle: color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+  --border: var(--border-subtle);
+  --soft: color-mix(in srgb, var(--vscode-foreground) 4%, transparent);
+  --soft-2: var(--surface-hover);
+  --text-primary: color-mix(in srgb, var(--vscode-foreground) 92%, #f5f2eb 8%);
+  --text-secondary: var(--vscode-descriptionForeground, color-mix(in srgb, var(--vscode-foreground) 62%, transparent));
+  --text-muted: color-mix(in srgb, var(--vscode-descriptionForeground, var(--vscode-foreground)) 72%, transparent);
+  --ok: color-mix(in srgb, var(--vscode-testing-iconPassed, #3fb950) 82%, #9ae6b4 18%);
+  --danger: color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 78%, #feb2b2 22%);
+  --accent-primary: var(--vscode-button-background, #3b82c4);
+  --accent: var(--accent-primary);
+  --accent-fg: var(--vscode-button-foreground, #fff);
+  --muted: var(--text-secondary);
+  --ease-micro: 140ms ease;
+  --pad-x: 15px;
+  --turn-gap: 18px;
 }
 
 * { box-sizing: border-box; }
@@ -23,8 +37,9 @@ html, body {
   flex-direction: column;
   font-family: var(--vscode-font-family);
   font-size: var(--vscode-font-size);
-  color: var(--vscode-foreground);
-  background: var(--vscode-sideBar-background);
+  color: var(--text-primary);
+  background: var(--surface-canvas);
+  font-variant-numeric: tabular-nums;
 }
 
 button, select, textarea, input {
@@ -38,10 +53,11 @@ button, select, textarea, input {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--border);
+  padding: 8px var(--pad-x);
+  border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
   min-height: 36px;
+  background: var(--surface-canvas);
 }
 
 .chrome-title {
@@ -79,18 +95,19 @@ button, select, textarea, input {
   width: 28px;
   height: 28px;
   border: none;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: transparent;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  opacity: 0.85;
-  color: inherit;
+  opacity: 0.72;
+  color: var(--text-secondary);
+  transition: background var(--ease-micro), opacity var(--ease-micro), color var(--ease-micro);
 }
-.icon-btn:hover { background: var(--soft-2); opacity: 1; }
-.icon-btn.active { background: var(--soft-2); opacity: 1; }
-.icon-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.75; }
+.icon-btn:hover { background: var(--surface-hover); opacity: 1; color: var(--text-primary); }
+.icon-btn.active { background: var(--surface-hover); opacity: 1; color: var(--text-primary); }
+.icon-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .icon-btn .update-dot {
   position: absolute;
   top: 5px;
@@ -157,7 +174,7 @@ button, select, textarea, input {
   overflow: hidden;
   border: none;
   border-radius: 0;
-  background: var(--vscode-sideBar-background);
+  background: var(--surface-elevated);
   box-shadow: none;
   padding: 0;
   flex-direction: column;
@@ -268,11 +285,11 @@ button, select, textarea, input {
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 4px 6px 0;
-  border-bottom: 1px solid var(--border);
+  padding: 4px var(--pad-x) 0;
+  border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
   min-height: 30px;
-  background: color-mix(in srgb, var(--vscode-sideBar-background) 92%, #000);
+  background: var(--surface-canvas);
 }
 
 .tab-bar-scroll {
@@ -307,9 +324,10 @@ button, select, textarea, input {
   color: var(--vscode-foreground);
 }
 .tab.active {
-  background: var(--vscode-sideBar-background);
-  border-color: var(--border);
-  color: var(--vscode-foreground);
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-primary);
+  box-shadow: inset 0 -2px 0 var(--accent-primary);
   font-weight: 600;
 }
 .tab.muted {
@@ -674,11 +692,13 @@ button, select, textarea, input {
 .msg.user {
   align-self: stretch;
   position: relative;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--surface-elevated);
   white-space: pre-wrap;
+  margin: 2px 0 var(--turn-gap);
+  box-shadow: 0 1px 0 color-mix(in srgb, #000 18%, transparent);
 }
 .msg.user .msg-actions {
   position: absolute;
@@ -716,17 +736,48 @@ button, select, textarea, input {
 .empty-state {
   margin: auto;
   text-align: center;
-  max-width: 260px;
-  color: var(--muted);
+  max-width: 340px;
+  color: var(--text-secondary);
   font-size: 13px;
-  line-height: 1.45;
-  padding: 24px 12px;
+  line-height: 1.5;
+  padding: 48px 16px 32px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
 }
-.empty-state strong {
-  display: block;
-  color: var(--vscode-foreground);
-  margin-bottom: 6px;
-  font-size: 14px;
+.empty-emblem {
+  color: var(--text-muted);
+  opacity: 0.55;
+  margin-bottom: 4px;
+}
+.empty-heading {
+  color: var(--text-primary);
+  font-size: 18px;
+  font-weight: 560;
+  letter-spacing: -0.01em;
+}
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.empty-chip {
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--ease-micro), color var(--ease-micro), border-color var(--ease-micro);
+}
+.empty-chip:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+  border-color: color-mix(in srgb, var(--accent-primary) 35%, var(--border-subtle));
 }
 
 /* ── Step / tool cards (inline per turn) ─────────────────────────────────── */
@@ -734,16 +785,19 @@ button, select, textarea, input {
 .turn-steps {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 0 2px 6px;
+  gap: 4px;
+  padding: 0 2px 10px 10px;
+  margin: 0 0 8px;
   flex-shrink: 0;
+  border-left: 1px solid var(--border-subtle);
 }
 .turn-steps.collapsed .step-body,
 .turn-steps.collapsed-history:not(.open) .step-body { display: none; }
 .steps-toggle {
   align-self: flex-start;
   font-size: 11px;
-  opacity: 0.75;
+  opacity: 0.78;
+  color: var(--text-secondary);
 }
 .read-card {
   border: 1px solid var(--border);
@@ -919,9 +973,10 @@ button, select, textarea, input {
 /* ── Change Tracker dock ────────────────────────────────────────────────── */
 
 .review-dock {
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--border-subtle);
   flex-shrink: 0;
-  background: var(--vscode-sideBar-background);
+  background: var(--surface-canvas);
+  padding: 0 4px;
 }
 .review-dock.hidden { display: none; }
 .review-bar {
@@ -1040,20 +1095,53 @@ button, select, textarea, input {
 /* ── Unified composer card ──────────────────────────────────────────────── */
 
 .composer-wrap {
-  padding: 8px 10px 10px;
+  padding: 8px var(--pad-x) 12px;
   flex-shrink: 0;
 }
 
 .composer-card {
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--vscode-input-background, var(--soft));
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px 8px;
+  gap: 6px;
+  padding: 10px 12px 10px;
   position: relative;
+  box-shadow: 0 8px 24px color-mix(in srgb, #000 18%, transparent);
+  transition: border-color var(--ease-micro), box-shadow var(--ease-micro);
 }
+.composer-card:focus-within {
+  border-color: color-mix(in srgb, var(--accent-primary) 45%, var(--border-subtle));
+}
+
+.attach-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 2px;
+}
+.attach-strip.hidden { display: none; }
+.attach-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--soft);
+}
+.attach-x {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+}
+.attach-x:hover { color: var(--text-primary); }
 
 .composer-card textarea {
   width: 100%;
@@ -1136,29 +1224,29 @@ button, select, textarea, input {
 .composer-footer .spacer { flex: 1; }
 
 .msg-model-badge {
-  margin-top: 6px;
+  margin-top: 8px;
   font-size: 11px;
   line-height: 1.3;
-  color: var(--vscode-descriptionForeground, #8b8b8b);
-  opacity: 0.85;
+  color: var(--text-muted);
+  opacity: 0.9;
   user-select: none;
 }
 
 .code-block {
   margin: 8px 0;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
   overflow: hidden;
-  background: var(--vscode-textCodeBlock-background, var(--soft));
+  background: var(--surface-code);
 }
 .code-block-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 4px 8px;
-  border-bottom: 1px solid var(--border);
-  background: var(--soft-2);
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--surface-code) 88%, var(--vscode-foreground) 4%);
   font-size: 11px;
 }
 .code-lang {
@@ -1253,28 +1341,62 @@ button, select, textarea, input {
 }
 .ctx-popover .row strong { color: var(--vscode-foreground); font-weight: 600; }
 
-.composer-actions {
+.composer-left {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.composer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex: 0 0 auto;
 }
 
+.composer-telemetry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.cost-readout.hidden { display: none; }
+
+.pill-btn {
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background var(--ease-micro), color var(--ease-micro);
+}
+.pill-btn:hover { background: var(--surface-hover); color: var(--text-primary); }
+.pill-btn.muted { opacity: 0.75; }
+
 .send-btn {
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   border: none;
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--accent-primary);
   color: var(--accent-fg);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   box-shadow: 0 1px 2px color-mix(in srgb, #000 18%, transparent);
+  transition: transform var(--ease-micro), background var(--ease-micro), opacity var(--ease-micro);
 }
+.send-btn:hover { transform: translateY(-0.5px); }
 .send-btn.stop { background: var(--danger); color: #fff; }
-.send-btn:disabled { opacity: 0.45; cursor: default; }
+.send-btn:disabled { opacity: 0.45; cursor: default; transform: none; }
 .send-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
 #attach-btn svg {
@@ -1367,4 +1489,78 @@ button, select, textarea, input {
   flex: 0 0 auto;
   color: var(--muted);
   font-size: 11px;
+}
+
+/* ── Slash command menu (anchored above composer) ───────────────────────── */
+
+.slash-menu {
+  display: none;
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: calc(100% + 8px);
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  box-shadow: 0 12px 32px color-mix(in srgb, #000 28%, transparent);
+  padding: 8px;
+  z-index: 20;
+}
+.slash-menu.open { display: block; }
+.slash-section + .slash-section { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
+.slash-label {
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding: 2px 8px 6px;
+  font-weight: 650;
+}
+.slash-empty {
+  padding: 10px 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.slash-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  border-radius: var(--radius-sm);
+  padding: 7px 8px;
+  cursor: pointer;
+  transition: background var(--ease-micro);
+}
+.slash-item:hover,
+.slash-item.active {
+  background: color-mix(in srgb, var(--accent-primary) 18%, var(--surface-hover));
+}
+.slash-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.slash-desc {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.read-card,
+.edit-card,
+.step-card {
+  border: none !important;
+  border-radius: var(--radius-sm) !important;
+  background: transparent !important;
+}
+.read-card:hover,
+.edit-card:hover,
+.step-card:hover {
+  background: var(--surface-hover) !important;
 }
