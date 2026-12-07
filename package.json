@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Fast, credit-efficient Cursor/Copilot-style GUI wrapper for the Auggie CLI 1.x. The extension owns UI + warm ACP transport; Auggie owns sessions, history, indexing, rules, and MCP.",
-  "version": "2.4.7",
+  "version": "2.4.8",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -267,6 +267,13 @@
           "type": "boolean",
           "default": true,
           "description": "Pass --enable-tool-search so MCP tools are discovered on demand (saves context/credits). Keep on unless debugging tool schemas."
+        },
+        "auggieChat.chatFontSize": {
+          "type": "number",
+          "default": 12.5,
+          "minimum": 10,
+          "maximum": 18,
+          "description": "Sidebar chat font size in pixels (assistant prose, user messages, and composer). Inline/fenced code scale proportionally."
         }
       }
     }

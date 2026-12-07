@@ -4,6 +4,7 @@ import {
   enhanceCodeBlockHtml,
   extractFencedCodeBlocks,
   normalizeFenceMarkdown,
+  wrapTablesInScroll,
 } from './markdownRender';
 
 test('extractFencedCodeBlocks handles 3- and 4-backtick fences with languages', () => {
@@ -51,4 +52,14 @@ test('enhanceCodeBlockHtml adds language header and copy payload', () => {
   assert.match(out, /class="code-lang">python</);
   assert.match(out, /class="code-copy-btn"/);
   assert.match(out, /data-code="def x\(\):\n    return 1/);
+});
+
+test('wrapTablesInScroll wraps markdown tables for horizontal scroll', () => {
+  const table = '<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>';
+  const wrapped = wrapTablesInScroll(table);
+  assert.match(wrapped, /^<div class="table-scroll"><table>/);
+  assert.match(wrapped, /<\/table><\/div>$/);
+  // enhanceCodeBlockHtml also wraps tables.
+  const viaEnhance = enhanceCodeBlockHtml(`<p>hi</p>${table}`);
+  assert.match(viaEnhance, /table-scroll/);
 });

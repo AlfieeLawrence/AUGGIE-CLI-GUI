@@ -1,0 +1,180 @@
+import {
+  classifyStepKind,
+  isSyntheticApprovalEcho,
+  type StepKind,
+  type StepSummary,
+} from './stepSummary';
+
+export type StepRowKind = 'thinking' | 'edit' | 'read' | 'command' | 'agent' | 'other';
+
+/** Copilot-style single-line step row (display-only). */
+export interface StepRowView {
+  kind: StepRowKind;
+  /** Verb label: Evaluating / Edited / Read / Ran / Agent */
+  verb: string;
+  /** Short primary text on the same line. */
+  primary: string;
+  /** Optional monospace pill (e.g. truncated shell command). */
+  pill?: string;
+  /** Aggregate +X −Y for edit groups. */
+  statsAdd?: number;
+  statsDel?: number;
+  /** Expandable file paths (reads/edits). */
+  paths?: string[];
+  /** Underlying step callIds represented by this row. */
+  callIds: string[];
+  status: StepSummary['status'];
+  /** Subagent metadata passthrough. */
+  agentType?: string;
+  latestLine?: string;
+  elapsedMs?: number;
+}
+
+function basename(p: string): string {
+  const norm = String(p || '').replace(/\\/g, '/');
+  const parts = norm.split('/');
+  return parts[parts.length - 1] || norm;
+}
+
+function shortCommand(cmd: string | undefined): string {
+  const line = String(cmd || '')
+    .trim()
+    .split(/\r?\n/, 1)[0];
+  if (!line) return '';
+  return line.length > 48 ? `${line.slice(0, 47)}…` : line;
+}
+
+function visibleSteps(steps: ReadonlyArray<StepSummary>): StepSummary[] {
+  return steps.filter(
+    (s) =>
+      !isSyntheticApprovalEcho(s.label) &&
+      !isSyntheticApprovalEcho(s.command) &&
+      s.status !== 'pending_approval',
+  );
+}
+
+/**
+ * Condense tool steps into Copilot-style single-line rows.
+ * Groups consecutive reads / edits; keeps commands and agents as individual rows.
+ */
+export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[] {
+  const list = visibleSteps(steps);
+  const rows: StepRowView[] = [];
+  let i = 0;
+  while (i < list.length) {
+    const step = list[i]!;
+    const kind: StepKind = step.kind ?? classifyStepKind(step);
+
+    if (kind === 'agent') {
+      rows.push({
+        kind: 'agent',
+        verb: 'Agent',
+        primary:
+          step.subagent?.latestLine ||
+          step.label ||
+          `(${step.subagent?.agentType || 'general-purpose'})`,
+        callIds: [step.callId],
+        status: step.status,
+        agentType: step.subagent?.agentType,
+        latestLine: step.subagent?.latestLine,
+        elapsedMs: step.subagent?.elapsedMs ?? step.subagent?.durationMs,
+      });
+      i += 1;
+      continue;
+    }
+
+    if (kind === 'command') {
+      const pill = shortCommand(step.command || step.label);
+      rows.push({
+        kind: 'command',
+        verb: 'Ran',
+        primary: step.label && step.label !== step.command ? step.label : pill || 'command',
+        pill: pill || undefined,
+        callIds: [step.callId],
+        status: step.status,
+      });
+      i += 1;
+      continue;
+    }
+
+    if (kind === 'read' || kind === 'edit') {
+      const groupKind = kind;
+      const group: StepSummary[] = [];
+      while (i < list.length) {
+        const cur = list[i]!;
+        const curKind = cur.kind ?? classifyStepKind(cur);
+        if (curKind !== groupKind) break;
+        group.push(cur);
+        i += 1;
+      }
+      const paths = [
+        ...new Set(
+          group
+            .map((s) => s.path || s.label)
+            .filter(Boolean)
+            .map((p) => String(p)),
+        ),
+      ];
+      let add = 0;
+      let del = 0;
+      let sawDiff = false;
+      for (const s of group) {
+        if (typeof s.diffCounts?.additions === 'number') {
+          add += s.diffCounts.additions;
+          sawDiff = true;
+        }
+        if (typeof s.diffCounts?.deletions === 'number') {
+          del += s.diffCounts.deletions;
+          sawDiff = true;
+        }
+      }
+      const count = paths.length || group.length;
+      const running = group.some((s) => s.status === 'running');
+      const errored = group.some((s) => s.status === 'error');
+      rows.push({
+        kind: groupKind,
+        verb: groupKind === 'edit' ? 'Edited' : 'Read',
+        primary: count === 1 ? basename(paths[0] || 'file') : `${count} files`,
+        paths,
+        statsAdd: groupKind === 'edit' && sawDiff ? add : undefined,
+        statsDel: groupKind === 'edit' && sawDiff ? del : undefined,
+        callIds: group.map((s) => s.callId),
+        status: errored ? 'error' : running ? 'running' : 'done',
+      });
+      continue;
+    }
+
+    // Thinking / other — treat running other without path/command as Evaluating.
+    if (step.status === 'running' && !step.path && !step.command) {
+      rows.push({
+        kind: 'thinking',
+        verb: 'Evaluating',
+        primary: step.label || '…',
+        callIds: [step.callId],
+        status: step.status,
+      });
+    } else {
+      rows.push({
+        kind: 'other',
+        verb: 'Tool',
+        primary: step.label || step.path || 'tool',
+        callIds: [step.callId],
+        status: step.status,
+      });
+    }
+    i += 1;
+  }
+  return rows;
+}
+
+/** Live status line while a turn is streaming. */
+export function formatTurnRunningStatus(input: {
+  running: boolean;
+  elapsedMs: number;
+  activeLabel?: string;
+}): string | undefined {
+  if (!input.running) return undefined;
+  const sec = Math.max(0, Math.round(input.elapsedMs / 1000));
+  const label = (input.activeLabel || 'Running').trim() || 'Running';
+  return `${label} · ${sec}s`;
+}

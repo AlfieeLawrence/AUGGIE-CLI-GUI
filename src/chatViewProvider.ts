@@ -43,6 +43,7 @@ import {
   shouldAttemptAutoFailover,
   type SelectionAttachment,
 } from './autoTurnHelpers';
+import { clampChatFontSize, CHAT_FONT_SIZE_DEFAULT } from './chatFontSize';
 import {
   CrossVendorModelRouter,
   detectHasImages,
@@ -755,6 +756,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.pushThreads();
     this.pushReviewForActiveThread();
     this.syncApprovalsForActiveThread();
+    // Push Settings (incl. chatFontSize) so the webview can apply CSS vars on load.
+    this.post({ type: 'settings:state', settings: this.buildSettingsView() });
     void this.ensureStarted();
   }
 
@@ -3590,6 +3593,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       routerStickiness:
         (cfg.get<boolean>('routerStickyFollowUps') ??
           cfg.get<boolean>('routerStickiness')) !== false,
+      chatFontSize: clampChatFontSize(
+        cfg.get<number>('chatFontSize') ?? CHAT_FONT_SIZE_DEFAULT,
+      ),
       ...this.cliStatusFields(),
     };
   }
@@ -3821,6 +3827,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       case 'setRouterStickyFollowUps':
       case 'setRouterStickiness': {
         await updateExtConfigIfChanged('routerStickyFollowUps', Boolean(msg.value));
+        break;
+      }
+      case 'setChatFontSize': {
+        const next = clampChatFontSize(msg.value);
+        await updateExtConfigIfChanged('chatFontSize', next);
         break;
       }
       case 'setDefaultEffort': {

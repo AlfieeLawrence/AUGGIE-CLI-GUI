@@ -16,8 +16,25 @@ import type {
 } from '../src/types';
 import { AUTO_EFFORT_TOOLTIP, resolveComposerEffortControl } from '../src/composerEffort';
 import { formatModelEffortBadge } from '../src/defaults';
+import {
+  CHAT_FONT_SIZE_DEFAULT,
+  CHAT_FONT_SIZE_STEP,
+  clampChatFontSize,
+  formatChatFontSizeCss,
+  nudgeChatFontSize,
+} from '../src/chatFontSize';
 import { enhanceCodeBlockHtml, normalizeFenceMarkdown } from '../src/markdownRender';
 import { PendingApprovalsStore, shouldKeepStepsExpanded } from '../src/pendingApprovals';
+import {
+  aggregateReviewDiffTotals,
+  nextReviewDockCollapsed,
+  reviewPathsAdded,
+} from '../src/reviewDock';
+import {
+  formatStepRows,
+  formatTurnRunningStatus,
+  type StepRowView,
+} from '../src/stepRowFormat';
 import {
   applySettingsSyncExclusions,
   catalogHasPrism,
@@ -139,6 +156,14 @@ const ICONS = {
   trash: '<svg viewBox="0 0 16 16"><path d="M3.5 5h9M6 5V3.5h4V5M5 5.5l.5 7h5l.5-7"/></svg>',
   gear: '<svg viewBox="0 0 16 16"><path d="M6.4 1.8h3.2l.35 1.45 1.35.55 1.25-.9 1.6 1.6-.9 1.25.55 1.35 1.45.35v3.2l-1.45.35-.55 1.35.9 1.25-1.6 1.6-1.25-.9-1.35.55-.35 1.45H6.4l-.35-1.45-1.35-.55-1.25.9-1.6-1.6.9-1.25L2.2 9.6 1.8 9.25V6.05l1.45-.35.55-1.35-.9-1.25 1.6-1.6 1.25.9 1.35-.55z"/><circle cx="8" cy="8" r="2.1"/></svg>',
   fork: '<svg viewBox="0 0 16 16"><path d="M5 3v6.5A2.5 2.5 0 0 0 7.5 12H11"/><circle cx="5" cy="3" r="1.4"/><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/></svg>',
+  sparkle:
+    '<svg viewBox="0 0 16 16"><path d="M8 2.5v2.2M8 11.3V13.5M2.5 8h2.2M11.3 8H13.5M4.2 4.2l1.5 1.5M10.3 10.3l1.5 1.5M11.8 4.2l-1.5 1.5M5.7 10.3l-1.5 1.5"/><circle cx="8" cy="8" r="1.6"/></svg>',
+  tools:
+    '<svg viewBox="0 0 16 16"><path d="M10.8 3.2a2.4 2.4 0 0 1 2 2L9.5 8.5 7.5 6.5l3.3-3.3zM6.2 7.8 3.5 12.2l1.2.2.2 1.2 4.4-2.7"/><path d="M3.2 12.8l.8-.8"/></svg>',
+  book:
+    '<svg viewBox="0 0 16 16"><path d="M3.5 3.5h4.2c.9 0 1.8.4 2.3 1.1.5-.7 1.4-1.1 2.3-1.1h.2v9h-.2c-.9 0-1.8.2-2.3.8-.5-.6-1.4-.8-2.3-.8H3.5z"/><path d="M8 4.2v8.3"/></svg>',
+  hubot:
+    '<svg viewBox="0 0 16 16"><rect x="3.5" y="5" width="9" height="7.5" rx="1.5"/><path d="M8 2.5V5M5.5 8.5h1M9.5 8.5h1M6 11h4"/></svg>',
 };
 
 const state = {
@@ -182,7 +207,12 @@ const state = {
   /** Thread ids with unanswered approvals (amber tab dots). */
   pendingApprovalThreadIds: [] as string[],
   review: [] as ReviewFile[],
+  /** Copilot-style Change Review dock collapse (persists across re-renders). */
+  isChangesDockCollapsed: false,
   reviewOpen: false,
+  chatFontSize: CHAT_FONT_SIZE_DEFAULT,
+  turnStartedAt: 0,
+  turnStatusTimer: undefined as number | undefined,
   threads: [] as ThreadSummary[],
   openThreadIds: [] as string[],
   activeThreadId: undefined as string | undefined,
@@ -385,6 +415,8 @@ const composerHint = el('div', 'banner soft hidden');
 composerHint.id = 'composer-hint';
 composerHint.appendChild(el('span', '', ''));
 const transcript = el('div', 'transcript');
+const turnStatus = el('div', 'turn-status hidden');
+turnStatus.id = 'turn-status';
 const reviewDock = el('div', 'review-dock hidden');
 const approvalDock = el('div', 'approval-dock hidden');
 approvalDock.id = 'approval-dock';
@@ -604,18 +636,21 @@ app.append(
   bannerHost,
   busyBanner,
   transcript,
+  turnStatus,
   reviewDock,
   approvalDock,
   composerWrap,
   subagentDrawer,
 );
 showEmptyState();
+applyChatFontSize(state.chatFontSize);
 renderModelOptions();
 renderChrome();
 renderTabs();
 renderCtxRing();
 renderReview();
 renderApprovalDock();
+renderTurnStatus();
 
 let assistantEl: HTMLDivElement | null = null;
 /** Live steps host mounted above the in-flight assistant message. */
@@ -826,6 +861,98 @@ function renderMarkdownHtml(text: string): string {
   }
 }
 
+/** Apply chat font size as a CSS variable without resetting scroll. */
+function applyChatFontSize(raw: unknown): number {
+  const px = clampChatFontSize(raw);
+  state.chatFontSize = px;
+  const scroll = transcript.scrollTop;
+  document.documentElement.style.setProperty('--auggie-chat-font-size', formatChatFontSizeCss(px));
+  requestAnimationFrame(() => {
+    transcript.scrollTop = scroll;
+  });
+  return px;
+}
+
+function renderTurnStatus(): void {
+  if (!state.running) {
+    turnStatus.classList.add('hidden');
+    turnStatus.innerHTML = '';
+    if (state.turnStatusTimer != null) {
+      window.clearInterval(state.turnStatusTimer);
+      state.turnStatusTimer = undefined;
+    }
+    return;
+  }
+  const active = [...state.liveSteps.values()].find((s) => s.status === 'running');
+  const label =
+    active?.label ||
+    (active?.kind === 'agent' ? 'Agent' : undefined) ||
+    'Running';
+  const text = formatTurnRunningStatus({
+    running: true,
+    elapsedMs: Date.now() - (state.turnStartedAt || Date.now()),
+    activeLabel: label,
+  });
+  turnStatus.classList.remove('hidden');
+  turnStatus.innerHTML = '';
+  turnStatus.appendChild(el('span', 'spin'));
+  turnStatus.appendChild(el('span', '', text || 'Running'));
+  if (state.turnStatusTimer == null) {
+    state.turnStatusTimer = window.setInterval(() => renderTurnStatus(), 1000);
+  }
+}
+
+function stepRowIcon(kind: StepRowView['kind']): string {
+  if (kind === 'thinking') return ICONS.sparkle;
+  if (kind === 'edit') return ICONS.tools;
+  if (kind === 'read') return ICONS.book;
+  if (kind === 'command') return ICONS.terminal;
+  if (kind === 'agent') return ICONS.hubot;
+  return ICONS.gear;
+}
+
+function renderStepRow(row: StepRowView): HTMLElement {
+  const block = el('div', 'step-row-block');
+  const btn = el('button', `step-row ${row.status}`) as HTMLButtonElement;
+  btn.type = 'button';
+  const icon = el('span', `codicon${row.kind === 'thinking' || row.status === 'running' ? ' pulse' : ''}`);
+  icon.innerHTML = stepRowIcon(row.kind);
+  btn.appendChild(icon);
+  btn.appendChild(el('span', 'verb', row.verb));
+  btn.appendChild(el('span', 'primary', row.primary));
+  if (row.pill) {
+    btn.appendChild(el('span', 'pill', row.pill));
+  }
+  if (row.statsAdd != null || row.statsDel != null) {
+    const stats = el('span', 'stats');
+    if (row.statsAdd != null) stats.appendChild(el('span', 'add', `+${row.statsAdd}`));
+    if (row.statsDel != null) stats.appendChild(el('span', 'del', `−${row.statsDel}`));
+    btn.appendChild(stats);
+  }
+  if (row.kind === 'agent') {
+    btn.appendChild(el('span', 'chevron', '›'));
+  }
+  const detail = el(
+    'div',
+    'step-row-detail',
+    row.paths?.join('\n') || row.pill || row.latestLine || '',
+  );
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (row.kind === 'agent') {
+      const id = row.callIds[0];
+      if (id) openSubagentDrawer(id);
+      return;
+    }
+    if (row.kind === 'command' && row.callIds[0]) {
+      post({ type: 'terminal:focus', callId: row.callIds[0] });
+    }
+    block.classList.toggle('open');
+  });
+  block.append(btn, detail);
+  return block;
+}
+
 function bindCodeCopyButtons(root: HTMLElement): void {
   root.querySelectorAll<HTMLButtonElement>('button.code-copy-btn').forEach((btn) => {
     if (btn.dataset.bound === '1') return;
@@ -901,9 +1028,11 @@ function beginLiveTurn(): void {
   state.liveSteps.clear();
   state.liveStepsOpen = true;
   state.liveTurnId = '';
+  state.turnStartedAt = Date.now();
   // Keep historical subagentRuns; only clear when a new live agent id arrives.
   liveStepsHost?.remove();
   liveStepsHost = null;
+  renderTurnStatus();
 }
 
 function clearLiveTurn(): void {
@@ -1302,6 +1431,7 @@ function renderLiveSteps(): void {
   if (visibleSteps.length === 0) {
     liveStepsHost?.remove();
     liveStepsHost = null;
+    renderTurnStatus();
     return;
   }
   const host = ensureLiveStepsHost();
@@ -1313,31 +1443,12 @@ function renderLiveSteps(): void {
   if (forceOpen) state.liveStepsOpen = true;
   host.classList.toggle('collapsed', !state.liveStepsOpen);
 
-  const toggle = el(
-    'button',
-    'steps-toggle text-btn muted',
-    state.liveStepsOpen
-      ? summarizeSteps(visibleSteps) || 'Hide steps'
-      : summarizeSteps(visibleSteps) || 'Show steps',
-  ) as HTMLButtonElement;
-  toggle.type = 'button';
-  toggle.disabled = forceOpen;
-  toggle.addEventListener('click', () => {
-    if (forceOpen) return;
-    state.liveStepsOpen = !state.liveStepsOpen;
-    renderLiveSteps();
-  });
-  host.appendChild(toggle);
-
-  if (!state.liveStepsOpen) {
-    return;
+  const rail = el('div', 'step-rail');
+  for (const row of formatStepRows(visibleSteps)) {
+    rail.appendChild(renderStepRow(row));
   }
-
-  const body = el('div', 'step-body');
-  for (const step of visibleSteps) {
-    body.appendChild(renderStepCard(step as StepState));
-  }
-  host.appendChild(body);
+  host.appendChild(rail);
+  renderTurnStatus();
 }
 
 function buildCollapsedSteps(steps: StepSummary[]): HTMLDivElement {
@@ -1346,17 +1457,15 @@ function buildCollapsedSteps(steps: StepSummary[]): HTMLDivElement {
   const summaryText = summarizeSteps(steps) || `${steps.length} steps`;
   const toggle = el('button', 'steps-toggle text-btn muted', summaryText) as HTMLButtonElement;
   toggle.type = 'button';
-  const body = el('div', 'step-body');
-  body.hidden = true;
-  for (const step of steps) {
-    body.appendChild(renderStepCard({ ...step, open: false }));
+  const rail = el('div', 'step-rail');
+  for (const row of formatStepRows(steps)) {
+    rail.appendChild(renderStepRow(row));
   }
   toggle.addEventListener('click', () => {
     open = !open;
-    body.hidden = !open;
     host.classList.toggle('open', open);
   });
-  host.append(toggle, body);
+  host.append(toggle, rail);
   return host;
 }
 
@@ -1602,33 +1711,56 @@ function renderReview(): void {
   reviewDock.innerHTML = '';
   if (!state.review.length) {
     reviewDock.classList.add('hidden');
-    reviewDock.classList.remove('open');
+    reviewDock.classList.remove('collapsed');
+    state.reviewOpen = false;
     return;
   }
-  // Slim Change Review dock stays expanded while pending changes exist.
-  state.reviewOpen = true;
   reviewDock.classList.remove('hidden');
-  reviewDock.classList.add('open');
+  reviewDock.classList.toggle('collapsed', state.isChangesDockCollapsed);
+  state.reviewOpen = !state.isChangesDockCollapsed;
 
+  const totals = aggregateReviewDiffTotals(state.review);
   const bar = el('div', 'review-bar');
-  const toggle = el(
-    'button',
-    'toggle',
-    `${state.review.length} file${state.review.length === 1 ? '' : 's'} changed`,
-  ) as HTMLButtonElement;
+  const toggle = el('button', 'toggle') as HTMLButtonElement;
   toggle.type = 'button';
+  toggle.title = state.isChangesDockCollapsed ? 'Expand changes' : 'Collapse changes';
+  toggle.appendChild(
+    el('span', 'chevron', state.isChangesDockCollapsed ? '▸' : '▾'),
+  );
+  toggle.appendChild(
+    el(
+      'span',
+      'label',
+      `${totals.fileCount} file${totals.fileCount === 1 ? '' : 's'} changed`,
+    ),
+  );
+  const agg = el('span', 'agg');
+  agg.appendChild(el('span', 'add', `+${totals.additions}`));
+  agg.appendChild(document.createTextNode(' '));
+  agg.appendChild(el('span', 'del', `−${totals.deletions}`));
+  toggle.appendChild(agg);
   toggle.addEventListener('click', () => {
-    state.reviewOpen = !state.reviewOpen;
-    reviewDock.classList.toggle('open', state.reviewOpen);
+    state.isChangesDockCollapsed = nextReviewDockCollapsed({
+      currentlyCollapsed: state.isChangesDockCollapsed,
+      userToggled: true,
+    });
     renderReview();
   });
+
   const actionsRow = el('div', 'actions');
-  const undoAll = el('button', 'pill-btn muted', 'Undo All') as HTMLButtonElement;
+  const multi = state.review.length > 1;
+  const undoAll = el('button', 'pill-btn muted', multi ? 'Undo All' : 'Undo') as HTMLButtonElement;
   undoAll.type = 'button';
-  undoAll.addEventListener('click', () => post({ type: 'review:action', op: 'undo' }));
-  const keepAll = el('button', 'pill-btn', 'Keep All') as HTMLButtonElement;
+  undoAll.addEventListener('click', (e) => {
+    e.stopPropagation();
+    post({ type: 'review:action', op: 'undo' });
+  });
+  const keepAll = el('button', 'pill-btn', multi ? 'Keep All' : 'Keep') as HTMLButtonElement;
   keepAll.type = 'button';
-  keepAll.addEventListener('click', () => post({ type: 'review:action', op: 'keep' }));
+  keepAll.addEventListener('click', (e) => {
+    e.stopPropagation();
+    post({ type: 'review:action', op: 'keep' });
+  });
   actionsRow.append(undoAll, keepAll);
   bar.append(toggle, actionsRow);
 
@@ -1648,13 +1780,15 @@ function renderReview(): void {
     stats.innerHTML = `<span class="add">+${file.additions ?? 0}</span> <span class="del">−${file.deletions ?? 0}</span>`;
     const rowActions = el('div', 'row-actions');
     const keep = iconBtn('Keep', '✓');
-    keep.addEventListener('click', () =>
-      post({ type: 'review:action', op: 'keep', paths: [file.path] }),
-    );
+    keep.addEventListener('click', (e) => {
+      e.stopPropagation();
+      post({ type: 'review:action', op: 'keep', paths: [file.path] });
+    });
     const undo = iconBtn('Undo', '↩');
-    undo.addEventListener('click', () =>
-      post({ type: 'review:action', op: 'undo', paths: [file.path] }),
-    );
+    undo.addEventListener('click', (e) => {
+      e.stopPropagation();
+      post({ type: 'review:action', op: 'undo', paths: [file.path] });
+    });
     rowActions.append(keep, undo);
     row.append(pathBtn, stats, rowActions);
     body.appendChild(row);
@@ -1861,6 +1995,43 @@ function renderSettingsPanel(): void {
       ),
     );
   }
+
+  const fontRow = el('div', 'settings-row');
+  fontRow.appendChild(el('label', 'settings-label', 'Chat Text Size'));
+  const fontStepper = el('div', 'font-stepper');
+  const fontMinus = el('button', 'step-btn', '−') as HTMLButtonElement;
+  fontMinus.type = 'button';
+  fontMinus.title = 'Decrease chat font size';
+  const fontValue = el('span', 'value', `${clampChatFontSize(state.chatFontSize)}px`);
+  const fontPlus = el('button', 'step-btn', '+') as HTMLButtonElement;
+  fontPlus.type = 'button';
+  fontPlus.title = 'Increase chat font size';
+  const fontReset = el('button', 'reset-btn', 'Reset') as HTMLButtonElement;
+  fontReset.type = 'button';
+  fontReset.title = 'Reset to 12.5px';
+  const commitFont = (next: number) => {
+    const px = applyChatFontSize(next);
+    fontValue.textContent = `${px}px`;
+    if (state.settings) state.settings = { ...state.settings, chatFontSize: px };
+    post({ type: 'settings:action', op: 'setChatFontSize', value: px });
+  };
+  fontMinus.addEventListener('click', () =>
+    commitFont(nudgeChatFontSize(state.chatFontSize, -CHAT_FONT_SIZE_STEP)),
+  );
+  fontPlus.addEventListener('click', () =>
+    commitFont(nudgeChatFontSize(state.chatFontSize, CHAT_FONT_SIZE_STEP)),
+  );
+  fontReset.addEventListener('click', () => commitFont(CHAT_FONT_SIZE_DEFAULT));
+  fontStepper.append(fontMinus, fontValue, fontPlus, fontReset);
+  fontRow.appendChild(fontStepper);
+  body.appendChild(fontRow);
+  body.appendChild(
+    el(
+      'div',
+      'settings-note',
+      'Applies to assistant replies, user messages, and the composer (10–18px).',
+    ),
+  );
 
   const effortRow = el('div', 'settings-row');
   effortRow.appendChild(el('label', 'settings-label', 'Default Thinking / Effort'));
@@ -2924,6 +3095,12 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     case 'turn:state':
       state.running = msg.status === 'running';
+      if (msg.status === 'running' && !state.turnStartedAt) {
+        state.turnStartedAt = Date.now();
+      }
+      if (msg.status === 'idle') {
+        state.turnStartedAt = 0;
+      }
       state.activeModel = msg.activeModel;
       // Keep composer on Auto when the tab selection is an Auto profile.
       if (isAutoProfileId(msg.activeModel)) {
@@ -2969,15 +3146,29 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         }
         collapseLiveStepsIntoHistory();
         renderLiveSteps();
+        renderTurnStatus();
       } else {
         renderLiveSteps();
+        renderTurnStatus();
       }
       break;
-    case 'review:files':
-      state.review = msg.files;
-      if (!msg.files.length) state.reviewOpen = false;
+    case 'review:files': {
+      const previous = state.review;
+      const next = msg.files;
+      const added = reviewPathsAdded(previous, next);
+      state.review = next;
+      if (!next.length) {
+        state.reviewOpen = false;
+        state.isChangesDockCollapsed = false;
+      } else {
+        state.isChangesDockCollapsed = nextReviewDockCollapsed({
+          currentlyCollapsed: state.isChangesDockCollapsed,
+          newFilesAdded: added,
+        });
+      }
       renderReview();
       break;
+    }
     case 'sessions:list':
       break;
     case 'threads:list': {
@@ -3023,6 +3214,9 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         routerExcludedModels: healed.excludedModels,
         routerExcludedVendors: healed.excludedVendors,
       };
+      if (typeof msg.settings?.chatFontSize === 'number') {
+        applyChatFontSize(msg.settings.chatFontSize);
+      }
       // Settings Default Permission Mode must NEVER overwrite the composer dropdown.
       // Composer permission is per-open-tab and is restored via models:catalog applyDefaults.
       // Preserve model-exclusion dropdown open/scroll across this sync re-render.

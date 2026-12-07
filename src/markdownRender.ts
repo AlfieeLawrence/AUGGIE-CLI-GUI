@@ -63,6 +63,25 @@ export function escapeHtml(text: string): string {
 }
 
 /**
+ * Wrap marked `<table>` elements in a horizontal scroll container so
+ * multi-column tables do not crush into 1-letter vertical columns.
+ */
+export function wrapTablesInScroll(html: string): string {
+  if (!html) return '';
+  // Skip tables already wrapped.
+  return html.replace(
+    /(<div class="table-scroll">\s*)?<table\b[\s\S]*?<\/table>(\s*<\/div>)?/gi,
+    (full) => {
+      if (/^<div class="table-scroll">/i.test(full.trim())) {
+        return full;
+      }
+      const tableOnly = full.replace(/^<div class="table-scroll">\s*/i, '').replace(/\s*<\/div>$/i, '');
+      return `<div class="table-scroll">${tableOnly}</div>`;
+    },
+  );
+}
+
+/**
  * Wrap marked `<pre><code>` blocks with a language label + Copy toolbar.
  * Operates on HTML strings (webview post-process).
  */
@@ -70,7 +89,7 @@ export function enhanceCodeBlockHtml(html: string): string {
   if (!html) {
     return '';
   }
-  return html.replace(
+  const withCode = html.replace(
     /<pre([^>]*)><code([^>]*)>([\s\S]*?)<\/code><\/pre>/gi,
     (_full, preAttrs: string, codeAttrs: string, body: string) => {
       const langMatch =
@@ -92,6 +111,7 @@ export function enhanceCodeBlockHtml(html: string): string {
       );
     },
   );
+  return wrapTablesInScroll(withCode);
 }
 
 function decodeBasicEntities(html: string): string {

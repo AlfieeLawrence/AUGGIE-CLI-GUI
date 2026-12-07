@@ -90,7 +90,8 @@ export type SettingsOp =
   | 'setRouterStickiness'
   | 'checkCliUpdate'
   | 'updateCli'
-  | 'dismissCliUpdate';
+  | 'dismissCliUpdate'
+  | 'setChatFontSize';
 
 export interface ReviewFile {
   path: string;
@@ -199,6 +200,8 @@ export interface SettingsView {
   cliChecking?: boolean;
   /** Subtle gear badge — false when dismissed for this latest version. */
   cliShowUpdateBadge?: boolean;
+  /** Sidebar chat font size in px (clamped 10–18). */
+  chatFontSize?: number;
 }
 
 /** Interactive approval prompt — independent of step-card classification. */

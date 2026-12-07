@@ -20,6 +20,7 @@ export const EXT_CONFIG_KEYS = [
   'thinkingEffort',
   'permissionPreset',
   'enableToolSearch',
+  'chatFontSize',
 ] as const;
 
 export type ExtConfigKey = (typeof EXT_CONFIG_KEYS)[number];
