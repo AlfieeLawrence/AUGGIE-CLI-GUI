@@ -87,7 +87,8 @@
     "src/sessionHistory.test.ts",
     "src/threadStore.ts",
     "src/subagentTracker.ts",
-    "src/subagentTracker.test.ts"
+    "src/subagentTracker.test.ts",
+    "src/subagentReadable.ts"
   ],
   "exclude": [],
   "compilerOptions": {

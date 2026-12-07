@@ -1040,13 +1040,14 @@ button, select, textarea, input {
   gap: 8px;
   padding: 4px 10px;
   min-height: 30px;
+  flex-shrink: 0;
 }
 .review-bar .toggle {
   border: none;
   background: transparent;
   color: inherit;
   cursor: pointer;
-  font-size: 12px;
+  font-size: calc(var(--auggie-chat-font-size) - 0.5px);
   font-weight: 600;
   padding: 0;
   text-align: left;
@@ -1061,7 +1062,7 @@ button, select, textarea, input {
 .review-bar .toggle .chevron {
   flex-shrink: 0;
   opacity: 0.75;
-  font-size: 11px;
+  font-size: calc(var(--auggie-chat-font-size) - 1.5px);
   width: 1em;
 }
 .review-bar .toggle .label {
@@ -1072,7 +1073,7 @@ button, select, textarea, input {
   flex-shrink: 0;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
+  font-size: calc(var(--auggie-chat-font-size) - 1.5px);
 }
 .review-bar .toggle .agg .add { color: var(--ok-muted); }
 .review-bar .toggle .agg .del { color: var(--danger-muted); }
@@ -1082,9 +1083,14 @@ button, select, textarea, input {
   gap: 6px;
   flex-shrink: 0;
 }
+.review-bar .actions .pill-btn {
+  font-size: calc(var(--auggie-chat-font-size) - 1.5px);
+}
 .review-body {
-  max-height: 40vh;
-  overflow: auto;
+  max-height: min(136px, 26vh);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
   padding: 0 8px 8px;
   display: none;
   flex-direction: column;
@@ -1099,7 +1105,7 @@ button, select, textarea, input {
   gap: 8px;
   padding: 6px 6px;
   border-radius: 6px;
-  font-size: 12px;
+  font-size: calc(var(--auggie-chat-font-size) - 0.5px);
 }
 .review-row:hover { background: var(--soft-2); }
 .review-row .path {
@@ -1110,11 +1116,24 @@ button, select, textarea, input {
   white-space: nowrap;
   cursor: pointer;
   font-family: var(--vscode-editor-font-family, monospace);
+  font-size: calc(var(--auggie-chat-font-size) - 0.5px);
 }
-.review-row .stats { font-size: 11px; opacity: 0.85; }
+.review-row .path .suggest-badge,
+.review-row .suggest-badge {
+  font-size: calc(var(--auggie-chat-font-size) - 1.5px);
+  margin-left: 6px;
+}
+.review-row .stats {
+  font-size: calc(var(--auggie-chat-font-size) - 1.5px);
+  opacity: 0.85;
+}
 .review-row .stats .add { color: var(--ok); }
 .review-row .stats .del { color: var(--danger); }
 .review-row .row-actions { display: inline-flex; gap: 2px; }
+.review-row .row-actions .icon-btn,
+.review-row .row-actions button {
+  font-size: calc(var(--auggie-chat-font-size) - 1.5px);
+}
 
 /* ── Pending approvals dock (independent of step cards) ─────────────────── */
 
@@ -1784,11 +1803,12 @@ button, select, textarea, input {
   z-index: 60;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 10px 12px 14px;
-  overflow: auto;
-  background: var(--vscode-sideBar-background, #1e1e1e);
-  border-top: 1px solid var(--border);
+  height: 100%;
+  overflow: hidden;
+  gap: 0;
+  padding: 0;
+  background: var(--surface-canvas);
+  border-top: 1px solid var(--border-subtle);
 }
 .subagent-drawer.hidden { display: none; }
 .subagent-top {
@@ -1796,11 +1816,24 @@ button, select, textarea, input {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  padding-bottom: 6px;
-  background: inherit;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 10;
+  margin: 0;
+  padding: 10px 14px;
+  background: var(--surface-canvas);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.subagent-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  scrollbar-width: thin;
 }
 .subagent-back {
   font-weight: 600;
@@ -1835,10 +1868,14 @@ button, select, textarea, input {
 .subagent-duration { font-size: 11px; }
 .subagent-task-card,
 .subagent-stream {
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
   padding: 10px;
-  background: color-mix(in srgb, var(--vscode-editor-background, #1e1e1e) 70%, transparent);
+  background: color-mix(in srgb, var(--surface-elevated) 70%, transparent);
+  flex-shrink: 0;
+}
+.subagent-step-rail {
+  margin-bottom: 10px;
 }
 .subagent-section-title {
   font-size: 11px;

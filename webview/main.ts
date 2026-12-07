@@ -1577,6 +1577,8 @@ function renderSubagentDrawer(): void {
   const duration = el('span', 'subagent-duration muted', formatElapsed(end - run.startedAt));
   top.append(back, badge, statusPill, duration);
 
+  const body = el('div', 'subagent-body');
+
   const task = el('div', 'subagent-task-card');
   task.appendChild(el('div', 'subagent-section-title', 'Task'));
   task.appendChild(
@@ -1586,26 +1588,51 @@ function renderSubagentDrawer(): void {
   const stream = el('div', 'subagent-stream');
   stream.appendChild(el('div', 'subagent-section-title', 'Execution & Output'));
   if (run.subSteps.length) {
-    const list = el('div', 'subagent-substeps');
+    const rail = el('div', 'step-rail subagent-step-rail');
     for (const step of run.subSteps) {
-      const row = el('div', `subagent-substep ${step.status}`);
-      row.appendChild(el('span', 'status-dot'));
-      row.appendChild(el('span', '', step.label));
-      list.appendChild(row);
+      const kind =
+        step.kind === 'edit'
+          ? 'edit'
+          : step.kind === 'read'
+            ? 'read'
+            : step.kind === 'command'
+              ? 'command'
+              : step.kind === 'tool'
+                ? 'other'
+                : 'other';
+      const verb =
+        kind === 'edit'
+          ? 'Edited'
+          : kind === 'read'
+            ? 'Read'
+            : kind === 'command'
+              ? 'Ran'
+              : 'Tool';
+      rail.appendChild(
+        renderStepRow({
+          kind,
+          verb,
+          primary: step.label,
+          callIds: [step.id],
+          status: step.status,
+        }),
+      );
     }
-    stream.appendChild(list);
+    stream.appendChild(rail);
   }
   const md = el('div', 'md subagent-output');
-  const html = renderMarkdownHtml(run.outputMarkdown || '');
+  const output = (run.outputMarkdown || '').replace(/\[object Object\]/g, '');
+  const html = renderMarkdownHtml(output);
   if (html) {
     md.innerHTML = html;
     bindCodeCopyButtons(md);
   } else {
-    md.textContent = run.outputMarkdown || (run.status === 'running' ? 'Waiting for output…' : '—');
+    md.textContent = output || (run.status === 'running' ? 'Waiting for output…' : '—');
   }
   stream.appendChild(md);
 
-  subagentDrawer.append(top, task, stream);
+  body.append(task, stream);
+  subagentDrawer.append(top, body);
 }
 
 document.addEventListener('keydown', (e) => {

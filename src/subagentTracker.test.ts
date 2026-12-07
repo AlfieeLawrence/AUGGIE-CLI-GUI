@@ -4,6 +4,7 @@ import {
   SubagentTracker,
   applySubagentToolUpdate,
   createSubagentRun,
+  extractReadableSubagentText,
   formatSubagentOutlineLabel,
   isSubagentToolCall,
   reconstructSubagentRunsFromJsonl,
@@ -128,4 +129,61 @@ test('applySubagentToolUpdate refreshes live outline latestLine', () => {
   assert.equal(run.latestLine, 'Step 1: outline modules');
   const label = formatSubagentOutlineLabel(run, 1500);
   assert.match(label.text, /outline modules/);
+});
+
+test('extractReadableSubagentText handles nested ACP content/diff/session/rawOutput without [object Object]', () => {
+  const nested = extractReadableSubagentText([
+    { type: 'content', content: { type: 'text', text: 'Reading src/foo.ts' } },
+    { type: 'text', text: 'Ran bash ls' },
+    { type: 'diff', path: 'src/foo.ts', oldText: 'a', newText: 'b' },
+    { type: 'session', sessionId: 'sess-1' },
+    { type: 'content', content: { nested: true } }, // unknown → JSON, never [object Object]
+  ]);
+  assert.ok(nested.texts.some((t) => /Reading src\/foo\.ts/.test(t)));
+  assert.ok(nested.texts.some((t) => /Ran bash ls/.test(t)));
+  assert.ok(nested.steps.some((s) => s.kind === 'edit' && /Edited foo\.ts/.test(s.label)));
+  assert.ok(!nested.texts.some((t) => /session/i.test(t) && /sess-1/.test(t)));
+  const blob = [...nested.texts, nested.markdown, ...nested.steps.map((s) => s.label)].join('\n');
+  assert.ok(!blob.includes('[object Object]'));
+
+  const raw = extractReadableSubagentText({
+    output: { type: 'text', text: '## Report\n- item one' },
+    result: { summary: 'All clear' },
+  });
+  assert.match(raw.markdown, /Report/);
+  assert.ok(!raw.markdown.includes('[object Object]'));
+});
+
+test('tool_call_update.content snapshots replace cleanly without duplicate stream lines', () => {
+  let run = createSubagentRun({
+    subagentId: 'stream-1',
+    rawInput: { subagent_type: 'explore', prompt: 'Probe' },
+    now: 0,
+  });
+  run = applySubagentToolUpdate(run, {
+    content: [{ type: 'text', text: 'Reading a.ts' }],
+    now: 100,
+  });
+  run = applySubagentToolUpdate(run, {
+    content: [
+      { type: 'text', text: 'Reading a.ts' },
+      { type: 'text', text: 'Reading b.ts' },
+    ],
+    now: 200,
+  });
+  run = applySubagentToolUpdate(run, {
+    content: [
+      { type: 'text', text: 'Reading a.ts' },
+      { type: 'text', text: 'Reading b.ts' },
+      { type: 'text', text: '## Done' },
+    ],
+    now: 300,
+  });
+  // Snapshot replace — each line appears once, not tripled by streaming ticks.
+  const readingA = run.streamLines.filter((l) => l === 'Reading a.ts');
+  assert.equal(readingA.length, 1);
+  assert.equal(run.streamLines.filter((l) => l === 'Reading b.ts').length, 1);
+  assert.match(run.outputMarkdown, /## Done/);
+  assert.equal((run.outputMarkdown.match(/Reading a\.ts/g) || []).length, 1);
+  assert.ok(!run.outputMarkdown.includes('[object Object]'));
 });

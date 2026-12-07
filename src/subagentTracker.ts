@@ -2,17 +2,16 @@
  * Pure subagent run tracker — captures ACP `agent` tool_call streams and
  * reconstructs historical runs from Pi `.jsonl` (no custom harness).
  */
-import type { StepStatus } from './types';
+import {
+  extractReadableSubagentText,
+  readableString,
+  type SubagentSubStep,
+} from './subagentReadable';
+
+export type { SubagentSubStep } from './subagentReadable';
+export { extractReadableSubagentText } from './subagentReadable';
 
 export type SubagentRunStatus = 'running' | 'completed' | 'failed';
-
-export type SubagentSubStep = {
-  id: string;
-  kind: 'tool' | 'read' | 'edit' | 'command' | 'text' | 'other';
-  label: string;
-  status: StepStatus;
-  at?: string;
-};
 
 export type SubagentRun = {
   subagentId: string;
@@ -71,18 +70,19 @@ export function extractSubagentMeta(rawInput: unknown): {
 } {
   const raw = asRecord(rawInput) || {};
   const agentType =
-    String(
-      raw.subagent_type ??
-        raw.subagentType ??
-        raw.agent_type ??
-        raw.agentType ??
-        raw.agent ??
-        raw.name ??
-        '',
-    ).trim() || 'general-purpose';
-  const delegatedPrompt = String(
-    raw.prompt ?? raw.task ?? raw.instruction ?? raw.description ?? '',
-  ).trim();
+    readableString(raw.subagent_type) ||
+    readableString(raw.subagentType) ||
+    readableString(raw.agent_type) ||
+    readableString(raw.agentType) ||
+    readableString(raw.agent) ||
+    readableString(raw.name) ||
+    'general-purpose';
+  const delegatedPrompt =
+    readableString(raw.prompt) ||
+    readableString(raw.task) ||
+    readableString(raw.instruction) ||
+    readableString(raw.description) ||
+    '';
   return { agentType, delegatedPrompt };
 }
 
@@ -124,9 +124,48 @@ export function applySubagentToolUpdate(
     subSteps: run.subSteps.slice(),
   };
 
-  const chunks = collectTextChunks(update.content, update.rawOutput);
-  for (const chunk of chunks) {
-    appendStreamChunk(next, chunk);
+  // ACP `tool_call_update.content` replaces the content array on each tick —
+  // rebuild from the latest snapshot instead of appending duplicates.
+  if (update.content != null) {
+    const extracted = extractReadableSubagentText(update.content);
+    next.streamLines = extracted.texts.slice(-400);
+    next.subSteps = extracted.steps.slice(-200);
+    next.outputMarkdown = extracted.markdown.slice(-200_000);
+    if (extracted.texts.length) {
+      const last = extracted.texts[extracted.texts.length - 1]!;
+      next.latestLine = truncate(
+        last.split(/\r?\n/).filter(Boolean).pop() || next.latestLine || '',
+        100,
+      );
+    }
+  }
+
+  // Final rawOutput often carries the report; merge without re-appending content.
+  if (update.rawOutput != null) {
+    const extracted = extractReadableSubagentText(update.rawOutput);
+    if (extracted.markdown) {
+      // Prefer rawOutput as the authoritative final markdown when present.
+      next.outputMarkdown = extracted.markdown.slice(-200_000);
+    }
+    for (const step of extracted.steps) {
+      if (!next.subSteps.some((s) => s.kind === step.kind && s.label === step.label)) {
+        next.subSteps.push(step);
+      }
+    }
+    if (extracted.texts.length) {
+      const last = extracted.texts[extracted.texts.length - 1]!;
+      next.latestLine = truncate(
+        last.split(/\r?\n/).filter(Boolean).pop() || next.latestLine || '',
+        100,
+      );
+      // Keep a compact stream trail of final output lines (deduped).
+      for (const t of extracted.texts) {
+        if (!next.streamLines.includes(t)) next.streamLines.push(t);
+      }
+      if (next.streamLines.length > 400) {
+        next.streamLines = next.streamLines.slice(-400);
+      }
+    }
   }
 
   const statusRaw = String(update.status || '').toLowerCase();
@@ -136,13 +175,8 @@ export function applySubagentToolUpdate(
   } else if (/complete|done|success/.test(statusRaw)) {
     next.status = 'completed';
     next.completedAt = update.now ?? Date.now();
-  } else if (next.status === 'running') {
-    // keep running
   }
 
-  if (chunks.length) {
-    next.latestLine = truncate(chunks[chunks.length - 1]!.split(/\r?\n/).filter(Boolean).pop() || next.latestLine || '', 100);
-  }
   return next;
 }
 
@@ -244,11 +278,6 @@ export function reconstructSubagentRunsFromJsonl(
         rawOutput: message.rawOutput,
         now: at,
       });
-      // Prefer richer markdown from tool result text blocks.
-      const text = collectTextChunks(content).join('\n\n').trim();
-      if (text) {
-        updated.outputMarkdown = text;
-      }
       runs.set(toolId, updated);
     }
   }
@@ -326,106 +355,8 @@ export class SubagentTracker {
   }
 }
 
-function appendStreamChunk(run: SubagentRun, chunk: string): void {
-  const trimmed = chunk.trim();
-  if (!trimmed) return;
-  run.streamLines.push(trimmed);
-  // Keep stream bounded.
-  if (run.streamLines.length > 400) {
-    run.streamLines = run.streamLines.slice(-400);
-  }
-  // Nested step lines: "- Read foo", "Ran bash", tool-looking prefixes
-  for (const line of trimmed.split(/\r?\n/)) {
-    const step = parseNestedStepLine(line);
-    if (step) {
-      run.subSteps.push(step);
-      if (run.subSteps.length > 200) {
-        run.subSteps = run.subSteps.slice(-200);
-      }
-    }
-  }
-  // Accumulate markdown-ish output (skip pure progress ticks).
-  if (!/^\s*(\.|…|\.\.\.)\s*$/.test(trimmed) && trimmed.length > 2) {
-    run.outputMarkdown = run.outputMarkdown
-      ? `${run.outputMarkdown}\n\n${trimmed}`
-      : trimmed;
-    if (run.outputMarkdown.length > 200_000) {
-      run.outputMarkdown = run.outputMarkdown.slice(-200_000);
-    }
-  }
-}
-
-function parseNestedStepLine(line: string): SubagentSubStep | undefined {
-  const t = line.trim();
-  if (!t || t.length < 3) return undefined;
-  if (/^(read|reading)\b/i.test(t) || /\bread\s+\S+/i.test(t)) {
-    return {
-      id: `s-${hashId(t)}`,
-      kind: 'read',
-      label: truncate(t, 160),
-      status: 'done',
-    };
-  }
-  if (/^(edit|write|writing|edited)\b/i.test(t)) {
-    return {
-      id: `s-${hashId(t)}`,
-      kind: 'edit',
-      label: truncate(t, 160),
-      status: 'done',
-    };
-  }
-  if (/^(ran|bash|shell|command|exec)\b/i.test(t) || /^\$\s+/.test(t)) {
-    return {
-      id: `s-${hashId(t)}`,
-      kind: 'command',
-      label: truncate(t, 160),
-      status: 'done',
-    };
-  }
-  if (/^(tool|using|calling)\b/i.test(t)) {
-    return {
-      id: `s-${hashId(t)}`,
-      kind: 'tool',
-      label: truncate(t, 160),
-      status: 'done',
-    };
-  }
-  return undefined;
-}
-
 function countProgressSteps(run: SubagentRun): number {
   return run.streamLines.length;
-}
-
-function collectTextChunks(...parts: unknown[]): string[] {
-  const out: string[] = [];
-  for (const part of parts) {
-    if (part == null) continue;
-    if (typeof part === 'string') {
-      if (part.trim()) out.push(part);
-      continue;
-    }
-    if (Array.isArray(part)) {
-      for (const item of part) {
-        out.push(...collectTextChunks(item));
-      }
-      continue;
-    }
-    if (typeof part === 'object') {
-      const rec = part as Record<string, unknown>;
-      const type = String(rec.type || '').toLowerCase();
-      if (type === 'text' || type === 'output' || type === 'content') {
-        const text = String(rec.text ?? rec.content ?? rec.output ?? '');
-        if (text.trim()) out.push(text);
-      } else if (rec.text != null) {
-        const text = String(rec.text);
-        if (text.trim()) out.push(text);
-      } else if (rec.content != null) {
-        out.push(...collectTextChunks(rec.content));
-      }
-    }
-  }
-  return out;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -445,12 +376,4 @@ function formatDuration(ms: number): string {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return s ? `${m}m ${s}s` : `${m}m`;
-}
-
-function hashId(text: string): string {
-  let h = 0;
-  for (let i = 0; i < text.length; i++) {
-    h = (h * 31 + text.charCodeAt(i)) | 0;
-  }
-  return Math.abs(h).toString(36);
 }
