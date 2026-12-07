@@ -2,9 +2,9 @@ import * as path from 'path';
 import { redactSecrets } from './mcpGuardrails';
 import { isBashOrShellTool, isMcpTool } from './permissions';
 import {
-  extractMcpToolIdentity,
   formatMcpApprovalBody,
   formatMcpApprovalHeadline,
+  formatMcpToolCall,
 } from './mcpToolFormatter';
 
 export interface ApprovalDisplayInput {
@@ -27,6 +27,8 @@ export interface ApprovalDisplayInput {
   rawInput?: unknown;
   /** Permission options (never rendered in the card body). */
   options?: unknown;
+  /** Configured MCP server keys (single-server inference). */
+  mcpServers?: readonly string[];
 }
 
 export interface ApprovalDisplay {
@@ -521,11 +523,22 @@ export function formatApprovalDisplay(input: ApprovalDisplayInput): ApprovalDisp
   }
 
   if (isMcpTool(kind, toolName, title || rawTitle) || /execute[-_ ]?tool/i.test(toolName)) {
-    const mcp = extractMcpToolIdentity(input.rawInput, {
-      toolName,
-      title: title || rawTitle,
-      kind,
-    });
+    const mcp = formatMcpToolCall(
+      {
+        title: title || rawTitle,
+        name: toolName,
+        kind,
+        rawInput: input.rawInput,
+        content: input.content,
+        _meta: input.meta,
+      },
+      {
+        toolName,
+        title: title || rawTitle,
+        kind,
+        mcpServers: input.mcpServers,
+      },
+    );
     if (mcp) {
       const structured = formatMcpApprovalBody(mcp);
       const body =

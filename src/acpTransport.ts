@@ -25,12 +25,15 @@ import {
 import { isSessionFilePath, isSessionUuid, sessionFileHasContent } from './sessionFiles';
 import { formatToolArgsPreview, isExecuteToolMeta, redactSecrets } from './mcpGuardrails';
 import {
-  extractMcpToolIdentity,
+  formatMcpStepLabel,
   formatMcpStepPill,
   formatMcpStepPrimary,
+  formatMcpToolCall,
   matchesMcpSessionAllow,
+  type ToolCallSnapshot,
 } from './mcpToolFormatter';
 import {
+  listHomeMcpServerNames,
   listHomeToolPermissions,
   listLocalToolPermissions,
 } from './augmentSettings';
@@ -1232,10 +1235,12 @@ export class AcpTransport {
       ? workspaceAllowedToolSet(listLocalToolPermissions(this.options.workspaceRoot))
       : undefined;
     const homeAllowed = workspaceAllowedToolSet(listHomeToolPermissions());
-    const mcpIdentity = extractMcpToolIdentity(merged.rawInput, {
+    const mcpServers = listHomeMcpServerNames();
+    const mcpIdentity = formatMcpToolCall(merged as ToolCallSnapshot, {
       toolName,
       title,
       kind,
+      mcpServers,
     });
 
     // Path-gated Assisted policy — evaluate AFTER merge so kind/path/toolName are real.
@@ -1279,9 +1284,7 @@ export class AcpTransport {
       this.terminals?.ensureTask({ callId, command, status: 'pending_approval' });
     }
 
-    const stepLabel = mcpIdentity
-      ? `MCP · ${formatMcpStepPrimary(mcpIdentity)}`
-      : display.headline;
+    const stepLabel = mcpIdentity ? formatMcpStepLabel(mcpIdentity) : display.headline;
     const stepPill = mcpIdentity ? formatMcpStepPill(mcpIdentity) : undefined;
     // Step feed shows the real command as running — approval buttons live in pendingApprovals UI.
     this.handlers?.onStep({
@@ -1405,7 +1408,7 @@ export class AcpTransport {
     argsPreview?: string;
     display: ReturnType<typeof formatApprovalDisplay>;
     stepKind: StepKind;
-    mcp?: ReturnType<typeof extractMcpToolIdentity>;
+    mcp?: ReturnType<typeof formatMcpToolCall>;
   } {
     const title = String(merged.title ?? merged.name ?? 'Tool request');
     const parsedFromTitle = parseToolNameFromApprovalTitle(title);
@@ -1431,10 +1434,12 @@ export class AcpTransport {
       command: command || undefined,
     });
     const callId = merged.toolCallId || `perm-${Date.now()}`;
-    const mcp = extractMcpToolIdentity(merged.rawInput, {
+    const mcpServers = listHomeMcpServerNames();
+    const mcp = formatMcpToolCall(merged as ToolCallSnapshot, {
       toolName,
       title,
       kind,
+      mcpServers,
     });
     const argsPreview = mcp
       ? undefined
@@ -1453,6 +1458,7 @@ export class AcpTransport {
       meta: merged._meta,
       rawInput: merged.rawInput,
       options: extras?.options,
+      mcpServers,
     });
     const stepKind = classifyStepKind({
       kind: kind || toolName,
@@ -1729,14 +1735,36 @@ export class AcpTransport {
           break;
         }
 
+        const mcpIdentity = formatMcpToolCall(
+          {
+            toolCallId: rawCallId,
+            title,
+            name: toolName,
+            kind: toolKind,
+            rawInput,
+            content: contentBlocks,
+            _meta: cached?._meta ?? update._meta,
+          },
+          {
+            toolName,
+            title,
+            kind: toolKind,
+            mcpServers: listHomeMcpServerNames(),
+          },
+        );
+        // Prefer human MCP labels over generic "Run MCP tool: execute-tool" titles.
+        const stepLabel = mcpIdentity ? formatMcpStepLabel(mcpIdentity) : label;
+        const stepPill = mcpIdentity ? formatMcpStepPill(mcpIdentity) : undefined;
+
         this.handlers?.onStep({
           callId,
           status,
-          label,
+          label: stepLabel,
           command: command || undefined,
           path: filePath,
           kind: stepKind,
-          toolName: toolName || undefined,
+          toolName: mcpIdentity?.ruleName || toolName || undefined,
+          argsPreview: stepPill,
         });
         break;
       }

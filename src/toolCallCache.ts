@@ -41,6 +41,29 @@ function pickNonEmptyString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+function isGenericMcpLabel(value: string | undefined): boolean {
+  const v = String(value || '').trim().toLowerCase();
+  if (!v) return true;
+  if (/^(tool|execute-tool|execute_tool|mcp|mcp-tool|mcp_tool)$/i.test(v)) return true;
+  if (/^run mcp tool:\s*execute[-_ ]?tool$/i.test(v)) return true;
+  if (/execute[-_ ]?tool/i.test(v) && !/[·/:|]/.test(v)) return true;
+  return false;
+}
+
+/** Keep a specific cached label when the patch is a generic execute-tool echo. */
+function preferRicherLabel(
+  existing: string | undefined,
+  incoming: string | undefined,
+): string | undefined {
+  const a = existing?.trim();
+  const b = incoming?.trim();
+  if (!b) return a;
+  if (!a) return b;
+  if (isGenericMcpLabel(b) && !isGenericMcpLabel(a)) return a;
+  if (isGenericMcpLabel(a) && !isGenericMcpLabel(b)) return b;
+  return b;
+}
+
 /**
  * Merge toolCall fields without letting empty/undefined patches wipe populated values.
  */
@@ -73,15 +96,16 @@ export function mergeToolCallFields(
 
   const title = pickNonEmptyString(patch.title);
   if (title) {
-    next.title = title;
+    // Don't let sparse permission titles ("Run MCP tool: execute-tool") wipe a richer cached title.
+    next.title = preferRicherLabel(next.title, title);
   }
   const name = pickNonEmptyString(patch.name);
   if (name) {
-    next.name = name;
+    next.name = preferRicherLabel(next.name, name);
   }
   const kind = pickNonEmptyString(patch.kind);
   if (kind) {
-    next.kind = kind;
+    next.kind = preferRicherLabel(next.kind, kind);
   }
   const status = pickNonEmptyString(patch.status);
   if (status) {

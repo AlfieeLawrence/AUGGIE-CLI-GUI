@@ -442,6 +442,18 @@ export function listHomeToolPermissions(): ToolPermissionRule[] {
   return normalizeToolPermissions(readJsoncFile(HOME_SETTINGS())?.toolPermissions);
 }
 
+/** Configured MCP server keys from `~/.augment/settings.json` → `mcpServers`. */
+export function listHomeMcpServerNames(): string[] {
+  const raw = readJsoncFile(HOME_SETTINGS())?.mcpServers;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return [];
+  }
+  return Object.keys(raw as Record<string, unknown>)
+    .map((k) => k.trim())
+    .filter(Boolean)
+    .sort((a, b) => a.localeCompare(b));
+}
+
 /** Remove a toolPermissions entry from settings.local.json only. */
 export function removeLocalToolPermission(
   workspaceRoot: string,
