@@ -47,13 +47,12 @@ import {
   type RouterRuntimeConfig,
 } from './modelRouter';
 import {
-  applyDisableModel,
-  applyDisableVendor,
-  applyEnableModel,
-  applyEnableVendor,
   countAllowedAutoCandidates,
   normalizeExcludedModels,
   normalizeExcludedVendors,
+  normalizeExclusions,
+  toggleModelExclusion,
+  toggleVendorExclusion,
 } from './routerExclusions';
 import { formatApprovalDisplay } from './approvalDisplay';
 import type { PermissionPreset, ToolDecision } from './permissions';
@@ -192,9 +191,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     );
     const stickinessEnabled =
       cfg.get<boolean>('routerStickyFollowUps') ?? cfg.get<boolean>('routerStickiness') !== false;
+    const normalized = normalizeExclusions(
+      cfg.get<string[]>('routerExcludedVendors'),
+      cfg.get<string[]>('routerExcludedModels'),
+      this.catalogExclusionRefs(),
+    );
     const exclusions: RouterExclusions = {
-      excludedModels: normalizeExcludedModels(cfg.get<string[]>('routerExcludedModels')),
-      excludedVendors: normalizeExcludedVendors(cfg.get<string[]>('routerExcludedVendors')),
+      excludedModels: normalized.excludedModels,
+      excludedVendors: normalized.excludedVendors,
       includeLongContext,
     };
     return {
@@ -481,13 +485,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     excludedVendors: string[],
     excludedModels: string[],
   ): Promise<void> {
-    const vendors = normalizeExcludedVendors(excludedVendors);
-    const models = normalizeExcludedModels(excludedModels);
-    await updateExtConfigIfChanged('routerExcludedVendors', vendors);
-    await updateExtConfigIfChanged('routerExcludedModels', models);
+    const normalized = normalizeExclusions(
+      excludedVendors,
+      excludedModels,
+      this.catalogExclusionRefs(),
+    );
+    await updateExtConfigIfChanged('routerExcludedVendors', normalized.excludedVendors);
+    await updateExtConfigIfChanged('routerExcludedModels', normalized.excludedModels);
     acpLog.info('settings.router_exclusions_saved', {
-      excludedVendors: vendors,
-      excludedModels: models,
+      excludedVendors: normalized.excludedVendors,
+      excludedModels: normalized.excludedModels,
       ...this.computeAutoCandidateStatus(),
     });
     this.pushComposerExclusionHint();
@@ -2609,8 +2616,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       localSettingsPath: snap.sources.localPath,
       projectConfigWarning: risk.warning,
       autoRouterDefault,
-      routerExcludedModels: normalizeExcludedModels(cfg.get<string[]>('routerExcludedModels')),
-      routerExcludedVendors: normalizeExcludedVendors(cfg.get<string[]>('routerExcludedVendors')),
+      ...(() => {
+        const normalized = normalizeExclusions(
+          cfg.get<string[]>('routerExcludedVendors'),
+          cfg.get<string[]>('routerExcludedModels'),
+          this.catalogExclusionRefs(),
+        );
+        const status = this.computeAutoCandidateStatus();
+        return {
+          routerExcludedModels: normalized.excludedModels,
+          routerExcludedVendors: normalized.excludedVendors,
+          allowedAutoCandidateCount: status.count,
+          routerBlockedReason: status.reason,
+        };
+      })(),
       routerInclude500k: Boolean(
         cfg.get<boolean>('routerInclude500k') ?? cfg.get<boolean>('routerIncludeLongContext'),
       ),
@@ -2623,13 +2642,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       routerStickiness:
         (cfg.get<boolean>('routerStickyFollowUps') ??
           cfg.get<boolean>('routerStickiness')) !== false,
-      ...(() => {
-        const status = this.computeAutoCandidateStatus();
-        return {
-          allowedAutoCandidateCount: status.count,
-          routerBlockedReason: status.reason,
-        };
-      })(),
     };
   }
 
@@ -2681,12 +2693,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         const vendorId = String(msg.vendorId || msg.value || '').trim();
         const excluding = Boolean(msg.excluded);
         const cfg = vscode.workspace.getConfiguration('auggieChat');
-        const currentVendors = cfg.get<string[]>('routerExcludedVendors');
-        const currentModels = cfg.get<string[]>('routerExcludedModels');
         const catalog = this.catalogExclusionRefs();
-        const next = excluding
-          ? applyDisableVendor(vendorId, currentVendors, currentModels)
-          : applyEnableVendor(vendorId, currentVendors, currentModels, catalog);
+        const next = toggleVendorExclusion(
+          vendorId,
+          excluding,
+          cfg.get<string[]>('routerExcludedVendors'),
+          cfg.get<string[]>('routerExcludedModels'),
+          catalog,
+        );
         await this.persistRouterExclusions(next.excludedVendors, next.excludedModels);
         break;
       }
@@ -2694,12 +2708,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         const modelId = String(msg.modelId || msg.value || '').trim();
         const excluding = Boolean(msg.excluded);
         const cfg = vscode.workspace.getConfiguration('auggieChat');
-        const currentVendors = cfg.get<string[]>('routerExcludedVendors');
-        const currentModels = cfg.get<string[]>('routerExcludedModels');
         const catalog = this.catalogExclusionRefs();
-        const next = excluding
-          ? applyDisableModel(modelId, currentVendors, currentModels)
-          : applyEnableModel(modelId, currentVendors, currentModels, catalog);
+        const next = toggleModelExclusion(
+          modelId,
+          excluding,
+          cfg.get<string[]>('routerExcludedVendors'),
+          cfg.get<string[]>('routerExcludedModels'),
+          catalog,
+        );
         await this.persistRouterExclusions(next.excludedVendors, next.excludedModels);
         break;
       }

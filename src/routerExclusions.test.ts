@@ -4,8 +4,6 @@ import {
   ALL_MODELS_EXCLUDED_ERROR,
   ONLY_500K_AUTO_ERROR,
   PRISM_ONLY_AUTO_ERROR,
-  applyEnableModel,
-  applyEnableVendor,
   applySettingsSyncExclusions,
   catalogHasPrism,
   countAllowedAutoCandidates,
@@ -17,8 +15,13 @@ import {
   isPrismModel,
   normalizeExcludedModels,
   normalizeExcludedVendors,
+  modelsForExclusionVendor,
+  normalizeExclusions,
   normalizeModelId,
+  toggleModelExclusion,
+  toggleVendorExclusion,
   underlyingVendorId,
+  vendorExclusionProgress,
 } from './routerExclusions';
 import {
   classifyModelCatalog,
@@ -195,65 +198,110 @@ test('settings:sync helper keeps modelExclusionDropdownOpen and pending lists', 
   assert.equal(caught.dropdownOpen, true);
 });
 
-test('enabling one model unblocks parent vendor and keeps sibling models excluded', () => {
-  const catalog = classifyModelCatalog(PRISM_CATALOG, PRISM_LABELS);
-  const allVendors = ['anthropic', 'openai', 'google', 'xai', 'prism'];
-  const next = applyEnableModel(
-    'augment/grok-4-7',
-    allVendors,
-    [],
+test('canonical vendor↔model exclusion state machine sequence', () => {
+  const catalog = classifyModelCatalog(
+    [
+      'augment/gpt-6-luna',
+      'augment/gpt-6-1-terra',
+      'augment/gpt-6-2-sol',
+      'augment/claude-sonnet-5-5',
+      'augment/grok-4-7',
+      'augment/grok-4',
+      'butler_b',
+    ],
+    { butler_b: 'Prism (GPT)' },
+  );
+  const openaiKeys = modelsForExclusionVendor(catalog, 'openai').map((m) =>
+    normalizeModelId(m.id),
+  );
+  // OpenAI group = gpt-* (Prism GPT stays under the prism bucket).
+  assert.ok(openaiKeys.includes('gpt-6-luna'));
+  assert.ok(!openaiKeys.includes('butler_b'));
+
+  // 1. Exclude vendor openai → vendors only, models cleared.
+  let state = toggleVendorExclusion('openai', true, [], [], catalog);
+  assert.deepEqual(state.excludedVendors, ['openai']);
+  assert.deepEqual(state.excludedModels, []);
+
+  // 2. Enable single model gpt-6-luna → vendor unlocked, siblings excluded.
+  state = toggleModelExclusion(
+    'gpt-6-luna',
+    false,
+    state.excludedVendors,
+    state.excludedModels,
     catalog,
   );
-  assert.ok(!next.excludedVendors.includes('xai'));
-  assert.ok(next.excludedVendors.includes('anthropic'));
-  assert.ok(!next.excludedModels.includes('grok-4-7'));
-  // No other xai models in this fixture — still routes to grok.
-  const routed = routeTurn({
-    profile: 'auto:efficient',
-    promptText: 'Implement a medium coding change with unit tests',
-    attachedFileCount: 1,
-    hasImages: false,
-    turnIndex: 0,
-    catalog,
-    exclusions: {
-      excludedVendors: next.excludedVendors,
-      excludedModels: next.excludedModels,
-    },
-  });
-  assert.equal(routed.blocked, undefined);
-  assert.equal(shortModelId(routed.resolvedModelId), 'grok-4-7');
-});
-
-test('enabling one vendor clears all-model lock for that vendor', () => {
-  const catalog = classifyModelCatalog(PRISM_CATALOG, PRISM_LABELS);
-  const allModelKeys = catalog.map((m) => normalizeModelId(m.id));
-  const next = applyEnableVendor(
+  assert.deepEqual(state.excludedVendors, []);
+  assert.ok(!state.excludedModels.includes('gpt-6-luna'));
+  for (const k of openaiKeys) {
+    if (k === 'gpt-6-luna') continue;
+    assert.ok(state.excludedModels.includes(k), `expected sibling excluded: ${k}`);
+  }
+  const partial = vendorExclusionProgress(
     'openai',
-    ['anthropic', 'openai', 'google', 'xai', 'prism'],
-    allModelKeys,
+    state.excludedVendors,
+    state.excludedModels,
     catalog,
   );
-  assert.ok(!next.excludedVendors.includes('openai'));
-  // OpenAI model keys cleared because every openai model was previously excluded.
-  assert.ok(!next.excludedModels.includes('gpt-6-luna'));
-  assert.ok(!next.excludedModels.includes('gpt-6-2-sol'));
-  // Other vendors' model keys remain excluded.
-  assert.ok(next.excludedModels.includes('claude-sonnet-5-5'));
+  assert.equal(partial.partial, true);
+  assert.equal(partial.vendorExcluded, false);
 
-  const routed = routeTurn({
-    profile: 'auto:efficient',
-    promptText: 'what is a changelog?',
-    attachedFileCount: 0,
-    hasImages: false,
-    turnIndex: 0,
+  // 3. Disable gpt-6-luna again → auto-roll-up to vendor openai.
+  state = toggleModelExclusion(
+    'gpt-6-luna',
+    true,
+    state.excludedVendors,
+    state.excludedModels,
     catalog,
-    exclusions: {
-      excludedVendors: next.excludedVendors,
-      excludedModels: next.excludedModels,
-    },
-  });
-  assert.equal(routed.blocked, undefined);
-  assert.equal(classifyOneModel(routed.resolvedModelId).vendor, 'openai');
+  );
+  assert.deepEqual(state.excludedVendors, ['openai']);
+  assert.deepEqual(state.excludedModels, []);
+
+  // 4. Enable vendor openai → clears all openai model exclusions.
+  state = toggleVendorExclusion(
+    'openai',
+    false,
+    state.excludedVendors,
+    ['gpt-6-luna', 'gpt-6-2-sol'],
+    catalog,
+  );
+  assert.deepEqual(state.excludedVendors, []);
+  assert.deepEqual(state.excludedModels, []);
+
+  // 5. Manually disable every xai model → last one rolls up to vendor.
+  const xaiKeys = catalog
+    .filter((m) => normalizeModelId(m.id).startsWith('grok-'))
+    .map((m) => normalizeModelId(m.id));
+  assert.ok(xaiKeys.length >= 2);
+  state = { excludedVendors: [], excludedModels: [] };
+  for (let i = 0; i < xaiKeys.length; i++) {
+    state = toggleModelExclusion(
+      xaiKeys[i]!,
+      true,
+      state.excludedVendors,
+      state.excludedModels,
+      catalog,
+    );
+    if (i < xaiKeys.length - 1) {
+      assert.ok(!state.excludedVendors.includes('xai'));
+      assert.ok(state.excludedModels.includes(xaiKeys[i]!));
+    }
+  }
+  assert.deepEqual(state.excludedVendors, ['xai']);
+  assert.ok(!state.excludedModels.some((k) => k.startsWith('grok-')));
+
+  // normalizeExclusions drops redundant model ids under an excluded vendor,
+  // and rolls up a vendor when every one of its catalog models is listed.
+  const healed = normalizeExclusions(
+    ['openai'],
+    ['gpt-6-luna', 'claude-sonnet-5-5'],
+    catalog,
+  );
+  assert.ok(healed.excludedVendors.includes('openai'));
+  assert.ok(!healed.excludedModels.includes('gpt-6-luna'));
+  // Only anthropic model in this fixture → rolls up to vendor anthropic.
+  assert.ok(healed.excludedVendors.includes('anthropic'));
+  assert.ok(!healed.excludedModels.includes('claude-sonnet-5-5'));
 });
 
 test('specific blocked messages for Prism-only and 500k-only Auto pools', () => {

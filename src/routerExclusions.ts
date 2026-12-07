@@ -280,100 +280,214 @@ export function isLongContextModel(id: string, label?: string): boolean {
   return /-500k\b/i.test(`${id} ${label || ''}`);
 }
 
+/** Shared vendor bucket used by UI rendering + normalization (never `'other'`). */
+export function getExclusionGroup(
+  model: ExclusionModelRef,
+): RouterVendorId | undefined {
+  const v = exclusionVendorForModel(model);
+  return v === 'other' ? undefined : v;
+}
+
+export interface ExclusionState {
+  excludedVendors: string[];
+  excludedModels: string[];
+}
+
+function vendorModelKeys(catalog: ExclusionModelRef[], vendorId: string): string[] {
+  return modelsForExclusionVendor(catalog, vendorId)
+    .map((m) => normalizeModelId(m.id))
+    .filter(Boolean);
+}
+
 /**
- * Enabling a vendor pill: drop it from excludedVendors, and if every model of that
- * vendor was individually excluded, clear those model exclusions too.
+ * Canonical vendor toggle.
+ * - exclude=true: add vendor; strip that vendor's model ids from excludedModels.
+ * - exclude=false: remove vendor; unconditionally clear ALL that vendor's model ids.
  */
+export function toggleVendorExclusion(
+  vendorId: string,
+  exclude: boolean,
+  excludedVendors: unknown,
+  excludedModels: unknown,
+  catalog: ExclusionModelRef[],
+): ExclusionState {
+  const id = String(vendorId || '')
+    .trim()
+    .toLowerCase();
+  const vendors = new Set(normalizeExcludedVendors(excludedVendors));
+  const models = new Set(normalizeExcludedModels(excludedModels));
+  const keys = vendorModelKeys(catalog, id);
+
+  if (exclude) {
+    if (id) vendors.add(id);
+    for (const k of keys) models.delete(k);
+  } else {
+    vendors.delete(id);
+    for (const k of keys) models.delete(k);
+  }
+
+  return {
+    excludedVendors: [...vendors].sort(),
+    excludedModels: [...models].sort(),
+  };
+}
+
+/**
+ * Canonical model toggle with vendor roll-up / expand.
+ * - exclude=false + vendor excluded → unlock vendor, exclude sibling models.
+ * - exclude=true + every sibling now excluded → roll up to vendor exclusion.
+ */
+export function toggleModelExclusion(
+  modelId: string,
+  exclude: boolean,
+  excludedVendors: unknown,
+  excludedModels: unknown,
+  catalog: ExclusionModelRef[],
+): ExclusionState {
+  const key = normalizeModelId(modelId);
+  const row =
+    catalog.find((m) => normalizeModelId(m.id) === key) ||
+    ({ id: modelId } as ExclusionModelRef);
+  const vendor = getExclusionGroup(row);
+
+  let vendors = new Set(normalizeExcludedVendors(excludedVendors));
+  const models = new Set(normalizeExcludedModels(excludedModels));
+
+  if (!exclude) {
+    models.delete(key);
+    if (vendor && vendors.has(vendor)) {
+      vendors.delete(vendor);
+      for (const k of vendorModelKeys(catalog, vendor)) {
+        if (k !== key) models.add(k);
+      }
+    }
+  } else {
+    if (key) models.add(key);
+    if (vendor) {
+      const keys = vendorModelKeys(catalog, vendor);
+      if (keys.length > 0 && keys.every((k) => models.has(k))) {
+        vendors.add(vendor);
+        for (const k of keys) models.delete(k);
+      }
+    }
+  }
+
+  return {
+    excludedVendors: [...vendors].sort(),
+    excludedModels: [...models].sort(),
+  };
+}
+
+/**
+ * Self-heal stale configs:
+ * - Drop model ids that belong to an already-excluded vendor.
+ * - Roll up vendors when every catalog model of that vendor is listed.
+ * - Drop unknown vendor ids / empty keys.
+ */
+export function normalizeExclusions(
+  excludedVendors: unknown,
+  excludedModels: unknown,
+  catalog: ExclusionModelRef[],
+): ExclusionState {
+  let vendors = new Set(normalizeExcludedVendors(excludedVendors));
+  let models = new Set(normalizeExcludedModels(excludedModels));
+
+  // Roll up any vendor whose every catalog model is individually excluded.
+  for (const vendor of ROUTER_VENDOR_IDS) {
+    const keys = vendorModelKeys(catalog, vendor);
+    if (keys.length > 0 && keys.every((k) => models.has(k))) {
+      vendors.add(vendor);
+      for (const k of keys) models.delete(k);
+    }
+  }
+
+  // Models under an excluded vendor are redundant — drop them.
+  for (const vendor of vendors) {
+    for (const k of vendorModelKeys(catalog, vendor)) {
+      models.delete(k);
+    }
+  }
+
+  // Drop model keys that are no longer in the live catalog (keep unknowns that
+  // aren't mapped to a known vendor group — they may return later).
+  const catalogKeys = new Set(
+    catalog.map((m) => normalizeModelId(m.id)).filter(Boolean),
+  );
+  if (catalogKeys.size > 0) {
+    for (const k of [...models]) {
+      if (!catalogKeys.has(k)) models.delete(k);
+    }
+  }
+
+  return {
+    excludedVendors: [...vendors].sort(),
+    excludedModels: [...models].sort(),
+  };
+}
+
+/** Partial selection helper for vendor pills: `{ excluded, total }` of catalog models. */
+export function vendorExclusionProgress(
+  vendorId: string,
+  excludedVendors: unknown,
+  excludedModels: unknown,
+  catalog: ExclusionModelRef[],
+): { total: number; excludedCount: number; vendorExcluded: boolean; partial: boolean } {
+  const vendors = new Set(normalizeExcludedVendors(excludedVendors));
+  const models = new Set(normalizeExcludedModels(excludedModels));
+  const id = String(vendorId || '')
+    .trim()
+    .toLowerCase();
+  const keys = vendorModelKeys(catalog, id);
+  const vendorExcluded = vendors.has(id);
+  const excludedCount = vendorExcluded
+    ? keys.length
+    : keys.filter((k) => models.has(k)).length;
+  return {
+    total: keys.length,
+    excludedCount,
+    vendorExcluded,
+    partial: !vendorExcluded && excludedCount > 0 && excludedCount < keys.length,
+  };
+}
+
+/** @deprecated use toggleVendorExclusion(vendor, false, ...) */
 export function applyEnableVendor(
   vendorId: string,
   excludedVendors: unknown,
   excludedModels: unknown,
   catalog: ExclusionModelRef[],
-): { excludedVendors: string[]; excludedModels: string[] } {
-  const vendors = new Set(normalizeExcludedVendors(excludedVendors));
-  const id = String(vendorId || '')
-    .trim()
-    .toLowerCase();
-  vendors.delete(id);
-
-  let models = normalizeExcludedModels(excludedModels);
-  const vendorKeys = modelsForExclusionVendor(catalog, id).map((m) =>
-    normalizeModelId(m.id),
-  );
-  if (vendorKeys.length > 0 && vendorKeys.every((k) => models.includes(k))) {
-    const drop = new Set(vendorKeys);
-    models = models.filter((k) => !drop.has(k));
-  }
-  return {
-    excludedVendors: [...vendors].sort(),
-    excludedModels: models,
-  };
+): ExclusionState {
+  return toggleVendorExclusion(vendorId, false, excludedVendors, excludedModels, catalog);
 }
 
-/** Excluding a vendor: add vendor id; model list unchanged. */
+/** @deprecated use toggleVendorExclusion(vendor, true, ...) */
 export function applyDisableVendor(
   vendorId: string,
   excludedVendors: unknown,
   excludedModels: unknown,
-): { excludedVendors: string[]; excludedModels: string[] } {
-  const vendors = new Set(normalizeExcludedVendors(excludedVendors));
-  const id = String(vendorId || '')
-    .trim()
-    .toLowerCase();
-  if (id) vendors.add(id);
-  return {
-    excludedVendors: [...vendors].sort(),
-    excludedModels: normalizeExcludedModels(excludedModels),
-  };
+  catalog: ExclusionModelRef[] = [],
+): ExclusionState {
+  return toggleVendorExclusion(vendorId, true, excludedVendors, excludedModels, catalog);
 }
 
-/**
- * Enabling one model: remove it from excludedModels. If its parent vendor is
- * excluded, re-enable that vendor and exclude every other model of the vendor.
- */
+/** @deprecated use toggleModelExclusion(modelId, false, ...) */
 export function applyEnableModel(
   modelId: string,
   excludedVendors: unknown,
   excludedModels: unknown,
   catalog: ExclusionModelRef[],
-): { excludedVendors: string[]; excludedModels: string[] } {
-  const key = normalizeModelId(modelId);
-  const row =
-    catalog.find((m) => normalizeModelId(m.id) === key) ||
-    ({ id: modelId } as ExclusionModelRef);
-  const vendor = exclusionVendorForModel(row);
-
-  let vendors = normalizeExcludedVendors(excludedVendors);
-  const models = new Set(normalizeExcludedModels(excludedModels));
-  models.delete(key);
-
-  if (vendor !== 'other' && vendors.includes(vendor)) {
-    vendors = vendors.filter((v) => v !== vendor);
-    for (const m of modelsForExclusionVendor(catalog, vendor)) {
-      const k = normalizeModelId(m.id);
-      if (k && k !== key) models.add(k);
-    }
-  }
-
-  return {
-    excludedVendors: vendors,
-    excludedModels: [...models].sort(),
-  };
+): ExclusionState {
+  return toggleModelExclusion(modelId, false, excludedVendors, excludedModels, catalog);
 }
 
-/** Excluding one model: add its canonical id. */
+/** @deprecated use toggleModelExclusion(modelId, true, ...) */
 export function applyDisableModel(
   modelId: string,
   excludedVendors: unknown,
   excludedModels: unknown,
-): { excludedVendors: string[]; excludedModels: string[] } {
-  const models = new Set(normalizeExcludedModels(excludedModels));
-  const key = normalizeModelId(modelId);
-  if (key) models.add(key);
-  return {
-    excludedVendors: normalizeExcludedVendors(excludedVendors),
-    excludedModels: [...models].sort(),
-  };
+  catalog: ExclusionModelRef[] = [],
+): ExclusionState {
+  return toggleModelExclusion(modelId, true, excludedVendors, excludedModels, catalog);
 }
 
 export const PRISM_ONLY_AUTO_ERROR =
@@ -463,7 +577,10 @@ export function countAllowedAutoCandidates(
  */
 export interface ModelExclusionUiState {
   dropdownOpen: boolean;
+  /** Per-model exclusion list scrollTop. */
   scrollTop: number;
+  /** Outer Settings form scrollTop. */
+  panelScrollTop: number;
   pendingModels: string[] | null;
   pendingVendors: string[] | null;
 }
@@ -472,6 +589,7 @@ export function createModelExclusionUiState(): ModelExclusionUiState {
   return {
     dropdownOpen: false,
     scrollTop: 0,
+    panelScrollTop: 0,
     pendingModels: null,
     pendingVendors: null,
   };
@@ -485,6 +603,7 @@ export function applySettingsSyncExclusions(
   routerExcludedVendors: string[];
   dropdownOpen: boolean;
   scrollTop: number;
+  panelScrollTop: number;
 } {
   const hostModels = normalizeExcludedModels(incoming.routerExcludedModels);
   const hostVendors = normalizeExcludedVendors(incoming.routerExcludedVendors);
@@ -516,5 +635,6 @@ export function applySettingsSyncExclusions(
     routerExcludedVendors: vendors,
     dropdownOpen: ui.dropdownOpen,
     scrollTop: ui.scrollTop,
+    panelScrollTop: ui.panelScrollTop,
   };
 }

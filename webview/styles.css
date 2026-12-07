@@ -442,6 +442,13 @@ button, select, textarea, input {
 .router-vendor-pill.enabled {
   border-color: color-mix(in srgb, var(--border) 70%, #3d9a5f);
 }
+.router-vendor-pill.partial {
+  border-color: color-mix(in srgb, var(--border) 55%, #c9a227);
+}
+.router-vendor-pill.partial .router-enabled-badge {
+  color: #c9a227;
+  border-color: color-mix(in srgb, #c9a227 45%, transparent);
+}
 .router-vendor-pill.excluded {
   opacity: 0.9;
   background: transparent;
