@@ -30,6 +30,11 @@ class AcpLog {
     this.ensure().show(preserveFocus);
   }
 
+  /** Raw line for long-running CLI output (upgrade / npm install). */
+  append(line: string): void {
+    this.ensure().appendLine(line);
+  }
+
   dispose(): void {
     this.channel?.dispose();
     this.channel = undefined;

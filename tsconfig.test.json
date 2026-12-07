@@ -56,6 +56,8 @@
     "src/approvalDisplay.test.ts",
     "src/threadDrafts.ts",
     "src/threadDrafts.test.ts",
+    "src/cliUpdater.ts",
+    "src/cliUpdater.test.ts",
     "src/types.ts"
   ],
   "exclude": [],

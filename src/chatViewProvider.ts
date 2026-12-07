@@ -67,7 +67,17 @@ import {
 } from './openTabPrefs';
 import { resumeTargetForThread } from './sessionFiles';
 import { SessionService } from './sessionService';
-import { setActivePermissionModeGetter } from './sdkPermissionBridge';
+import {
+  checkAuggieCliUpdate,
+  statusFromCache,
+  upgradeAuggieCli,
+  type CliVersionStatus,
+} from './cliUpdater';
+import {
+  clearLastAgentVersion,
+  getLastAgentVersion,
+  setActivePermissionModeGetter,
+} from './sdkPermissionBridge';
 import { sanitizeStepSummary, upsertStep, type StepSummary } from './stepSummary';
 import { TaskTerminalService } from './taskTerminal';
 import {
@@ -154,6 +164,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readonly turnEditPaths = new Set<string>();
   /** Native ACP resume fell back to a fresh session while UI history remains. */
   private freshContext = false;
+  /** In-memory CLI version check result (non-blocking; never gates startup). */
+  private cliStatus: CliVersionStatus | undefined;
+  private cliChecking = false;
+  private cliUpdating = false;
+  /** Session-dismissed target version for the subtle gear badge. */
+  private dismissedCliUpdateVersion: string | undefined;
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.threads = new ThreadStore(context);
@@ -935,10 +951,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.refreshSessions();
       await this.refreshMcp();
       this.postTurnState('idle');
+      // Non-blocking npm registry check — never delays or fails startup.
+      void this.refreshCliVersionStatus({ force: false });
     } catch (err) {
       this.ready = false;
       const message = err instanceof Error ? err.message : String(err);
       this.post({ type: 'error:banner', message, recoverable: true });
+      void this.refreshCliVersionStatus({ force: false });
     }
   }
 
@@ -2642,7 +2661,148 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       routerStickiness:
         (cfg.get<boolean>('routerStickyFollowUps') ??
           cfg.get<boolean>('routerStickiness')) !== false,
+      ...this.cliStatusFields(),
     };
+  }
+
+  private cliStatusFields(): Pick<
+    SettingsView,
+    | 'cliInstalledVersion'
+    | 'cliLatestVersion'
+    | 'cliUpdateAvailable'
+    | 'cliCheckFailed'
+    | 'cliLatestLabel'
+    | 'cliChecking'
+    | 'cliShowUpdateBadge'
+  > {
+    const status = this.cliStatus || statusFromCache();
+    const latest = status?.latest;
+    const updateAvailable = Boolean(status?.updateAvailable);
+    return {
+      cliInstalledVersion: status?.installed,
+      cliLatestVersion: latest,
+      cliUpdateAvailable: updateAvailable,
+      cliCheckFailed: Boolean(status?.checkFailed),
+      cliLatestLabel: this.cliChecking
+        ? 'Checking…'
+        : status?.latestLabel || (status?.installed ? '—' : 'Unknown'),
+      cliChecking: this.cliChecking || this.cliUpdating,
+      cliShowUpdateBadge:
+        updateAvailable && Boolean(latest) && this.dismissedCliUpdateVersion !== latest,
+    };
+  }
+
+  /** Background / manual Auggie CLI version check (fail-silent when offline). */
+  private async refreshCliVersionStatus(opts?: { force?: boolean }): Promise<void> {
+    if (this.cliChecking) {
+      return;
+    }
+    this.cliChecking = true;
+    this.postCliSettings();
+    try {
+      const cfg = vscode.workspace.getConfiguration('auggieChat');
+      const auggiePath = cfg.get<string>('auggiePath') || 'auggie';
+      this.cliStatus = await checkAuggieCliUpdate({
+        force: opts?.force,
+        auggiePath,
+        agentVersion: getLastAgentVersion(),
+      });
+    } catch {
+      this.cliStatus = {
+        updateAvailable: false,
+        checkFailed: true,
+        latestLabel: 'Offline — check failed',
+        installed: this.cliStatus?.installed,
+      };
+    } finally {
+      this.cliChecking = false;
+      this.postCliSettings();
+    }
+  }
+
+  private postCliSettings(): void {
+    this.post({ type: 'settings:state', settings: this.buildSettingsView() });
+  }
+
+  private async handleUpdateCli(): Promise<void> {
+    if (this.cliUpdating) {
+      return;
+    }
+    if (this.transport.isTurning || this.runningThreadId) {
+      void vscode.window.showWarningMessage(
+        'Wait for the current response to finish before updating Auggie CLI',
+      );
+      return;
+    }
+
+    const target = this.cliStatus?.latest;
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    const auggiePath = cfg.get<string>('auggiePath') || 'auggie';
+    this.cliUpdating = true;
+    this.postCliSettings();
+
+    const progressTitle = target
+      ? `Updating Auggie CLI to v${target}…`
+      : 'Updating Auggie CLI…';
+
+    try {
+      const result = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: progressTitle,
+          cancellable: false,
+        },
+        async () =>
+          upgradeAuggieCli({
+            isTurning: () => this.transport.isTurning || Boolean(this.runningThreadId),
+            auggiePath,
+            cwd: this.workspaceRoot(),
+            targetVersion: target,
+            log: (line) => acpLog.append(line),
+          }),
+      );
+
+      if (!result.ok) {
+        if (result.blocked) {
+          void vscode.window.showWarningMessage(result.message);
+          return;
+        }
+        const pick = await vscode.window.showErrorMessage(result.message, 'Open Output');
+        if (pick === 'Open Output') {
+          acpLog.show(false);
+        }
+        return;
+      }
+
+      clearLastAgentVersion();
+      this.cliStatus = {
+        installed: result.version,
+        latest: result.version,
+        updateAvailable: false,
+        checkFailed: false,
+        latestLabel: 'Up to date',
+        checkedAt: Date.now(),
+      };
+      this.dismissedCliUpdateVersion = undefined;
+      this.postCliSettings();
+
+      // Recycle warm ACP so the new binary is picked up; tabs stay open.
+      await this.reloadSession();
+      void this.refreshCliVersionStatus({ force: true });
+      void vscode.window.showInformationMessage(`Auggie CLI updated to v${result.version}`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const pick = await vscode.window.showErrorMessage(
+        `Auggie CLI update failed: ${message}`,
+        'Open Output',
+      );
+      if (pick === 'Open Output') {
+        acpLog.show(false);
+      }
+    } finally {
+      this.cliUpdating = false;
+      this.postCliSettings();
+    }
   }
 
   private async handleSettingsAction(
@@ -2809,6 +2969,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(local));
         }
         break;
+      }
+      case 'checkCliUpdate':
+        await this.refreshCliVersionStatus({ force: true });
+        return;
+      case 'updateCli':
+        await this.handleUpdateCli();
+        return;
+      case 'dismissCliUpdate': {
+        const latest = this.cliStatus?.latest || String(msg.value || '').trim();
+        if (latest) {
+          this.dismissedCliUpdateVersion = latest;
+        }
+        this.postCliSettings();
+        return;
       }
       default:
         break;

@@ -75,6 +75,7 @@ button, select, textarea, input {
 }
 
 .icon-btn {
+  position: relative;
   width: 28px;
   height: 28px;
   border: none;
@@ -90,6 +91,18 @@ button, select, textarea, input {
 .icon-btn:hover { background: var(--soft-2); opacity: 1; }
 .icon-btn.active { background: var(--soft-2); opacity: 1; }
 .icon-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.75; }
+.icon-btn .update-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--vscode-notificationsWarningIcon-foreground, #cca700);
+  box-shadow: 0 0 0 1px var(--bg, transparent);
+  pointer-events: none;
+}
+.icon-btn.has-update { opacity: 1; }
 
 .text-btn {
   border: none;
@@ -115,6 +128,13 @@ button, select, textarea, input {
   font-weight: 600;
 }
 .primary-btn:hover { filter: brightness(1.05); }
+.primary-btn:disabled,
+.text-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+  filter: none;
+  text-decoration: none;
+}
 
 #app {
   display: flex;

@@ -42,7 +42,10 @@ export type SettingsOp =
   | 'setRouterInclude500k'
   | 'setRouterStickyFollowUps'
   | 'setRouterIncludeLongContext'
-  | 'setRouterStickiness';
+  | 'setRouterStickiness'
+  | 'checkCliUpdate'
+  | 'updateCli'
+  | 'dismissCliUpdate';
 
 export interface ReviewFile {
   path: string;
@@ -131,6 +134,20 @@ export interface SettingsView {
   allowedAutoCandidateCount?: number;
   /** Set when allowedAutoCandidateCount === 0 with a non-empty catalog. */
   routerBlockedReason?: string;
+  /** Installed Auggie CLI semver (ACP agentInfo or `auggie --version`). */
+  cliInstalledVersion?: string;
+  /** Latest eligible npm version (stable or matching prerelease channel). */
+  cliLatestVersion?: string;
+  /** True when latest > installed (never set for downgrades). */
+  cliUpdateAvailable?: boolean;
+  /** True when the npm registry lookup failed (offline / timeout). */
+  cliCheckFailed?: boolean;
+  /** Latest-column label: `vX.Y.Z` | `Up to date` | `Offline — check failed`. */
+  cliLatestLabel?: string;
+  /** True while a forced/manual check is in flight. */
+  cliChecking?: boolean;
+  /** Subtle gear badge — false when dismissed for this latest version. */
+  cliShowUpdateBadge?: boolean;
 }
 
 /** Interactive approval prompt — independent of step-card classification. */

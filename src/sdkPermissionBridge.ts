@@ -144,6 +144,8 @@ let terminalServiceForNextClient: TaskTerminalService | undefined;
 let pendingBootstrap: SessionBootstrap = { mode: 'new' };
 let lastConfigOptions: SessionConfigOption[] = [];
 let lastBootstrapMode: SessionBootstrap['mode'] = 'new';
+/** ACP initialize `agentInfo.version` from the last successful handshake. */
+let lastAgentVersion: string | undefined;
 
 export function getLastSessionConfigOptions(): SessionConfigOption[] {
   return lastConfigOptions.slice();
@@ -151,6 +153,15 @@ export function getLastSessionConfigOptions(): SessionConfigOption[] {
 
 export function getLastBootstrapMode(): SessionBootstrap['mode'] {
   return lastBootstrapMode;
+}
+
+/** Installed Auggie CLI version advertised by the last ACP `initialize` response. */
+export function getLastAgentVersion(): string | undefined {
+  return lastAgentVersion;
+}
+
+export function clearLastAgentVersion(): void {
+  lastAgentVersion = undefined;
 }
 
 /** Set before Auggie.create() so patched createSession resumes/loads instead of always session/new. */
@@ -212,7 +223,7 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
         protocolVersion: base.protocolVersion ?? PROTOCOL_VERSION,
         clientInfo: {
           name: 'auggie-local-chat',
-          version: '2.2.0',
+          version: '2.3.8',
         },
         clientCapabilities: caps,
       };
@@ -221,6 +232,7 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
         clientCapabilities: caps,
       });
       const response = await originalInitialize(next);
+      lastAgentVersion = readAgentVersion(response) ?? lastAgentVersion;
       acpLog.info('initialize ←', redactInit(response));
       return response;
     };
@@ -435,6 +447,18 @@ export async function resumeSessionOnClient(
     [],
   );
   return Boolean(id);
+}
+
+function readAgentVersion(response: unknown): string | undefined {
+  if (!response || typeof response !== 'object') {
+    return undefined;
+  }
+  const info = (response as { agentInfo?: unknown }).agentInfo;
+  if (!info || typeof info !== 'object') {
+    return undefined;
+  }
+  const version = (info as { version?: unknown }).version;
+  return typeof version === 'string' && version.trim() ? version.trim() : undefined;
 }
 
 function redactInit(response: unknown): unknown {

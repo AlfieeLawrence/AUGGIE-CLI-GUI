@@ -241,6 +241,10 @@ const actions = el('div', 'chrome-actions');
 const btnHistory = iconBtn('Chat history', ICONS.history, 'chrome-history');
 const btnMcp = iconBtn('MCP servers', ICONS.mcp, 'chrome-mcp');
 const btnSettings = iconBtn('Settings', ICONS.gear, 'chrome-settings');
+const settingsUpdateDot = el('span', 'update-dot');
+settingsUpdateDot.hidden = true;
+settingsUpdateDot.setAttribute('aria-hidden', 'true');
+btnSettings.appendChild(settingsUpdateDot);
 const btnReload = iconBtn('Reload session', ICONS.reload, 'chrome-reload');
 actions.append(btnHistory, btnMcp, btnSettings, btnReload);
 chromeEl.append(freshPill, actions);
@@ -272,6 +276,54 @@ btnSettings.addEventListener('click', () => {
   renderCtxPopover();
   if (state.settingsOpen) post({ type: 'settings:action', op: 'get' });
 });
+
+function updateCliBadge(): void {
+  const show = Boolean(state.settings?.cliShowUpdateBadge);
+  const latest = state.settings?.cliLatestVersion;
+  settingsUpdateDot.hidden = !show;
+  btnSettings.classList.toggle('has-update', show);
+  btnSettings.title = show && latest ? `Auggie CLI v${latest} available` : 'Settings';
+}
+
+function patchCliSettingsDom(settings: NonNullable<typeof state.settings>): void {
+  const row = settingsPanel.querySelector('#cli-version-row');
+  if (row) {
+    const installedLabel = settings.cliInstalledVersion
+      ? `Installed: v${settings.cliInstalledVersion}`
+      : 'Installed: unknown';
+    const latestLabel = settings.cliLatestLabel || '—';
+    const note = row.querySelector('.settings-note') || row;
+    note.textContent = `${installedLabel}  ·  Latest: ${latestLabel}`;
+  }
+  const actions = settingsPanel.querySelector('#cli-version-actions');
+  if (!actions) return;
+  const checkBtn = actions.querySelector('button') as HTMLButtonElement | null;
+  if (checkBtn) checkBtn.disabled = Boolean(settings.cliChecking);
+  let updateBtn = settingsPanel.querySelector('#cli-update-btn') as HTMLButtonElement | null;
+  if (!updateBtn) {
+    // Actions present but button missing — force a full section rebuild next open.
+    return;
+  }
+  updateBtn.disabled = Boolean(settings.cliChecking) || !settings.cliUpdateAvailable;
+  if (settings.cliUpdateAvailable) {
+    updateBtn.className = 'primary-btn';
+    updateBtn.textContent = `Update CLI${
+      settings.cliLatestVersion ? ` to v${settings.cliLatestVersion}` : ''
+    }`;
+    updateBtn.disabled = Boolean(settings.cliChecking);
+    updateBtn.title = '';
+  } else if (settings.cliCheckFailed) {
+    updateBtn.className = 'text-btn';
+    updateBtn.textContent = 'Reinstall / Update';
+    updateBtn.disabled = Boolean(settings.cliChecking);
+    updateBtn.title = 'Run auggie upgrade (or npm install -g) even if the registry check failed';
+  } else {
+    updateBtn.className = 'text-btn muted';
+    updateBtn.textContent = 'Up to date';
+    updateBtn.disabled = true;
+    updateBtn.title = 'Auggie CLI is up to date';
+  }
+}
 btnReload.addEventListener('click', () => post({ type: 'mcp:action', op: 'reloadSession' }));
 
 // ── App body ─────────────────────────────────────────────────────────────────
@@ -1891,6 +1943,69 @@ function renderSettingsPanel(): void {
   });
   body.appendChild(excludeDetails);
 
+  body.appendChild(el('div', 'settings-section-title', 'Auggie CLI'));
+  const cliRow = el('div', 'settings-row');
+  cliRow.id = 'cli-version-row';
+  const installedLabel = settings.cliInstalledVersion
+    ? `Installed: v${settings.cliInstalledVersion}`
+    : 'Installed: unknown';
+  const latestLabel = settings.cliLatestLabel || '—';
+  cliRow.appendChild(
+    el(
+      'div',
+      'settings-note',
+      `${installedLabel}  ·  Latest: ${latestLabel}`,
+    ),
+  );
+  body.appendChild(cliRow);
+
+  const cliActions = el('div', 'settings-actions');
+  cliActions.id = 'cli-version-actions';
+  const checkBtn = el('button', 'text-btn', 'Check for Updates') as HTMLButtonElement;
+  checkBtn.type = 'button';
+  checkBtn.disabled = Boolean(settings.cliChecking);
+  checkBtn.addEventListener('click', () => {
+    post({ type: 'settings:action', op: 'checkCliUpdate' });
+  });
+  const updateBtn = el(
+    'button',
+    settings.cliUpdateAvailable ? 'primary-btn' : 'text-btn muted',
+    settings.cliUpdateAvailable
+      ? `Update CLI${settings.cliLatestVersion ? ` to v${settings.cliLatestVersion}` : ''}`
+      : settings.cliCheckFailed
+        ? 'Reinstall / Update'
+        : 'Up to date',
+  ) as HTMLButtonElement;
+  updateBtn.type = 'button';
+  updateBtn.id = 'cli-update-btn';
+  updateBtn.disabled = Boolean(settings.cliChecking) || !settings.cliUpdateAvailable;
+  if (!settings.cliUpdateAvailable && !settings.cliCheckFailed) {
+    updateBtn.title = 'Auggie CLI is up to date';
+  } else if (settings.cliCheckFailed) {
+    updateBtn.disabled = Boolean(settings.cliChecking);
+    updateBtn.className = 'text-btn';
+    updateBtn.textContent = 'Reinstall / Update';
+    updateBtn.title = 'Run auggie upgrade (or npm install -g) even if the registry check failed';
+  }
+  updateBtn.addEventListener('click', () => {
+    post({ type: 'settings:action', op: 'updateCli' });
+  });
+  cliActions.append(checkBtn, updateBtn);
+  if (settings.cliShowUpdateBadge && settings.cliLatestVersion) {
+    const dismiss = el('button', 'text-btn muted', 'Dismiss notice') as HTMLButtonElement;
+    dismiss.type = 'button';
+    dismiss.title = `Hide the update badge for v${settings.cliLatestVersion} this session`;
+    dismiss.addEventListener('click', () => {
+      post({
+        type: 'settings:action',
+        op: 'dismissCliUpdate',
+        value: settings.cliLatestVersion,
+      });
+    });
+    cliActions.appendChild(dismiss);
+  }
+  body.appendChild(cliActions);
+
   body.appendChild(el('div', 'settings-section-title', 'Tool Permissions Overview'));
   if (!settings.toolPermissions.length) {
     body.appendChild(el('div', 'panel-empty', 'No tool permissions configured.'));
@@ -2391,6 +2506,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       if ((state.settings.allowedAutoCandidateCount ?? 0) > 0) {
         bannerHost.innerHTML = '';
       }
+      updateCliBadge();
       if (state.settingsOpen) {
         const pills = settingsPanel.querySelector('#router-vendor-pills');
         const note = settingsPanel.querySelector('#router-auto-count-note');
@@ -2402,12 +2518,17 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
               : state.settings.routerBlockedReason ||
                 'Auto has no eligible models with the current exclusions.';
         }
+        const cliRow = settingsPanel.querySelector('#cli-version-row');
+        if (cliRow || pills) {
+          // In-place CLI / exclusion sync — avoid full re-render jump.
+          patchCliSettingsDom(state.settings);
+        }
         if (!pills) {
           // First paint / shell missing — full render with scroll restore.
           renderSettingsPanel();
           restoreSettingsScroll();
         }
-        // When pills already exist, leave DOM alone (toggles update in place).
+        // When pills already exist, leave exclusion DOM alone (toggles update in place).
       }
       renderModelOptions();
       break;
