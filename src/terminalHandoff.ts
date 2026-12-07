@@ -1,5 +1,5 @@
 import * as fs from 'fs';
-import { isSessionFilePath, isSessionUuid } from './sessionFiles';
+import { isSessionFilePath } from './sessionFiles';
 import { findSessionJsonlPath } from './sessionTelemetry';
 import type { PermissionPreset } from './permissions';
 import { permissionCliArgs } from './permissions';
@@ -20,45 +20,55 @@ export type TabSessionRef = {
   sessionFilePath?: string;
 };
 
+export type HandedOffTabState = {
+  terminalName: string;
+  openedAt: number;
+};
+
 /**
- * Resolve the session reference for Terminal handoff STRICTLY from the active tab.
- * Never accepts a global/transport fallback — empty tabs return undefined (fresh auggie).
+ * Resolve a Terminal `--session` path STRICTLY from the active tab.
+ * Returns a path/id ONLY when a persisted `.jsonl` exists on disk under
+ * sessions-v2 or sessions. Never returns a bare UUID that would make Auggie
+ * print "No session found matching…". Empty / new tabs → undefined (fresh auggie).
  */
 export function resolveTabSessionForHandoff(
   tab: TabSessionRef | undefined,
   options?: { homeDir?: string },
 ): string | undefined {
   if (!tab?.tabId) return undefined;
+
   const file = tab.sessionFilePath?.trim();
   if (file && fs.existsSync(file)) {
     return file;
   }
+
   const id = tab.sessionId?.trim();
   if (!id) return undefined;
+
   if (isSessionFilePath(id) && fs.existsSync(id)) {
     return id;
   }
-  // Prefer on-disk jsonl for this tab's UUID; otherwise pass the UUID itself.
+
   const jsonl = findSessionJsonlPath(id, { homeDir: options?.homeDir });
-  if (jsonl) return jsonl;
-  if (isSessionUuid(id) || id.length >= 8) return id;
+  if (jsonl && fs.existsSync(jsonl)) {
+    return jsonl;
+  }
+
+  // UUID without a persisted .jsonl → treat as empty tab (fresh auggie).
   return undefined;
 }
 
-/** @deprecated Prefer resolveTabSessionForHandoff — kept for older call sites. */
+/** @deprecated Prefer resolveTabSessionForHandoff. */
 export function resolveSessionPathForHandoff(
   nativeSessionId: string | undefined,
   options?: { homeDir?: string },
 ): string | undefined {
   return resolveTabSessionForHandoff(
-    nativeSessionId
-      ? { tabId: 'legacy', sessionId: nativeSessionId }
-      : undefined,
+    nativeSessionId ? { tabId: 'legacy', sessionId: nativeSessionId } : undefined,
     options,
   );
 }
 
-/** Escape a single argument for the user's default shell (POSIX-ish + Windows-safe quotes). */
 export function shellEscape(arg: string): string {
   if (process.platform === 'win32') {
     if (!/[ \t"]/g.test(arg)) return arg;
@@ -70,9 +80,8 @@ export function shellEscape(arg: string): string {
 
 /**
  * Build the Terminal handoff command for one tab.
- * - With a session path/id → `auggie --session <ref> …`
- * - Empty/new tab → plain `auggie …` (NO `--session`, NO `--resume`) so we never
- *   reopen another tab's UUID.
+ * - Persisted `.jsonl` exists → `auggie --session <path> …`
+ * - Otherwise → plain `auggie …` (NO `--session`, NO `--resume`)
  */
 export function buildTerminalHandoffCommand(options: {
   auggiePath?: string;
@@ -84,10 +93,11 @@ export function buildTerminalHandoffCommand(options: {
 }): TerminalHandoffPlan {
   const bin = (options.auggiePath || 'auggie').trim() || 'auggie';
   const args: string[] = [bin];
-  if (options.sessionPath?.trim()) {
-    args.push('--session', options.sessionPath.trim());
+  const sessionPath = options.sessionPath?.trim();
+  // Only pass --session when the caller verified a persisted .jsonl path.
+  if (sessionPath && fs.existsSync(sessionPath)) {
+    args.push('--session', sessionPath);
   }
-  // Intentionally no --resume fallback — that reused the wrong workspace session.
   for (const flag of permissionCliArgs(options.permissionPreset)) {
     args.push(flag);
   }
@@ -104,6 +114,32 @@ export function buildTerminalHandoffCommand(options: {
     shellArgs: args,
     commandLine,
   };
+}
+
+/** Pure helper for per-tab handoff banner state (testable without vscode). */
+export function setHandedOffTab(
+  map: Record<string, HandedOffTabState>,
+  tabId: string,
+  state: HandedOffTabState,
+): Record<string, HandedOffTabState> {
+  return { ...map, [tabId]: state };
+}
+
+export function clearHandedOffTab(
+  map: Record<string, HandedOffTabState>,
+  tabId: string,
+): Record<string, HandedOffTabState> {
+  if (!map[tabId]) return map;
+  const next = { ...map };
+  delete next[tabId];
+  return next;
+}
+
+export function isTabHandedOff(
+  map: Record<string, HandedOffTabState>,
+  tabId: string | undefined,
+): boolean {
+  return Boolean(tabId && map[tabId]);
 }
 
 export const TERMINAL_BUSY_MESSAGE =

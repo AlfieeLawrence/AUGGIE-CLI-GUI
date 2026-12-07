@@ -180,8 +180,7 @@ const state = {
   slashQuery: '',
   slashIndex: 0,
   attachedPills: [] as string[],
-  terminalBanner: undefined as string | undefined,
-  terminalBannerRefresh: false,
+  handedOffTabIds: [] as string[],
   streamPlain: '',
   streamTurnId: '',
   streamModel: '' as string | undefined,
@@ -408,11 +407,7 @@ terminalRefreshBtn.addEventListener('click', () => post({ type: 'terminal:refres
 terminalBanner.append(terminalBannerText, terminalRefreshBtn);
 
 const composerCard = el('div', 'composer-card');
-const attachStrip = el('div', 'attach-strip');
-const attachPlusTop = iconBtn('Attach context', ICONS.plus, 'attach-plus-top');
-attachPlusTop.classList.add('flat-icon');
-attachPlusTop.addEventListener('click', () => post({ type: 'files:pick' }));
-attachStrip.appendChild(attachPlusTop);
+const attachStrip = el('div', 'attach-strip hidden');
 const attachChips = el('div', 'attach-chips');
 attachStrip.appendChild(attachChips);
 const textarea = el('textarea') as HTMLTextAreaElement;
@@ -728,6 +723,7 @@ function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
   renderChrome();
   renderTabs();
   renderPanels();
+  renderTerminalBanner();
 }
 
 function appendUserMessage(text: string): HTMLDivElement {
@@ -1496,6 +1492,7 @@ function renderTabs(): void {
       if (threadId === state.activeThreadId) return;
       state.activeThreadId = threadId;
       renderTabs();
+      renderTerminalBanner();
       // Sync host immediately so Terminal / fork / telemetry target this tab.
       post({ type: 'tab:focus', threadId });
       post({ type: 'thread:action', op: 'open', threadId });
@@ -2532,6 +2529,9 @@ function selectSlashCommand(cmd: import('../src/types').SlashCommandView): void 
 
 function renderAttachStrip(): void {
   attachChips.innerHTML = '';
+  const has = state.attachedPills.length > 0;
+  attachStrip.classList.toggle('hidden', !has);
+  if (!has) return;
   for (const file of state.attachedPills) {
     const pill = el('button', 'attach-chip') as HTMLButtonElement;
     pill.type = 'button';
@@ -2546,10 +2546,13 @@ function renderAttachStrip(): void {
 }
 
 function renderTerminalBanner(): void {
-  const show = Boolean(state.terminalBanner);
+  const active = state.activeThreadId;
+  const show = Boolean(active && state.handedOffTabIds.includes(active));
   terminalBanner.classList.toggle('hidden', !show);
-  terminalBannerText.textContent = state.terminalBanner || '';
-  terminalRefreshBtn.classList.toggle('hidden', !state.terminalBannerRefresh);
+  terminalBannerText.textContent = show
+    ? 'Session opened in Terminal · Refresh when done'
+    : '';
+  terminalRefreshBtn.classList.toggle('hidden', !show);
 }
 
 function insertAtMention(token: string): void {
@@ -2907,8 +2910,17 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       if (state.slashOpen) renderSlashMenu();
       break;
     case 'terminal:banner':
-      state.terminalBanner = msg.message?.trim() || undefined;
-      state.terminalBannerRefresh = Boolean(msg.showRefresh && state.terminalBanner);
+      if (Array.isArray(msg.handedOffTabIds)) {
+        state.handedOffTabIds = msg.handedOffTabIds.filter(Boolean);
+      } else if (msg.tabId) {
+        const id = msg.tabId;
+        const on = Boolean(msg.showRefresh && msg.message?.trim());
+        if (on && !state.handedOffTabIds.includes(id)) {
+          state.handedOffTabIds = [...state.handedOffTabIds, id];
+        } else if (!on) {
+          state.handedOffTabIds = state.handedOffTabIds.filter((t) => t !== id);
+        }
+      }
       renderTerminalBanner();
       break;
     default:

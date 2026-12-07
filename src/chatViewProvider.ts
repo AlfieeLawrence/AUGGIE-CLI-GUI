@@ -102,7 +102,10 @@ import {
   FORK_BUSY_MESSAGE,
   TERMINAL_BUSY_MESSAGE,
   buildTerminalHandoffCommand,
+  clearHandedOffTab,
   resolveTabSessionForHandoff,
+  setHandedOffTab,
+  type HandedOffTabState,
 } from './terminalHandoff';
 import {
   createDraftThread,
@@ -203,6 +206,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     vscode.Terminal,
     { threadId: string; sessionPath?: string }
   >();
+  /** Per-tab Terminal handoff banner state — never a global boolean. */
+  private handedOffTabs: Record<string, HandedOffTabState> = {};
   private terminalCloseSub?: vscode.Disposable;
 
   constructor(private readonly context: vscode.ExtensionContext) {
@@ -222,8 +227,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const meta = this.handoffTerminals.get(term);
       if (!meta) return;
       this.handoffTerminals.delete(term);
+      this.handedOffTabs = clearHandedOffTab(this.handedOffTabs, meta.threadId);
+      this.pushTerminalHandoffBanner(meta.threadId);
       void this.refreshAfterTerminalHandoff(meta.threadId);
     });
+  }
+
+  private pushTerminalHandoffBanner(forTabId?: string): void {
+    const tabId = forTabId || this.activeThreadId;
+    const handedOff = Boolean(tabId && this.handedOffTabs[tabId]);
+    this.post({
+      type: 'terminal:banner',
+      tabId,
+      message: handedOff ? 'Session opened in Terminal · Refresh when done' : undefined,
+      showRefresh: handedOff,
+      handedOffTabIds: Object.keys(this.handedOffTabs),
+    });
+  }
+
+  private clearTerminalHandoffForTab(tabId: string | undefined): void {
+    if (!tabId) return;
+    this.handedOffTabs = clearHandedOffTab(this.handedOffTabs, tabId);
+    this.pushTerminalHandoffBanner(tabId);
   }
 
   private readSettingsIntoState(): void {
@@ -1124,6 +1149,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
+    // Sending in a tab clears that tab's Terminal handoff banner.
+    this.clearTerminalHandoffForTab(this.activeThreadId);
+
     await this.ensureStarted();
     if (!this.ready || this.transport.isTurning || this.runningThreadId) {
       this.post({
@@ -1636,24 +1664,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private syncActiveTabId(threadId: string | undefined): void {
     const id = threadId?.trim();
     if (!id) return;
-    if (this.activeThreadId === id) return;
-    this.persistActiveReview();
-    this.activeThreadId = id;
-    this.ensureTabOpen(id);
-    const thread = this.resolveThread(id);
-    // Bind host activeSessionId to THIS tab only — never keep a stale global UUID.
-    this.activeSessionId = resumeTargetForThread(thread?.nativeSessionId);
-    const prefs = this.openTabPrefs.get(id);
-    if (prefs) {
-      this.activeModel = prefs.model || this.activeModel;
-      this.activeEffort = prefs.effort || this.activeEffort;
-      this.permissionPreset = prefs.permissionMode || this.permissionPreset;
+    const switching = this.activeThreadId !== id;
+    if (switching) {
+      this.persistActiveReview();
+      this.activeThreadId = id;
+      this.ensureTabOpen(id);
+      const thread = this.resolveThread(id);
+      // Bind host activeSessionId to THIS tab only — never keep a stale global UUID.
+      this.activeSessionId = resumeTargetForThread(thread?.nativeSessionId);
+      const prefs = this.openTabPrefs.get(id);
+      if (prefs) {
+        this.activeModel = prefs.model || this.activeModel;
+        this.activeEffort = prefs.effort || this.activeEffort;
+        this.permissionPreset = prefs.permissionMode || this.permissionPreset;
+      }
+      if (this.review) {
+        this.review.setActiveThreadId(id);
+        this.review.importSnapshots(this.reviewByThread.get(id));
+        this.pushReviewForActiveThread();
+      }
     }
-    if (this.review) {
-      this.review.setActiveThreadId(id);
-      this.review.importSnapshots(this.reviewByThread.get(id));
-      this.pushReviewForActiveThread();
-    }
+    // Always re-push the per-tab Terminal banner for the visible tab.
+    this.pushTerminalHandoffBanner(id);
   }
 
   private async pushSlashCommands(): Promise<void> {
@@ -1895,20 +1927,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       cwd: plan.cwd,
     });
     this.handoffTerminals.set(terminal, { threadId, sessionPath });
+    this.handedOffTabs = setHandedOffTab(this.handedOffTabs, threadId, {
+      terminalName: plan.name,
+      openedAt: Date.now(),
+    });
     terminal.show(true);
     terminal.sendText(plan.commandLine, true);
-    this.post({
-      type: 'terminal:banner',
-      message: 'Session opened in Terminal · Refresh when done',
-      showRefresh: true,
-    });
+    this.pushTerminalHandoffBanner(threadId);
   }
 
   private async refreshAfterTerminalHandoff(threadId: string | undefined): Promise<void> {
     if (!threadId) return;
+    this.clearTerminalHandoffForTab(threadId);
     await this.ensureStarted();
     const thread = this.resolveThread(threadId);
-    const resumeTarget = resumeTargetForThread(thread?.nativeSessionId) || this.activeSessionId;
+    const resumeTarget = resumeTargetForThread(thread?.nativeSessionId);
     if (this.activeThreadId === threadId && resumeTarget) {
       try {
         await this.transport.setSessionBinding({ sessionId: resumeTarget });
@@ -1938,7 +1971,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
       this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
     }
-    this.post({ type: 'terminal:banner', message: undefined, showRefresh: false });
+    this.pushTerminalHandoffBanner(threadId);
   }
 
   /**
@@ -3550,12 +3583,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     acpLog.info('telemetry.session_usage', {
       activeTabId,
       sessionId: tabSessionId,
-      jsonlPathFound: telem.jsonlPathFound,
-      modelFromJsonl: telem.modelId,
-      resolvedContextWindow: this.contextSize,
+      jsonlPath: telem.jsonlPathFound,
       used: this.contextUsed,
+      contextWindow: this.contextSize,
       pct: this.contextPct,
       cost: this.cost,
+      modelFromJsonl: telem.modelId,
       failureReason: telem.failureReason,
       source: telem.source,
       cliVersion: getLastAgentVersion(),

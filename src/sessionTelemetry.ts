@@ -182,6 +182,16 @@ export function sessionsRoot(homeDir = os.homedir()): string {
   return path.join(augmentCacheDir(homeDir), 'sessions');
 }
 
+/** Auggie 1.2.3 uses sessions-v2; older builds use sessions. */
+export function sessionsV2Root(homeDir = os.homedir()): string {
+  return path.join(augmentCacheDir(homeDir), 'sessions-v2');
+}
+
+/** Roots to scan for Pi `.jsonl` session files (existence-checked). */
+export function sessionSearchRoots(homeDir = os.homedir()): string[] {
+  return [sessionsV2Root(homeDir), sessionsRoot(homeDir)];
+}
+
 function readJsonlHeaderIds(filePath: string): string[] {
   try {
     const fd = fs.openSync(filePath, 'r');
@@ -210,7 +220,8 @@ function readJsonlHeaderIds(filePath: string): string[] {
 }
 
 /**
- * Locate nested `*<sessionId>*.jsonl` under ~/.augment (AUGMENT_CACHE_DIR / AUGMENT_HOME).
+ * Locate nested `*<sessionId>*.jsonl` under sessions-v2 and sessions
+ * (`~/.augment/sessions-v2/--workspace--/<uuid>.jsonl` and `~/.augment/sessions/…`).
  * 1) Filename / path substring match
  * 2) First-line header `id` / `sessionId` match on recently modified .jsonl files
  */
@@ -226,8 +237,8 @@ export function findSessionJsonlPath(
   const hit = cache.get(id);
   if (hit && fs.existsSync(hit)) return hit;
 
-  const root = augmentCacheDir(options?.homeDir);
-  if (!fs.existsSync(root)) return undefined;
+  const roots = sessionSearchRoots(options?.homeDir).filter((r) => fs.existsSync(r));
+  if (!roots.length) return undefined;
 
   const needle = id.toLowerCase();
   const maxFiles = options?.maxFiles ?? 8_000;
@@ -247,8 +258,7 @@ export function findSessionJsonlPath(
       if (scanned >= maxFiles) return;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        // Skip heavy/irrelevant trees.
-        if (/node_modules|\.git|Cache\\?Temp/i.test(entry.name)) continue;
+        if (/node_modules|\.git/i.test(entry.name)) continue;
         walk(full);
         continue;
       }
@@ -271,7 +281,9 @@ export function findSessionJsonlPath(
       headerCandidates.push({ path: full, mtime });
     }
   };
-  walk(root);
+  for (const root of roots) {
+    walk(root);
+  }
 
   if (bestName) {
     cache.set(id, bestName.path);
@@ -292,6 +304,18 @@ export function findSessionJsonlPath(
 
 function isLikelyJsonlPath(value: string): boolean {
   return /[\\/]/.test(value) || /\.jsonl?$/i.test(value);
+}
+
+/** True when a persisted `.jsonl` for this session id (or path) exists on disk. */
+export function sessionJsonlExists(
+  sessionId: string | undefined,
+  options?: { homeDir?: string },
+): boolean {
+  const id = sessionId?.trim();
+  if (!id) return false;
+  if (isLikelyJsonlPath(id) && fs.existsSync(id)) return true;
+  const found = findSessionJsonlPath(id, options);
+  return Boolean(found && fs.existsSync(found));
 }
 
 export function tokensFromUsage(usage: Record<string, unknown> | undefined): number | undefined {

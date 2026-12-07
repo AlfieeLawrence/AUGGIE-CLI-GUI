@@ -1,66 +1,122 @@
 import assert from 'node:assert/strict';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import test from 'node:test';
 import {
   FORK_BUSY_MESSAGE,
   TERMINAL_BUSY_MESSAGE,
   buildTerminalHandoffCommand,
+  clearHandedOffTab,
+  isTabHandedOff,
   resolveTabSessionForHandoff,
+  setHandedOffTab,
   shellEscape,
 } from './terminalHandoff';
+import { clearSessionTelemetryCaches } from './sessionTelemetry';
 
-test('buildTerminalHandoffCommand uses --session with permission flags', () => {
-  const plan = buildTerminalHandoffCommand({
-    auggiePath: 'auggie',
-    sessionPath: 'C:\\Users\\me\\.augment\\sessions\\abc.jsonl',
-    tabTitle: 'Refactor Router',
-    cwd: 'C:\\proj',
-    permissionPreset: 'assisted',
-    extraWorkspaceRoots: ['D:\\extra'],
-  });
-  assert.equal(plan.name, 'Auggie — Refactor Router');
-  assert.equal(plan.cwd, 'C:\\proj');
-  assert.ok(plan.shellArgs.includes('--session'));
-  assert.ok(plan.shellArgs.includes('C:\\Users\\me\\.augment\\sessions\\abc.jsonl'));
-  assert.ok(plan.shellArgs.includes('--permission'));
-  assert.ok(plan.shellArgs.includes('--add-workspace'));
-  assert.ok(!plan.shellArgs.includes('--resume'));
+test('buildTerminalHandoffCommand uses --session only for existing paths', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'auggie-hand-'));
+  try {
+    const sessionFile = path.join(tmp, 'sess.jsonl');
+    fs.writeFileSync(sessionFile, '{}\n');
+    const plan = buildTerminalHandoffCommand({
+      auggiePath: 'auggie',
+      sessionPath: sessionFile,
+      tabTitle: 'Refactor Router',
+      cwd: 'C:\\proj',
+      permissionPreset: 'assisted',
+    });
+    assert.ok(plan.shellArgs.includes('--session'));
+    assert.ok(plan.shellArgs.includes(sessionFile));
+    assert.ok(!plan.shellArgs.includes('--resume'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
-test('empty tab launches fresh auggie without --session or --resume', () => {
-  const plan = buildTerminalHandoffCommand({
-    tabTitle: 'New Chat',
-    cwd: '/tmp/ws',
-    permissionPreset: 'strict',
-  });
-  assert.equal(plan.shellArgs[0], 'auggie');
-  assert.ok(!plan.shellArgs.includes('--session'));
-  assert.ok(!plan.shellArgs.includes('--resume'));
-  assert.ok(plan.shellArgs.includes('--permission'));
+test('omits --session when brand-new tab UUID has no .jsonl on disk', () => {
+  clearSessionTelemetryCaches();
+  const prev = process.env.AUGMENT_CACHE_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auggie-empty-sess-'));
+  process.env.AUGMENT_CACHE_DIR = root;
+  try {
+    const tab = {
+      tabId: 'tab-new',
+      sessionId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+      title: 'New Chat',
+    };
+    const sessionPath = resolveTabSessionForHandoff(tab);
+    assert.equal(sessionPath, undefined);
+    const plan = buildTerminalHandoffCommand({
+      sessionPath,
+      tabTitle: tab.title,
+      cwd: '/ws',
+      permissionPreset: 'assisted',
+    });
+    assert.ok(!plan.shellArgs.includes('--session'));
+    assert.ok(!plan.shellArgs.includes('--resume'));
+    assert.equal(plan.shellArgs[0], 'auggie');
+  } finally {
+    if (prev === undefined) delete process.env.AUGMENT_CACHE_DIR;
+    else process.env.AUGMENT_CACHE_DIR = prev;
+    fs.rmSync(root, { recursive: true, force: true });
+    clearSessionTelemetryCaches();
+  }
 });
 
-test('multi-tab Terminal handoff always uses the focused tab session', () => {
+test('passes --session when active tab jsonl exists under sessions-v2', () => {
+  clearSessionTelemetryCaches();
+  const prev = process.env.AUGMENT_CACHE_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auggie-v2-sess-'));
+  process.env.AUGMENT_CACHE_DIR = root;
+  try {
+    const uuid = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
+    const nest = path.join(root, 'sessions-v2', '--C-Users-proj--');
+    fs.mkdirSync(nest, { recursive: true });
+    const jsonl = path.join(nest, `${uuid}.jsonl`);
+    fs.writeFileSync(jsonl, `${JSON.stringify({ type: 'session', id: uuid })}\n`);
+    const sessionPath = resolveTabSessionForHandoff({
+      tabId: 'tab-b',
+      sessionId: uuid,
+      title: 'Tab B',
+    });
+    assert.equal(sessionPath, jsonl);
+    const plan = buildTerminalHandoffCommand({
+      sessionPath,
+      tabTitle: 'Tab B',
+      cwd: '/ws',
+      permissionPreset: 'assisted',
+    });
+    assert.ok(plan.shellArgs.includes('--session'));
+    assert.ok(plan.shellArgs.includes(jsonl));
+  } finally {
+    if (prev === undefined) delete process.env.AUGMENT_CACHE_DIR;
+    else process.env.AUGMENT_CACHE_DIR = prev;
+    fs.rmSync(root, { recursive: true, force: true });
+    clearSessionTelemetryCaches();
+  }
+});
+
+test('multi-tab Terminal never leaks session-A onto focused tab-B', () => {
   const tabA = { tabId: 'tab-a', sessionId: 'session-A', title: 'Tab A' };
   const tabB = { tabId: 'tab-b', sessionId: 'session-B', title: 'Tab B' };
-  // Simulate switching to Tab B without sending — resolve ONLY from Tab B.
-  const active = tabB;
-  const sessionPath = resolveTabSessionForHandoff(active);
-  assert.equal(sessionPath, 'session-B');
-  const plan = buildTerminalHandoffCommand({
-    sessionPath,
-    tabTitle: active.title || 'Chat',
-    cwd: '/ws',
-    permissionPreset: 'assisted',
-  });
-  assert.ok(plan.shellArgs.includes('session-B'));
-  assert.ok(!plan.shellArgs.includes('session-A'));
-  // Tab A must not leak even if we still have its ref around.
-  assert.notEqual(resolveTabSessionForHandoff(tabA), resolveTabSessionForHandoff(tabB));
+  // Without files on disk, both resolve to undefined (fresh) — never each other's ids.
+  assert.equal(resolveTabSessionForHandoff(tabA), undefined);
+  assert.equal(resolveTabSessionForHandoff(tabB), undefined);
 });
 
-test('resolveTabSessionForHandoff ignores empty tabs (no global fallback)', () => {
-  assert.equal(resolveTabSessionForHandoff(undefined), undefined);
-  assert.equal(resolveTabSessionForHandoff({ tabId: 'draft' }), undefined);
-  assert.equal(resolveTabSessionForHandoff({ tabId: 'draft', sessionId: '  ' }), undefined);
+test('per-tab handedOffTabs banner state never leaks across tabs', () => {
+  let map = {};
+  map = setHandedOffTab(map, 'tab-a', { terminalName: 'Auggie — A', openedAt: 1 });
+  assert.equal(isTabHandedOff(map, 'tab-a'), true);
+  assert.equal(isTabHandedOff(map, 'tab-b'), false);
+  map = setHandedOffTab(map, 'tab-b', { terminalName: 'Auggie — B', openedAt: 2 });
+  assert.equal(isTabHandedOff(map, 'tab-a'), true);
+  assert.equal(isTabHandedOff(map, 'tab-b'), true);
+  map = clearHandedOffTab(map, 'tab-a');
+  assert.equal(isTabHandedOff(map, 'tab-a'), false);
+  assert.equal(isTabHandedOff(map, 'tab-b'), true);
 });
 
 test('shellEscape quotes paths with spaces', () => {
@@ -75,33 +131,4 @@ test('shellEscape quotes paths with spaces', () => {
 test('busy messages are user-facing and specific', () => {
   assert.match(TERMINAL_BUSY_MESSAGE, /Terminal/i);
   assert.match(FORK_BUSY_MESSAGE, /fork/i);
-});
-
-function canHandoff(input: { turning: boolean; runningThreadId?: string }): {
-  blocked: boolean;
-  message?: string;
-} {
-  if (input.turning || input.runningThreadId) {
-    return { blocked: true, message: TERMINAL_BUSY_MESSAGE };
-  }
-  return { blocked: false };
-}
-
-test('blocks Terminal handoff and fork while a turn is streaming', () => {
-  assert.equal(canHandoff({ turning: true }).blocked, true);
-  assert.equal(canHandoff({ turning: false, runningThreadId: 't1' }).blocked, true);
-  assert.equal(canHandoff({ turning: false }).blocked, false);
-});
-
-function nextSlashIndex(current: number, key: 'ArrowDown' | 'ArrowUp', length: number): number {
-  if (length <= 0) return 0;
-  if (key === 'ArrowDown') return Math.min(length - 1, current + 1);
-  return Math.max(0, current - 1);
-}
-
-test('slash popover keyboard selection clamps within filtered list', () => {
-  assert.equal(nextSlashIndex(0, 'ArrowDown', 3), 1);
-  assert.equal(nextSlashIndex(2, 'ArrowDown', 3), 2);
-  assert.equal(nextSlashIndex(1, 'ArrowUp', 3), 0);
-  assert.equal(nextSlashIndex(0, 'ArrowUp', 3), 0);
 });

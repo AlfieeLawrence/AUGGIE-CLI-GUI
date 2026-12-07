@@ -141,6 +141,60 @@ test('findSessionJsonlPath matches nested filename or first-line session header'
   }
 });
 
+test('findSessionJsonlPath resolves sessions-v2/--workspace--/<uuid>.jsonl and Context %', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auggie-sessions-v2-'));
+  const prev = process.env.AUGMENT_CACHE_DIR;
+  process.env.AUGMENT_CACHE_DIR = root;
+  try {
+    clearSessionTelemetryCaches();
+    seedModelContextWindows([
+      { id: 'augment/claude-haiku-5-5', contextWindow: 1_000_000 },
+    ]);
+    const uuid = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
+    const nest = path.join(root, 'sessions-v2', '--C-Users-alfie-proj--');
+    fs.mkdirSync(nest, { recursive: true });
+    const jsonl = path.join(nest, `${uuid}.jsonl`);
+    fs.writeFileSync(
+      jsonl,
+      [
+        JSON.stringify({ type: 'session', id: uuid }),
+        JSON.stringify({
+          type: 'message',
+          message: {
+            role: 'assistant',
+            model: 'augment/claude-haiku-5-5',
+            usage: {
+              input: 5_800,
+              output: 3_000,
+              cacheRead: 8_300,
+              cacheWrite: 900,
+              cost: { total: 0.01 },
+            },
+          },
+        }),
+      ].join('\n'),
+    );
+
+    assert.equal(findSessionJsonlPath(uuid), jsonl);
+
+    const telem = await resolveSessionTelemetry({
+      sessionId: uuid,
+      modelId: 'claude-haiku-5-5',
+      fetchStats: async () => '$0.01',
+    });
+    assert.equal(telem.jsonlPathFound, jsonl);
+    assert.equal(telem.contextUsed, 18_000);
+    assert.equal(telem.contextSize, 1_000_000);
+    assert.equal(telem.contextPct, 1.8);
+    assert.equal(telem.cost, '$0.01');
+  } finally {
+    if (prev === undefined) delete process.env.AUGMENT_CACHE_DIR;
+    else process.env.AUGMENT_CACHE_DIR = prev;
+    fs.rmSync(root, { recursive: true, force: true });
+    clearSessionTelemetryCaches();
+  }
+});
+
 test('auggie session stats text + model windows + ACP precedence', async () => {
   seedModelContextWindows([{ id: 'claude-opus', contextWindow: 1_000_000 }]);
   assert.equal(formatTokenCount(18_400), '18.4k');

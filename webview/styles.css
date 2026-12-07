@@ -663,6 +663,7 @@ button, select, textarea, input {
 .transcript {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow: auto;
   padding: 12px 12px 16px;
   display: flex;
@@ -672,10 +673,11 @@ button, select, textarea, input {
 
 .msg {
   max-width: 100%;
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
   font-size: 13px;
   line-height: 1.5;
+  min-width: 0;
 }
 
 .msg.assistant {
@@ -711,6 +713,14 @@ button, select, textarea, input {
   white-space: pre-wrap;
   margin: 2px 0 var(--turn-gap);
   box-shadow: none;
+  overflow-wrap: break-word;
+  word-break: normal;
+  min-width: 0;
+}
+.msg.user .user-body {
+  overflow-wrap: break-word;
+  word-break: normal;
+  min-width: 0;
 }
 .msg.user .msg-actions {
   position: absolute;
@@ -1125,6 +1135,9 @@ button, select, textarea, input {
   position: relative;
   box-shadow: none;
   transition: border-color var(--ease-micro);
+  container-type: inline-size;
+  min-width: 0;
+  width: 100%;
 }
 .composer-card:focus-within {
   border-color: var(--focus-border);
@@ -1135,12 +1148,13 @@ button, select, textarea, input {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  min-height: 22px;
 }
+.attach-strip.hidden { display: none; }
 .attach-chips {
   display: inline-flex;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
 }
 .attach-chip {
   border: 1px dashed var(--border-subtle);
@@ -1176,10 +1190,12 @@ button, select, textarea, input {
 
 .composer-footer {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   padding-top: 2px;
+  min-width: 0;
+  width: 100%;
 }
 
 .flat-select,
@@ -1229,14 +1245,6 @@ button, select, textarea, input {
   padding-left: 0;
 }
 
-.model-effort {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  flex: 1 1 180px;
-  min-width: 0;
-}
 .model-effort-dot {
   color: var(--vscode-descriptionForeground, #888);
   font-size: 12px;
@@ -1247,7 +1255,7 @@ button, select, textarea, input {
   padding: 0 1px;
 }
 
-.composer-footer .spacer { flex: 1; }
+.composer-footer .spacer { flex: 1 1 auto; min-width: 4px; }
 
 .msg-model-badge {
   margin-top: 8px;
@@ -1373,14 +1381,42 @@ button, select, textarea, input {
   gap: 4px;
   flex: 1 1 auto;
   min-width: 0;
-  flex-wrap: wrap;
+  overflow: hidden;
+  flex-wrap: nowrap;
 }
 
 .composer-actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex: 0 0 auto;
+  flex-shrink: 0;
+}
+
+.model-effort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.model-effort .model-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Ultra-narrow sidebar: drop effort label so the toolbar never wraps. */
+@container (max-width: 310px) {
+  .effort-select { display: none !important; }
+}
+@media (max-width: 310px) {
+  .composer-card .effort-select { display: none !important; }
 }
 
 .toolbar-divider,

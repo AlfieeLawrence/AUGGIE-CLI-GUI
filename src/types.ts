@@ -440,10 +440,13 @@ export type HostToWebviewMessage =
       commands: SlashCommandView[];
     }
   | {
-      /** Subtle Terminal handoff banner above the composer. */
+      /** Subtle Terminal handoff banner — scoped to one tab only. */
       type: 'terminal:banner';
+      tabId?: string;
       message?: string;
       showRefresh?: boolean;
+      /** Full per-tab handoff map so the webview never leaks banners across tabs. */
+      handedOffTabIds?: string[];
     };
 
 export type ExtensionMessage = WebviewToHostMessage | HostToWebviewMessage;
