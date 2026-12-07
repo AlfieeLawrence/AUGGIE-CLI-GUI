@@ -28,6 +28,10 @@ export interface StepSummary {
   status: StepStatus;
   command?: string;
   path?: string;
+  /** Canonical tool id when known (MCP rule name, bash, …). */
+  toolName?: string;
+  /** Compact args / MCP target pill (never full stdout). */
+  argsPreview?: string;
   diffCounts?: StepDiffCounts;
   /** Present when this step is an ACP subagent (`agent` / Task) invocation. */
   subagent?: StepSubagentMeta;
@@ -57,6 +61,8 @@ export function sanitizeStepSummary(input: {
   label?: string;
   command?: string;
   path?: string;
+  toolName?: string;
+  argsPreview?: string;
   kind?: StepKind;
   diffCounts?: StepDiffCounts;
   additions?: number;
@@ -65,6 +71,8 @@ export function sanitizeStepSummary(input: {
 }): StepSummary {
   const command = clip(input.command, MAX_COMMAND_CHARS);
   const path = clip(input.path, MAX_PATH_CHARS);
+  const toolName = clip(input.toolName, 120);
+  const argsPreview = clip(input.argsPreview, 160);
   const kind =
     input.kind === 'agent'
       ? 'agent'
@@ -118,6 +126,8 @@ export function sanitizeStepSummary(input: {
     status: input.status,
     ...(command ? { command } : {}),
     ...(path ? { path } : {}),
+    ...(toolName ? { toolName } : {}),
+    ...(argsPreview ? { argsPreview } : {}),
     ...(diffCounts && Object.keys(diffCounts).length ? { diffCounts } : {}),
     ...(subagent ? { subagent } : {}),
   };

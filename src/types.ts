@@ -226,8 +226,24 @@ export interface PendingApproval {
   /** Raw tool title (may include synthetic approval echo — display helper strips it). */
   title?: string;
   argsPreview?: string;
-  /** False for generic execute-tool meta — only Allow once / Deny. */
+  /**
+   * True for bash/file tools with native broad allows.
+   * False for generic execute-tool unless `mcpAllowActions` is set.
+   */
   allowBroad: boolean;
+  /**
+   * MCP / execute-tool: show Allow similar (session) + Always allow even when
+   * ACP only emitted allow_once Yes/No options.
+   */
+  mcpAllowActions?: boolean;
+  /** Resolved MCP server id when known. */
+  mcpServer?: string;
+  /** Resolved MCP tool name (e.g. browser_navigate). */
+  mcpTool?: string;
+  /** Canonical toolPermissions rule name for Always allow. */
+  mcpRuleName?: string;
+  /** Session allowlist pattern (`playwright:*` / `execute-tool:…`). */
+  mcpSessionKey?: string;
   /** Host-computed plain-English headline (display-only). */
   headline?: string;
   /** Host-computed monospace body: raw command or JSON args (display-only). */
@@ -252,6 +268,8 @@ export type WebviewToHostMessage =
       callId: string;
       decision: ToolDecision;
       toolName?: string;
+      mcpSessionKey?: string;
+      mcpRuleName?: string;
     }
   | {
       type: 'session:action';

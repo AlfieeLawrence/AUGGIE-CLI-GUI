@@ -1439,32 +1439,41 @@ function renderApprovalCard(approval: PendingApproval): HTMLElement {
     approval.label ||
     approval.toolName ||
     'Tool request';
-  const body =
+  // Never show raw options JSON — prefer structured body / command / path.
+  const rawBody =
     approval.body ||
     approval.command ||
     approval.argsPreview ||
     approval.path ||
     approval.detail ||
     '';
+  const body = /options\s*:\s*\[/.test(rawBody) ? '' : rawBody;
   const title = el('div', 'approval-title', headline);
   const detail = el('pre', 'approval-detail', body);
   const actions = el('div', 'approval-actions');
-  const decisions: Array<{ label: string; decision: ToolDecision; muted?: boolean }> =
-    approval.allowBroad
+  const decisions: Array<{ label: string; decision: ToolDecision; muted?: boolean; primary?: boolean }> =
+    approval.mcpAllowActions
       ? [
-          { label: 'Allow once', decision: 'allow' },
-          { label: 'Allow for session', decision: 'allow_session' },
-          { label: 'Allow for workspace', decision: 'allow_workspace' },
+          { label: 'Allow once', decision: 'allow', primary: true },
+          { label: 'Allow similar (session)', decision: 'allow_session' },
+          { label: 'Always allow', decision: 'allow_always' },
           { label: 'Deny', decision: 'deny', muted: true },
         ]
-      : [
-          { label: 'Allow once', decision: 'allow' },
-          { label: 'Deny', decision: 'deny', muted: true },
-        ];
+      : approval.allowBroad
+        ? [
+            { label: 'Allow once', decision: 'allow', primary: true },
+            { label: 'Allow for session', decision: 'allow_session' },
+            { label: 'Allow for workspace', decision: 'allow_workspace' },
+            { label: 'Deny', decision: 'deny', muted: true },
+          ]
+        : [
+            { label: 'Allow once', decision: 'allow', primary: true },
+            { label: 'Deny', decision: 'deny', muted: true },
+          ];
   for (const item of decisions) {
     const btn = el(
       'button',
-      item.muted ? 'text-btn muted' : 'text-btn',
+      item.primary ? 'primary-btn' : item.muted ? 'text-btn muted' : 'text-btn',
       item.label,
     ) as HTMLButtonElement;
     btn.type = 'button';
@@ -1478,6 +1487,8 @@ function renderApprovalCard(approval: PendingApproval): HTMLElement {
         callId: approval.callId,
         decision: item.decision,
         ...(approval.toolName ? { toolName: approval.toolName } : {}),
+        ...(approval.mcpSessionKey ? { mcpSessionKey: approval.mcpSessionKey } : {}),
+        ...(approval.mcpRuleName ? { mcpRuleName: approval.mcpRuleName } : {}),
       });
       if (approval.command) {
         post({ type: 'terminal:focus', callId: approval.callId });

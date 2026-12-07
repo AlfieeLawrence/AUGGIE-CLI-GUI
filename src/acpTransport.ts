@@ -25,6 +25,13 @@ import {
 import { isSessionFilePath, isSessionUuid, sessionFileHasContent } from './sessionFiles';
 import { formatToolArgsPreview, isExecuteToolMeta, redactSecrets } from './mcpGuardrails';
 import {
+  extractMcpToolIdentity,
+  formatMcpStepPill,
+  formatMcpStepPrimary,
+  matchesMcpSessionAllow,
+} from './mcpToolFormatter';
+import {
+  listHomeToolPermissions,
   listLocalToolPermissions,
 } from './augmentSettings';
 import {
@@ -975,16 +982,20 @@ export class AcpTransport {
     const allow =
       decision === 'allow' ||
       decision === 'allow_session' ||
-      decision === 'allow_workspace';
+      decision === 'allow_workspace' ||
+      decision === 'allow_always';
     if (allow && pending.toolName) {
-      if (decision === 'allow_session' || decision === 'allow_workspace') {
+      if (
+        decision === 'allow_session' ||
+        decision === 'allow_workspace' ||
+        decision === 'allow_always'
+      ) {
         this.sessionAllowedTools.add(pending.toolName);
       }
     }
+    // ACP execute-tool only emits allow_once — always respond with allowOnceId for Yes.
     const optionId = allow
-      ? decision === 'allow_session' || decision === 'allow_workspace'
-        ? pending.allowAlwaysId ?? pending.allowId
-        : pending.allowId
+      ? pending.allowId ?? pending.allowAlwaysId
       : pending.denyId;
     pending.resolve(optionId ?? null);
     const detail = pending.command || pending.path || pending.label || 'Tool';
@@ -1220,19 +1231,29 @@ export class AcpTransport {
     const workspaceAllowed = this.options?.workspaceRoot
       ? workspaceAllowedToolSet(listLocalToolPermissions(this.options.workspaceRoot))
       : undefined;
+    const homeAllowed = workspaceAllowedToolSet(listHomeToolPermissions());
+    const mcpIdentity = extractMcpToolIdentity(merged.rawInput, {
+      toolName,
+      title,
+      kind,
+    });
 
     // Path-gated Assisted policy — evaluate AFTER merge so kind/path/toolName are real.
     const auto = allow
       ? shouldAutoAllowPermission({
           preset,
           kind,
-          toolName,
+          toolName: mcpIdentity?.ruleName || toolName,
           title,
           filePath,
           workspaceRoot: this.options?.workspaceRoot,
           sessionAllowed: this.sessionAllowedTools,
           workspaceAllowed,
+          homeAllowed,
           attachedReadAllowlist: this.attachedReadAllowlist,
+          mcpSessionMatch: mcpIdentity
+            ? (set) => matchesMcpSessionAllow(set, mcpIdentity)
+            : undefined,
         })
       : undefined;
 
@@ -1258,16 +1279,20 @@ export class AcpTransport {
       this.terminals?.ensureTask({ callId, command, status: 'pending_approval' });
     }
 
+    const stepLabel = mcpIdentity
+      ? `MCP · ${formatMcpStepPrimary(mcpIdentity)}`
+      : display.headline;
+    const stepPill = mcpIdentity ? formatMcpStepPill(mcpIdentity) : undefined;
     // Step feed shows the real command as running — approval buttons live in pendingApprovals UI.
     this.handlers?.onStep({
       callId,
       status: 'running',
-      label: display.headline,
+      label: stepLabel,
       command: command || undefined,
       path: filePath,
       kind: command ? 'command' : stepKind === 'read' ? 'other' : stepKind,
-      toolName: toolName || undefined,
-      argsPreview,
+      toolName: mcpIdentity?.ruleName || toolName || undefined,
+      argsPreview: stepPill || argsPreview,
     });
 
     const approval = this.toPendingApproval(built);
@@ -1380,6 +1405,7 @@ export class AcpTransport {
     argsPreview?: string;
     display: ReturnType<typeof formatApprovalDisplay>;
     stepKind: StepKind;
+    mcp?: ReturnType<typeof extractMcpToolIdentity>;
   } {
     const title = String(merged.title ?? merged.name ?? 'Tool request');
     const parsedFromTitle = parseToolNameFromApprovalTitle(title);
@@ -1405,7 +1431,14 @@ export class AcpTransport {
       command: command || undefined,
     });
     const callId = merged.toolCallId || `perm-${Date.now()}`;
-    const argsPreview = formatToolArgsPreview(merged.rawInput);
+    const mcp = extractMcpToolIdentity(merged.rawInput, {
+      toolName,
+      title,
+      kind,
+    });
+    const argsPreview = mcp
+      ? undefined
+      : formatToolArgsPreview(merged.rawInput);
     const display = formatApprovalDisplay({
       kind: kind || toolName,
       toolName,
@@ -1418,6 +1451,7 @@ export class AcpTransport {
       locations: merged.locations,
       content: merged.content,
       meta: merged._meta,
+      rawInput: merged.rawInput,
       options: extras?.options,
     });
     const stepKind = classifyStepKind({
@@ -1434,16 +1468,21 @@ export class AcpTransport {
       toolName,
       command: command || undefined,
       filePath,
-      argsPreview,
+      argsPreview: mcp
+        ? [formatMcpStepPrimary(mcp), formatMcpStepPill(mcp)].filter(Boolean).join(' · ')
+        : argsPreview,
       display,
       stepKind,
+      mcp,
     };
   }
 
   private toPendingApproval(
     built: ReturnType<AcpTransport['buildApprovalFromMerged']>,
   ): PendingApproval {
-    const { callId, kind, title, toolName, command, filePath, argsPreview, display } = built;
+    const { callId, kind, title, toolName, command, filePath, argsPreview, display, mcp } =
+      built;
+    const executeMeta = isExecuteToolMeta(toolName, kind, title);
     return {
       requestId: callId,
       callId,
@@ -1453,13 +1492,18 @@ export class AcpTransport {
       detail: display.body,
       command,
       path: filePath,
-      toolName: toolName || undefined,
+      toolName: mcp?.ruleName || toolName || undefined,
       kind: kind || undefined,
       title,
       argsPreview,
       headline: display.headline,
       body: display.body,
-      allowBroad: !isExecuteToolMeta(toolName, kind, title),
+      allowBroad: !executeMeta,
+      mcpAllowActions: Boolean(mcp) || executeMeta,
+      mcpServer: mcp?.server,
+      mcpTool: mcp?.tool,
+      mcpRuleName: mcp?.ruleName,
+      mcpSessionKey: mcp?.sessionKey,
     };
   }
 

@@ -144,6 +144,27 @@ export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[]
       continue;
     }
 
+    // MCP / execute-tool — Copilot-style "MCP · server / tool" + target pill.
+    const mcpLabel = String(step.label || '');
+    if (/^MCP\b/i.test(mcpLabel) || /execute[-_ ]?tool/i.test(step.toolName || '')) {
+      const primary =
+        mcpLabel.replace(/^MCP\s*[·•|\-–—]?\s*/i, '').trim() || step.toolName || 'tool';
+      const pill = String(step.argsPreview || '')
+        .split(/\s*[·•|]\s*/)
+        .pop()
+        ?.trim();
+      rows.push({
+        kind: 'other',
+        verb: 'MCP',
+        primary,
+        pill: pill && pill !== primary ? shortCommand(pill) : undefined,
+        callIds: [step.callId],
+        status: step.status,
+      });
+      i += 1;
+      continue;
+    }
+
     // Thinking / other — treat running other without path/command as Evaluating.
     if (step.status === 'running' && !step.path && !step.command) {
       rows.push({
@@ -158,6 +179,7 @@ export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[]
         kind: 'other',
         verb: 'Tool',
         primary: step.label || step.path || 'tool',
+        pill: step.argsPreview ? shortCommand(step.argsPreview) : undefined,
         callIds: [step.callId],
         status: step.status,
       });

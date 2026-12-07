@@ -1,6 +1,11 @@
 import * as path from 'path';
 import { redactSecrets } from './mcpGuardrails';
 import { isBashOrShellTool, isMcpTool } from './permissions';
+import {
+  extractMcpToolIdentity,
+  formatMcpApprovalBody,
+  formatMcpApprovalHeadline,
+} from './mcpToolFormatter';
 
 export interface ApprovalDisplayInput {
   kind?: string;
@@ -18,7 +23,9 @@ export interface ApprovalDisplayInput {
   content?: unknown;
   /** ACP _meta bag from merged toolCall. */
   meta?: unknown;
-  /** Permission options (for diagnostic fallback only). */
+  /** ACP rawInput — preferred source for MCP tool/server/args. */
+  rawInput?: unknown;
+  /** Permission options (never rendered in the card body). */
   options?: unknown;
 }
 
@@ -429,16 +436,7 @@ export function formatFallbackApprovalBody(input: ApprovalDisplayInput): string 
       // ignore
     }
   }
-  if (input.options != null) {
-    try {
-      const optText = JSON.stringify(redactSecrets(input.options));
-      if (optText && optText !== '[]' && optText !== '{}') {
-        parts.push(`options: ${optText.length > 200 ? `${optText.slice(0, 199)}…` : optText}`);
-      }
-    } catch {
-      // ignore
-    }
-  }
+  // Never dump raw ACP option JSON into the Approval card body.
   const detail = stripApprovalEcho(input.detail);
   if (!parts.length && detail) {
     parts.push(detail);
@@ -523,9 +521,27 @@ export function formatApprovalDisplay(input: ApprovalDisplayInput): ApprovalDisp
   }
 
   if (isMcpTool(kind, toolName, title || rawTitle) || /execute[-_ ]?tool/i.test(toolName)) {
+    const mcp = extractMcpToolIdentity(input.rawInput, {
+      toolName,
+      title: title || rawTitle,
+      kind,
+    });
+    if (mcp) {
+      const structured = formatMcpApprovalBody(mcp);
+      const body =
+        (mcp.params.length ? structured : '') ||
+        pickBody(input) ||
+        titleDetail ||
+        structured ||
+        formatFallbackApprovalBody({ ...input, toolName, kind });
+      return {
+        headline: formatMcpApprovalHeadline(mcp),
+        body,
+      };
+    }
     const { tool, server } = parseMcpToolId(toolName || title);
     const headline = server
-      ? `Run MCP tool: ${tool} (${server})`
+      ? `Run MCP tool: ${server} · ${tool}`
       : `Run MCP tool: ${tool}`;
     const body =
       pickBody(input) ||

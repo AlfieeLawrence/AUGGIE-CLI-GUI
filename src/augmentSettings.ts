@@ -419,6 +419,29 @@ export function allowToolInWorkspaceLocal(
   return localPath;
 }
 
+/**
+ * Append/replace an allow rule in `~/.augment/settings.json` without clobbering
+ * unrelated keys (`mcpServers`, `indexingAllowDirs`, …).
+ */
+export function allowToolInHomeSettings(toolName: string): string {
+  const homePath = HOME_SETTINGS();
+  const existing = readJsoncFile(homePath) ?? {};
+  const rules = normalizeToolPermissions(existing.toolPermissions).filter(
+    (r) => r.toolName !== toolName,
+  );
+  rules.push({
+    toolName,
+    permission: { type: 'allow' },
+  });
+  writeJsoncMerged(homePath, { toolPermissions: rules });
+  return homePath;
+}
+
+/** Allowed tool names from home settings.json (type: allow only). */
+export function listHomeToolPermissions(): ToolPermissionRule[] {
+  return normalizeToolPermissions(readJsoncFile(HOME_SETTINGS())?.toolPermissions);
+}
+
 /** Remove a toolPermissions entry from settings.local.json only. */
 export function removeLocalToolPermission(
   workspaceRoot: string,

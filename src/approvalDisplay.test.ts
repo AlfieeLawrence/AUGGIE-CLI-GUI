@@ -95,11 +95,15 @@ test('file ops highlight .augment and outside-workspace paths', () => {
 test('MCP tools show tool (server) with JSON body', () => {
   const display = formatApprovalDisplay({
     kind: 'execute',
-    toolName: 'query_postgres',
-    argsPreview: '{\n  "sql": "select 1"\n}',
+    toolName: 'execute-tool',
+    rawInput: {
+      tool_name: 'query',
+      server: 'postgres',
+      arguments: { sql: 'select 1' },
+    },
   });
-  assert.equal(display.headline, 'Run MCP tool: query (postgres)');
-  assert.match(display.body, /select 1/);
+  assert.equal(display.headline, 'Run MCP tool: postgres · query');
+  assert.match(display.body, /sql: select 1/);
   assert.deepEqual(parseMcpToolId('list_tables_sqlite'), {
     tool: 'list_tables',
     server: 'sqlite',

@@ -7,6 +7,7 @@ import { acpLog } from './acpLog';
 import { toReviewKey } from './pathCanonical';
 import { AcpTransport, isVirtualAutoModel } from './acpTransport';
 import {
+  allowToolInHomeSettings,
   allowToolInWorkspaceLocal,
   listLocalToolPermissions,
   loadAugmentSettings,
@@ -936,10 +937,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Approvals belong to the thread owning the ACP turn, not the visible tab.
     const threadId =
       this.runningThreadId || this.activeThreadId || approval.threadId || 'unknown';
-    const display = formatApprovalDisplay({
-      ...approval,
-      workspaceRoot: this.workspaceRoot(),
-    });
+    // Prefer host-built MCP/file headlines; only reformat when missing.
+    const display =
+      approval.headline && approval.body
+        ? { headline: approval.headline, body: approval.body }
+        : formatApprovalDisplay({
+            ...approval,
+            workspaceRoot: this.workspaceRoot(),
+          });
     const stamped: PendingApproval = {
       ...approval,
       threadId,
@@ -1190,7 +1195,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.postTurnState('idle');
           break;
         case 'tool:approve':
-          await this.handleToolApprove(msg.callId, msg.decision, msg.toolName);
+          await this.handleToolApprove(msg.callId, msg.decision, msg.toolName, {
+            mcpSessionKey: msg.mcpSessionKey,
+            mcpRuleName: msg.mcpRuleName,
+          });
           break;
         case 'session:action':
           await this.handleSession(msg.op, msg.sessionId);
@@ -1768,19 +1776,58 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     callId: string,
     decision: ToolDecision,
     toolName?: string,
+    extras?: { mcpSessionKey?: string; mcpRuleName?: string },
   ): Promise<void> {
-    const name = (toolName || '').trim();
-    // Never broaden allow for the generic execute-tool meta-tool.
+    const pending = this.approvalsByThread.findByCallId(callId);
+    const name = (
+      extras?.mcpRuleName ||
+      pending?.mcpRuleName ||
+      toolName ||
+      pending?.toolName ||
+      ''
+    ).trim();
+    const sessionKey = (
+      extras?.mcpSessionKey ||
+      pending?.mcpSessionKey ||
+      ''
+    ).trim();
+
+    // Generic execute-tool meta alone must never be the allowlist key — use MCP identity.
     if (
-      (decision === 'allow_session' || decision === 'allow_workspace') &&
-      isExecuteToolMeta(name)
+      (decision === 'allow_session' ||
+        decision === 'allow_workspace' ||
+        decision === 'allow_always') &&
+      isExecuteToolMeta(name) &&
+      !sessionKey
     ) {
       this.transport.resolvePermission(callId, 'allow');
       return;
     }
+
+    if (decision === 'allow_always') {
+      const rule = name;
+      if (rule && !isExecuteToolMeta(rule)) {
+        try {
+          allowToolInHomeSettings(rule);
+          this.transport.allowToolForSession(rule);
+          if (sessionKey) this.transport.allowToolForSession(sessionKey);
+          this.post({ type: 'settings:state', settings: this.buildSettingsView() });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.post({
+            type: 'error:banner',
+            message: `Failed to write Always allow rule: ${message}`,
+            recoverable: true,
+          });
+        }
+      }
+      this.transport.resolvePermission(callId, 'allow_always');
+      return;
+    }
+
     if (decision === 'allow_workspace') {
       const root = this.workspaceRoot();
-      if (root && name) {
+      if (root && name && !isExecuteToolMeta(name)) {
         try {
           allowToolInWorkspaceLocal(root, name);
           await this.warnIfLocalSettingsNotGitignored(root);
@@ -1794,8 +1841,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
       }
     }
-    // Bind session/workspace MCP allows to the exact `{tool}_{server}` name only.
-    if ((decision === 'allow_session' || decision === 'allow_workspace') && name) {
+
+    // Session similar: store pattern (`playwright:*`) + concrete rule name.
+    if (decision === 'allow_session') {
+      if (sessionKey) this.transport.allowToolForSession(sessionKey);
+      if (name && !isExecuteToolMeta(name)) this.transport.allowToolForSession(name);
+    } else if (decision === 'allow_workspace' && name && !isExecuteToolMeta(name)) {
       this.transport.allowToolForSession(name);
     }
     this.transport.resolvePermission(callId, decision);

@@ -3,7 +3,12 @@ import { isExactAttachedPath } from './fileMentions';
 
 export type PermissionPreset = 'assisted' | 'strict' | 'autopilot';
 
-export type ToolDecision = 'allow' | 'allow_session' | 'allow_workspace' | 'deny';
+export type ToolDecision =
+  | 'allow'
+  | 'allow_session'
+  | 'allow_workspace'
+  | 'allow_always'
+  | 'deny';
 
 /** Native file-ops Assisted may auto-approve (path-gated). */
 const ASSISTED_FILE_KINDS = new Set(['read', 'edit', 'write', 'grep', 'find', 'ls']);
@@ -196,20 +201,33 @@ export function shouldAutoAllowPermission(input: {
   sessionAllowed: ReadonlySet<string>;
   /** Canonical names allowed in `.augment/settings.local.json` for this workspace. */
   workspaceAllowed?: ReadonlySet<string>;
+  /** Home `~/.augment/settings.json` allow rules (Always allow). */
+  homeAllowed?: ReadonlySet<string>;
   /**
    * Absolute paths the user explicitly attached via `@` / paperclip for this turn.
    * Assisted may auto-allow **read** on these exact paths even when outside the workspace.
    * edit/write and any other external path still prompt.
    */
   attachedReadAllowlist?: ReadonlyArray<string> | ReadonlySet<string>;
+  /** Optional MCP identity for session pattern matching (`playwright:*`). */
+  mcpSessionMatch?: (allowed: ReadonlySet<string>) => boolean;
 }): 'allow_once' | undefined {
   const toolKey = input.toolName.trim();
   if (toolKey && input.sessionAllowed.has(toolKey)) {
     return 'allow_once';
   }
+  if (input.mcpSessionMatch?.(input.sessionAllowed)) {
+    return 'allow_once';
+  }
   // Workspace Allow must win over CLI `--permission *:ask-user` re-prompts.
   // Native hard deny still blocks upstream before ACP asks.
   if (toolKey && input.workspaceAllowed?.has(toolKey)) {
+    return 'allow_once';
+  }
+  if (toolKey && input.homeAllowed?.has(toolKey)) {
+    return 'allow_once';
+  }
+  if (input.mcpSessionMatch?.(input.homeAllowed ?? new Set())) {
     return 'allow_once';
   }
   if (input.preset === 'autopilot') {

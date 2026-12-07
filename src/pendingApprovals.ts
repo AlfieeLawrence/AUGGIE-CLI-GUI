@@ -84,6 +84,17 @@ export class ThreadApprovalsRegistry {
     return map ? [...map.values()] : [];
   }
 
+  findByCallId(callId: string): PendingApproval | undefined {
+    const id = callId.trim();
+    if (!id) return undefined;
+    for (const map of this.byThread.values()) {
+      for (const approval of map.values()) {
+        if (approval.callId === id || approval.requestId === id) return approval;
+      }
+    }
+    return undefined;
+  }
+
   threadIdsWithPending(): string[] {
     return [...this.byThread.entries()]
       .filter(([, map]) => map.size > 0)

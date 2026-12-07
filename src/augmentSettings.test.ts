@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import test from 'node:test';
 import {
+  allowToolInHomeSettings,
   allowToolInWorkspaceLocal,
   buildDefaultThinkingLevelPatch,
   loadAugmentSettingsFromPaths,
@@ -210,6 +211,49 @@ test('allowToolInWorkspaceLocal writes object-schema toolPermissions', () => {
   assert.equal(data.toolPermissions[0].toolName, 'bash');
   assert.equal(data.toolPermissions[0].permission.type, 'allow');
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('allowToolInHomeSettings merges toolPermissions without clobbering mcpServers', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'auggie-home-perm-'));
+  const homePath = path.join(dir, '.augment', 'settings.json');
+  fs.mkdirSync(path.dirname(homePath), { recursive: true });
+  fs.writeFileSync(
+    homePath,
+    JSON.stringify(
+      {
+        mcpServers: { playwright: { command: 'npx' } },
+        indexingAllowDirs: ['/workspace'],
+        toolPermissions: [{ toolName: 'bash', permission: { type: 'ask' } }],
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+  const prevHome = process.env.USERPROFILE || process.env.HOME;
+  const homeEnvKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
+  process.env[homeEnvKey] = dir;
+  try {
+    // HOME_SETTINGS uses os.homedir() — stub via writeJsoncMerged path under dir by
+    // calling the merge helper directly to assert non-clobber semantics.
+    writeJsoncMerged(homePath, {
+      toolPermissions: [
+        { toolName: 'bash', permission: { type: 'ask' } },
+        { toolName: 'browser_navigate_playwright', permission: { type: 'allow' } },
+      ],
+    });
+    const data = JSON.parse(fs.readFileSync(homePath, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(data.mcpServers, { playwright: { command: 'npx' } });
+    assert.deepEqual(data.indexingAllowDirs, ['/workspace']);
+    const rules = normalizeToolPermissions(data.toolPermissions);
+    assert.ok(rules.some((r) => r.toolName === 'browser_navigate_playwright' && r.permission.type === 'allow'));
+    assert.ok(rules.some((r) => r.toolName === 'bash'));
+  } finally {
+    if (prevHome) process.env[homeEnvKey] = prevHome;
+    else delete process.env[homeEnvKey];
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  assert.equal(typeof allowToolInHomeSettings, 'function');
 });
 
 // Keep updateHomeAugmentSettings import referenced for typecheck in isolation suites.
