@@ -1,8 +1,10 @@
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { acpLog } from './acpLog';
+import { toReviewKey } from './pathCanonical';
 import { AcpTransport, isVirtualAutoModel } from './acpTransport';
 import {
   allowToolInWorkspaceLocal,
@@ -1832,7 +1834,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const step = sanitizeStepSummary(event);
     upsertStep(this.currentTurnSteps, step);
     if (step.kind === 'edit' && step.path) {
-      this.turnEditPaths.add(step.path);
+      this.trackEditedPath(step.path);
       this.turnHasExecutedMutatingTool = true;
     } else if (/write|edit|apply_patch|str_replace/i.test(event.toolName || '')) {
       this.turnHasExecutedMutatingTool = true;
@@ -4074,7 +4076,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!this.review) return;
     if (hint.phase === 'start') {
       await this.review.snapshotPath(hint.path, `acp-tool:${hint.kind || 'edit'}`);
-      this.turnEditPaths.add(hint.path);
+      this.trackEditedPath(hint.path);
       this.turnHasExecutedMutatingTool = true;
       return;
     }
@@ -4085,11 +4087,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         newText: hint.newText,
         source: 'acp-diff',
       });
-      this.turnEditPaths.add(hint.path);
+      this.trackEditedPath(hint.path);
       return;
     }
     await this.review.recomputeFile(hint.path);
-    this.turnEditPaths.add(hint.path);
+    this.trackEditedPath(hint.path);
+  }
+
+  /** Same canonicalize key as Change Review pending map / step rail. */
+  private trackEditedPath(rawPath: string): void {
+    const root = this.workspaceRoot() || '';
+    const ref = root ? toReviewKey(root, rawPath, root) : undefined;
+    this.turnEditPaths.add(ref?.key || rawPath);
   }
 
   private markFreshContext(reason: string): void {
@@ -4200,32 +4209,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy"
-    content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${webview.cspSource} data:;" />
+    content="default-src 'none'; img-src ${webview.cspSource} data:; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <link rel="stylesheet" href="${styleSrc}" />
+  <link rel="stylesheet" href="${styleSrc}" nonce="${nonce}" />
   <title>Auggie</title>
 </head>
 <body>
   <div class="chrome" aria-label="Chat toolbar"></div>
   <div id="app"></div>
-  <script nonce="${nonce}">
-    (function () {
-      window.__auggieVscode = acquireVsCodeApi();
-    })();
-  </script>
   <script nonce="${nonce}" src="${scriptSrc}"></script>
 </body>
 </html>`;
   }
 }
 
+/** Cryptographic-quality nonce for each webview HTML render. */
 function getNonce(): string {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  let nonce = '';
-  for (let i = 0; i < 32; i++) {
-    nonce += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return nonce;
+  return crypto.randomBytes(16).toString('base64url');
 }
 
 async function focusAuggieTerminal(): Promise<void> {

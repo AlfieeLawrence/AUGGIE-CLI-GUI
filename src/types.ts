@@ -152,6 +152,10 @@ export interface ThreadSummary {
   messages: ThreadMessageView[];
   /** In-memory blank tab — omitted from History until the first prompt. */
   isDraft?: boolean;
+  /** Optional workspace root for History filter matching. */
+  workspacePath?: string;
+  /** Last known context % for History metadata (`52 messages · 6.6% ctx`). */
+  lastContextPct?: number;
 }
 
 export interface ToolPermissionView {

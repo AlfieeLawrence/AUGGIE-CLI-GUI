@@ -23,7 +23,15 @@ import {
   formatChatFontSizeCss,
   nudgeChatFontSize,
 } from '../src/chatFontSize';
-import { enhanceCodeBlockHtml, normalizeFenceMarkdown } from '../src/markdownRender';
+import {
+  enhanceCodeBlockHtml,
+  normalizeFenceMarkdown,
+  sanitizeRenderedHtml,
+} from '../src/markdownRender';
+import {
+  filterHistoryThreads,
+  formatHistoryMeta,
+} from '../src/historyUi';
 import { PendingApprovalsStore, shouldKeepStepsExpanded } from '../src/pendingApprovals';
 import {
   aggregateReviewDiffTotals,
@@ -75,8 +83,8 @@ declare function acquireVsCodeApi(): {
 
 type VsCodeApi = ReturnType<typeof acquireVsCodeApi>;
 
-const vscode: VsCodeApi =
-  (window as unknown as { __auggieVscode?: VsCodeApi }).__auggieVscode ?? acquireVsCodeApi();
+/** Private closure only — never attach acquireVsCodeApi() to `window`. */
+const vscode: VsCodeApi = acquireVsCodeApi();
 
 try {
   marked.setOptions({ gfm: true, breaks: true });
@@ -103,6 +111,8 @@ const AUTO_PROFILE_OPTIONS = [
 const modelExclusionUi = createModelExclusionUiState();
 /** Last non-empty catalog — Settings model list never goes blank while ACP loads. */
 let lastKnownModels: CatalogModelInfo[] = [];
+/** Session History filter query — survives panel re-renders. */
+let historyFilterQuery = '';
 
 function liveModels(): CatalogModelInfo[] {
   if (state.models.length) {
@@ -876,7 +886,7 @@ function renderMarkdownHtml(text: string): string {
   try {
     const normalized = normalizeFenceMarkdown(text);
     const html = marked.parse(normalized, { async: false }) as string;
-    return enhanceCodeBlockHtml(html);
+    return sanitizeRenderedHtml(enhanceCodeBlockHtml(html));
   } catch {
     return '';
   }
@@ -1102,9 +1112,15 @@ function finalizeStreamBadge(): void {
   });
 }
 
+let streamRaf: number | undefined;
+let streamPlainPending = false;
+let streamMdPending = false;
+
+/** Patch only the active streaming bubble — never rebuild the whole transcript. */
 function paintStream(plain: boolean): void {
   const node = ensureAssistant();
   const md = node.querySelector('.md') as HTMLDivElement;
+  if (!md) return;
   if (plain) md.textContent = state.streamPlain;
   else {
     const html = renderMarkdownHtml(state.streamPlain);
@@ -1115,13 +1131,41 @@ function paintStream(plain: boolean): void {
       md.textContent = state.streamPlain;
     }
   }
-  transcript.scrollTop = transcript.scrollHeight;
+  const nearBottom =
+    transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 80;
+  if (nearBottom) transcript.scrollTop = transcript.scrollHeight;
+}
+
+function flushStreamPaint(): void {
+  streamRaf = undefined;
+  if (streamPlainPending) {
+    streamPlainPending = false;
+    paintStream(true);
+  }
+  if (streamMdPending) {
+    streamMdPending = false;
+    paintStream(false);
+  }
+}
+
+function scheduleStreamPlain(): void {
+  streamPlainPending = true;
+  if (streamRaf == null) {
+    streamRaf = window.requestAnimationFrame(flushStreamPaint);
+  }
 }
 
 function scheduleMarkdown(): void {
+  streamMdPending = true;
   if (mdTimer != null) return;
   mdTimer = window.setTimeout(() => {
     mdTimer = undefined;
+    if (streamRaf != null) {
+      cancelAnimationFrame(streamRaf);
+      streamRaf = undefined;
+    }
+    streamPlainPending = false;
+    streamMdPending = false;
     paintStream(false);
   }, 120);
 }
@@ -1599,6 +1643,9 @@ function renderSubagentDrawer(): void {
   top.append(back, badge, statusPill, duration);
 
   const body = el('div', 'subagent-body');
+  if (run.permissionHint) {
+    body.appendChild(el('div', 'subagent-permission-hint', run.permissionHint));
+  }
 
   const task = el('div', 'subagent-task-card');
   task.appendChild(el('div', 'subagent-section-title', 'Task'));
@@ -1657,9 +1704,41 @@ function renderSubagentDrawer(): void {
 }
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && state.inspectingSubagentId) {
+  if (e.key !== 'Escape') return;
+  // Priority: Subagent → slash/@ menus → Settings → History → MCP → ctx
+  if (state.inspectingSubagentId) {
     e.preventDefault();
     closeSubagentDrawer();
+    return;
+  }
+  if (state.slashOpen) {
+    e.preventDefault();
+    state.slashOpen = false;
+    renderSlashMenu();
+    return;
+  }
+  if (state.ctxOpen) {
+    e.preventDefault();
+    state.ctxOpen = false;
+    renderCtxPopover();
+    return;
+  }
+  if (state.settingsOpen) {
+    e.preventDefault();
+    state.settingsOpen = false;
+    renderPanels();
+    return;
+  }
+  if (state.historyOpen) {
+    e.preventDefault();
+    state.historyOpen = false;
+    renderPanels();
+    return;
+  }
+  if (state.mcpOpen) {
+    e.preventDefault();
+    state.mcpOpen = false;
+    renderPanels();
   }
 });
 
@@ -2723,70 +2802,107 @@ function renderPanels(): void {
   }
 
   if (state.historyOpen) {
-    const head = el('div', 'panel-head');
-    head.appendChild(el('span', '', 'Chats'));
-    const close = iconBtn('Close', '✕');
-    close.addEventListener('click', () => {
+    historyPanel.classList.add('history-drawer');
+    const head = el('div', 'panel-head history-drawer-head');
+    const headLeft = el('div', 'settings-drawer-head-left');
+    const back = el('button', 'settings-back-btn', '←') as HTMLButtonElement;
+    back.type = 'button';
+    back.title = 'Back';
+    back.setAttribute('aria-label', 'Back');
+    const closeHistory = () => {
       state.historyOpen = false;
       renderPanels();
-    });
-    head.appendChild(close);
+    };
+    back.addEventListener('click', closeHistory);
+    headLeft.append(back, el('span', 'settings-drawer-title', 'Sessions'));
+    const close = iconBtn('Close', '✕');
+    close.addEventListener('click', closeHistory);
+    head.append(headLeft, close);
     historyPanel.appendChild(head);
-    const list = el('div', 'panel-list');
-    const historyThreads = state.threads.filter((t) => !t.isDraft && t.messages.length > 0);
-    if (!historyThreads.length) {
-      list.appendChild(el('div', 'panel-empty', 'No chats yet. Click + on the tabs bar to start one.'));
-    }
-    for (const thread of historyThreads) {
-      const item = el(
-        'div',
-        `history-item${thread.id === state.activeThreadId ? ' active' : ''}`,
-      );
-      item.tabIndex = 0;
-      item.setAttribute('role', 'button');
-      const main = el('div', 'history-main');
-      main.appendChild(el('span', 'history-title', thread.title || 'New chat'));
-      main.appendChild(el('span', 'history-time', relativeTime(thread.updatedAt)));
-      const count = thread.messages.length;
-      main.appendChild(
-        el('span', 'history-sub', count ? `${count} message${count === 1 ? '' : 's'}` : 'Empty chat'),
-      );
-      const rowActions = el('div', 'history-actions');
-      const fork = iconBtn('Fork session', ICONS.fork);
-      fork.addEventListener('click', (e) => {
-        e.stopPropagation();
-        post({ type: 'session:action', op: 'fork', sessionId: thread.nativeSessionId || thread.id });
-      });
-      const rename = iconBtn('Rename', ICONS.rename);
-      rename.addEventListener('click', (e) => {
-        e.stopPropagation();
-        // Host shows InputBox — webview prompt() is unsupported in VS Code.
-        post({ type: 'thread:action', op: 'rename', threadId: thread.id });
-      });
-      const del = iconBtn('Delete', ICONS.trash);
-      del.addEventListener('click', (e) => {
-        e.stopPropagation();
-        // Host shows modal confirm — webview confirm() is unsupported.
-        post({ type: 'thread:action', op: 'delete', threadId: thread.id });
-      });
-      rowActions.append(fork, rename, del);
-      item.append(main, rowActions);
-      const openThread = () => {
-        paintThread(thread);
-        state.historyOpen = false;
-        renderPanels();
-        post({ type: 'session:action', op: 'resume', sessionId: thread.id });
-      };
-      main.addEventListener('click', openThread);
-      item.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          openThread();
-        }
-      });
-      list.appendChild(item);
-    }
+
+    const filterWrap = el('div', 'history-filter-bar');
+    const filterInput = el('input', 'history-filter-input') as HTMLInputElement;
+    filterInput.type = 'search';
+    filterInput.placeholder = 'Filter sessions...';
+    filterInput.setAttribute('aria-label', 'Filter sessions');
+    filterInput.value = historyFilterQuery;
+    filterWrap.appendChild(filterInput);
+    historyPanel.appendChild(filterWrap);
+
+    const list = el('div', 'panel-list history-list');
+    const renderHistoryList = (): void => {
+      list.innerHTML = '';
+      const historyThreads = filterHistoryThreads(state.threads, historyFilterQuery);
+      if (!historyThreads.length) {
+        list.appendChild(
+          el(
+            'div',
+            'panel-empty',
+            historyFilterQuery.trim()
+              ? 'No sessions match this filter.'
+              : 'No chats yet. Click + on the tabs bar to start one.',
+          ),
+        );
+        return;
+      }
+      for (const thread of historyThreads) {
+        const item = el(
+          'div',
+          `history-item${thread.id === state.activeThreadId ? ' active' : ''}`,
+        );
+        item.tabIndex = 0;
+        item.setAttribute('role', 'button');
+        const main = el('div', 'history-main');
+        main.appendChild(el('span', 'history-title', thread.title || 'New chat'));
+        main.appendChild(el('span', 'history-time', relativeTime(thread.updatedAt)));
+        main.appendChild(el('span', 'history-sub', formatHistoryMeta(thread)));
+        const rowActions = el('div', 'history-actions');
+        const fork = iconBtn('Fork session', ICONS.fork);
+        fork.classList.add('icon-fill');
+        fork.addEventListener('click', (e) => {
+          e.stopPropagation();
+          post({
+            type: 'session:action',
+            op: 'fork',
+            sessionId: thread.nativeSessionId || thread.id,
+          });
+        });
+        const rename = iconBtn('Rename', ICONS.rename);
+        rename.addEventListener('click', (e) => {
+          e.stopPropagation();
+          post({ type: 'thread:action', op: 'rename', threadId: thread.id });
+        });
+        const del = iconBtn('Delete', ICONS.trash);
+        del.addEventListener('click', (e) => {
+          e.stopPropagation();
+          post({ type: 'thread:action', op: 'delete', threadId: thread.id });
+        });
+        rowActions.append(fork, rename, del);
+        item.append(main, rowActions);
+        const openThread = () => {
+          paintThread(thread);
+          state.historyOpen = false;
+          renderPanels();
+          post({ type: 'session:action', op: 'resume', sessionId: thread.id });
+        };
+        main.addEventListener('click', openThread);
+        item.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openThread();
+          }
+        });
+        list.appendChild(item);
+      }
+    };
+    filterInput.addEventListener('input', () => {
+      historyFilterQuery = filterInput.value;
+      renderHistoryList();
+    });
+    renderHistoryList();
     historyPanel.appendChild(list);
+  } else {
+    historyPanel.classList.remove('history-drawer');
   }
 
   if (state.mcpOpen) {
@@ -3110,7 +3226,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         assistantEl = null;
       }
       state.streamPlain += msg.delta;
-      paintStream(true);
+      scheduleStreamPlain();
       scheduleMarkdown();
       break;
     case 'step:update': {

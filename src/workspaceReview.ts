@@ -29,6 +29,10 @@ import {
 } from './reviewTracker';
 import { maybePromptEnableDiffCodeLens } from './reviewCodeLens';
 import type { ReviewFile, ReviewFileStatus } from './types';
+import {
+  listWorkspaceReviewFiles,
+  newFilesSinceTurnStart,
+} from './workspaceWalk';
 
 export {
   buildNativeReviewDiff,
@@ -107,6 +111,11 @@ export class WorkspaceReview {
   private readonly preTurnBaseline = new Map<string, string>();
   /** Paths dirty/untracked at turn start — never fall back to `git show HEAD:` for these. */
   private readonly preTurnDirty = new Set<string>();
+  /**
+   * Canonical review keys present at turn start (recursive workspace walk).
+   * End-turn walk adds any missing regular files (new dirs / subagent creates).
+   */
+  private readonly turnStartFiles = new Set<string>();
   /** Active UI thread — scopes `auggie-before://` baselines per tab. */
   private activeThreadId?: string;
   /** Paths whose Undo applyEdit+save is in flight — suppress re-entrant watcher/live-sync. */
@@ -144,8 +153,10 @@ export class WorkspaceReview {
     this.activeTurn = true;
     this.preTurnBaseline.clear();
     this.preTurnDirty.clear();
+    this.turnStartFiles.clear();
     this.dirtyConflictNotified.clear();
     await this.capturePreTurnBaseline();
+    await this.captureTurnStartFileIndex();
     // Snapshot open external tabs + @ / Attach paths (do not wait for workspace watcher).
     await this.snapshotOpenExternalTabs();
     for (const raw of opts?.attachedPaths ?? []) {
@@ -156,18 +167,73 @@ export class WorkspaceReview {
   }
 
   /**
-   * End-of-turn: reconcile any Edited step paths against disk so a missed
-   * watcher event can never hide an edit from the Change Tracker dock.
+   * End-of-turn: reconcile Edited step paths + recursive new-file discovery so
+   * subagent / brand-new-directory creates always land in Change Review.
    */
   async endTurn(editedPaths?: string[]): Promise<void> {
-    if (editedPaths?.length) {
-      await this.reconcileEditedPaths(editedPaths);
+    // Canonicalize step-rail paths through the same helper as pendingReview.
+    const canonicalEdited = (editedPaths || [])
+      .map((raw) => {
+        const ref = toReviewKey(this.workspaceRoot, raw, this.workspaceRoot);
+        return ref?.key;
+      })
+      .filter((k): k is string => Boolean(k));
+    if (canonicalEdited.length) {
+      await this.reconcileEditedPaths(canonicalEdited);
     }
+    await this.reconcileNewFilesFromWalk();
     // Reconcile every snapshotted / pending external path against live disk/editor.
     await this.reconcileExternalSnapshots();
     this.activeTurn = false;
     // Stay tracking between turns so already-pending files can still recompute.
     this.emit();
+  }
+
+  /** Recursive turn-start index used to detect brand-new files at end_turn. */
+  private async captureTurnStartFileIndex(): Promise<void> {
+    try {
+      const files = await listWorkspaceReviewFiles(this.workspaceRoot);
+      for (const key of files) {
+        this.turnStartFiles.add(normalizeRel(key));
+      }
+    } catch {
+      // fail-soft — watcher + editedPaths still apply
+    }
+  }
+
+  /**
+   * Any regular file present at end_turn that was absent from turnStartFiles —
+   * including nested dirs like `docling-test/tests/*.md` created by subagents —
+   * is added with existedBefore: false and accurate +N -0 counts.
+   */
+  private async reconcileNewFilesFromWalk(): Promise<void> {
+    let endFiles: string[] = [];
+    try {
+      endFiles = await listWorkspaceReviewFiles(this.workspaceRoot);
+    } catch {
+      return;
+    }
+    const created = newFilesSinceTurnStart(this.turnStartFiles, endFiles);
+    for (const key of created) {
+      if (shouldIgnore(key)) continue;
+      // Skip directories — walk already filters to files only.
+      const abs = absFromReviewKey(this.workspaceRoot, key);
+      try {
+        const st = await fs.promises.stat(abs);
+        if (!st.isFile()) continue;
+      } catch {
+        continue;
+      }
+      await this.snapshotPath(key, 'end-turn-walk', {
+        baselineText: '',
+        existedBefore: false,
+      });
+      const after = await this.readDiskText(abs);
+      if (after != null) {
+        reconcileDiskEdit(this.tracker, key, null, after);
+        notifyBaselineChanged(key, this.activeThreadId);
+      }
+    }
   }
 
   /** Suppress watcher/live-sync for a path while Undo applyEdit+save runs. */
@@ -497,6 +563,7 @@ export class WorkspaceReview {
     this.tracker.clear();
     this.preTurnBaseline.clear();
     this.preTurnDirty.clear();
+    this.turnStartFiles.clear();
     clearBeforeBaselines();
   }
 

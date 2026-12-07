@@ -29,7 +29,33 @@ export type SubagentRun = {
   /** Linked child session jsonl path when known. */
   childJsonlPath?: string;
   latestLine?: string;
+  /**
+   * When Assisted (ask-user) blocks write/shell inside a subagent that cannot
+   * prompt over ACP — shown in Inspector + step subtitle.
+   */
+  permissionHint?: string;
 };
+
+/** Concise banner when subagent write/shell is denied under Assisted. */
+export const SUBAGENT_ASSISTED_TOOL_HINT =
+  'Write/shell tools require Autopilot or allow rules for subagents';
+
+/** Detect Assisted / ask-user denial of edit|write|bash inside subagent output. */
+export function detectSubagentAssistedDenial(text: string): boolean {
+  const hay = String(text || '').toLowerCase();
+  if (!hay) return false;
+  const toolHit = /\b(edit|write|bash|shell|terminal)\b/.test(hay);
+  if (!toolHit) return false;
+  return (
+    /ask[- ]?user/.test(hay) ||
+    /assisted/.test(hay) ||
+    /permission\s*(denied|required|needed)/.test(hay) ||
+    /requires?\s+approval/.test(hay) ||
+    /cannot\s+prompt/.test(hay) ||
+    /user\s+approval/.test(hay) ||
+    /tool\s+denied/.test(hay)
+  );
+}
 
 export type SubagentOutlineLabel = {
   text: string;
@@ -177,6 +203,19 @@ export function applySubagentToolUpdate(
     next.completedAt = update.now ?? Date.now();
   }
 
+  const probe = [
+    next.outputMarkdown,
+    next.latestLine,
+    ...next.streamLines.slice(-20),
+    ...next.subSteps.map((s) => s.label),
+  ].join('\n');
+  if (detectSubagentAssistedDenial(probe)) {
+    next.permissionHint = SUBAGENT_ASSISTED_TOOL_HINT;
+    if (next.status === 'failed' || /fail|error|denied/.test(probe.toLowerCase())) {
+      next.latestLine = SUBAGENT_ASSISTED_TOOL_HINT;
+    }
+  }
+
   return next;
 }
 
@@ -198,15 +237,16 @@ export function formatSubagentOutlineLabel(
       stepCount,
     };
   }
-  const summary =
-    stepCount > 0
+  const summary = run.permissionHint
+    ? truncate(run.permissionHint, 64)
+    : stepCount > 0
       ? `${stepCount} step${stepCount === 1 ? '' : 's'}`
       : run.status === 'failed'
         ? 'failed'
         : 'done';
   return {
     text: `Agent (${run.agentType}) · ${summary} · ${elapsed}`,
-    tooltip: 'Click to inspect subagent history',
+    tooltip: run.permissionHint || 'Click to inspect subagent history',
     running: false,
     agentType: run.agentType,
     elapsedMs,

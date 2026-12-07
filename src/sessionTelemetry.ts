@@ -50,6 +50,18 @@ export type JsonlSessionUsage = ParsedUsage & {
 const STATS_DEBOUNCE_MS = 400;
 
 const jsonlPathCache = new Map<string, string>();
+const JSONL_PATH_CACHE_MAX = 50;
+
+function lruSet(map: Map<string, string>, key: string, value: string, max = JSONL_PATH_CACHE_MAX): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest == null) break;
+    map.delete(oldest);
+  }
+}
+
 let lastStatsAt = 0;
 let lastStatsKey = '';
 let lastStatsResult: { cost?: string } | undefined;
@@ -361,7 +373,7 @@ export function findSessionJsonlPath(
   }
 
   if (bestName) {
-    cache.set(id, bestName.path);
+    lruSet(cache, id, bestName.path);
     return bestName.path;
   }
 
@@ -369,7 +381,7 @@ export function findSessionJsonlPath(
   for (const cand of headerCandidates.slice(0, 400)) {
     const ids = readJsonlHeaderIds(cand.path);
     if (ids.some((h) => h === needle || h.includes(needle) || needle.includes(h))) {
-      cache.set(id, cand.path);
+      lruSet(cache, id, cand.path);
       return cand.path;
     }
   }

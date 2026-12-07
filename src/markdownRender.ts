@@ -63,6 +63,55 @@ export function escapeHtml(text: string): string {
 }
 
 /**
+ * Allow only http(s), mailto, and safe workspace/file URIs.
+ * Neutralizes javascript:/vbscript:/raw data: HTML links.
+ */
+export function sanitizeHref(href: string): string {
+  const raw = String(href || '').trim();
+  if (!raw) return '#';
+  const lower = raw.toLowerCase();
+  if (
+    lower.startsWith('javascript:') ||
+    lower.startsWith('vbscript:') ||
+    lower.startsWith('data:text/html') ||
+    lower.startsWith('data:application/')
+  ) {
+    return '#';
+  }
+  if (
+    /^(https?:|mailto:)/i.test(raw) ||
+    /^vscode-webview:/i.test(raw) ||
+    /^file:/i.test(raw) ||
+    raw.startsWith('#') ||
+    raw.startsWith('/') ||
+    raw.startsWith('./') ||
+    raw.startsWith('../')
+  ) {
+    return raw;
+  }
+  // Protocol-relative or unknown schemes → neutralize.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
+    return '#';
+  }
+  return raw;
+}
+
+/** Strip/neutralize unsafe anchors + remove inline on* handlers from Markdown HTML. */
+export function sanitizeRenderedHtml(html: string): string {
+  if (!html) return '';
+  let out = html.replace(/\s+on[a-z]+\s*=\s*(['"]).*?\1/gi, '');
+  out = out.replace(/\s+on[a-z]+\s*=\s*[^\s>]+/gi, '');
+  out = out.replace(
+    /<a\b([^>]*?)href\s*=\s*(["'])(.*?)\2([^>]*)>/gi,
+    (_full, pre: string, quote: string, href: string, post: string) => {
+      const safe = sanitizeHref(href);
+      return `<a${pre}href=${quote}${escapeHtml(safe)}${quote}${post}>`;
+    },
+  );
+  return out;
+}
+
+/**
  * Wrap marked `<table>` elements in a horizontal scroll container so
  * multi-column tables do not crush into 1-letter vertical columns.
  */

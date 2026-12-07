@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  SUBAGENT_ASSISTED_TOOL_HINT,
   SubagentTracker,
   applySubagentToolUpdate,
   createSubagentRun,
@@ -186,4 +187,21 @@ test('tool_call_update.content snapshots replace cleanly without duplicate strea
   assert.match(run.outputMarkdown, /## Done/);
   assert.equal((run.outputMarkdown.match(/Reading a\.ts/g) || []).length, 1);
   assert.ok(!run.outputMarkdown.includes('[object Object]'));
+});
+
+test('Assisted write/shell denial sets subagent permission hint', () => {
+  let run = createSubagentRun({
+    subagentId: 'deny-1',
+    rawInput: { subagent_type: 'explore', prompt: 'Write files' },
+    now: 0,
+  });
+  run = applySubagentToolUpdate(run, {
+    status: 'failed',
+    rawOutput: {
+      text: 'edit tool permission denied in Assisted ask-user mode; cannot prompt over ACP',
+    },
+    now: 50,
+  });
+  assert.equal(run.permissionHint, SUBAGENT_ASSISTED_TOOL_HINT);
+  assert.match(run.latestLine || '', /Autopilot or allow rules/);
 });
