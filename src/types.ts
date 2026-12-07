@@ -459,6 +459,13 @@ export type HostToWebviewMessage =
       message?: string;
     }
   | {
+      /** Cmd/Ctrl+L selection attachment: chip + selected line slice only. */
+      type: 'composer:attachSelection';
+      chip: string;
+      selectedText: string;
+      lineCount: number;
+    }
+  | {
       type: 'models:catalog';
       models: CatalogModelInfo[];
       defaultModelId?: string;

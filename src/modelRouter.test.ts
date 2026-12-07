@@ -5,17 +5,23 @@ import {
   autoProfileLabel,
   classifyModelCatalog,
   classifyOneModel,
+  clearModelLatencyStats,
   compareVersions,
   evaluateSendRouteDecision,
   filterCatalogForAuto,
   isVirtualAutoModel,
   normalizeAutoProfile,
+  recordModelLatency,
   routeTurn,
   scoreTaskSignals,
   shortModelId,
   shouldAbortTurn,
   type ClassifiedModel,
 } from './modelRouter';
+import {
+  buildSelectionAttachment,
+  shouldAttemptAutoFailover,
+} from './autoTurnHelpers';
 
 /** Representative Auggie 1.2.3 ACP catalog (ids only). */
 const AUGGIE_123_CATALOG = [
@@ -65,17 +71,17 @@ test('classifyModelCatalog tiers, vendors, internal, long-context, version ranki
   assert.equal(byId['augment/claude-haiku-5-5']?.vendor, 'anthropic');
   assert.equal(byId['augment/gpt-6-luna']?.tier, 1);
   assert.equal(byId['augment/gpt-6-luna']?.vendor, 'openai');
-  assert.equal(byId['augment/gemini-4-flash']?.tier, 1);
+  assert.equal(byId['augment/gemini-4-flash']?.tier, 2);
+  assert.equal(byId['augment/gemini-4-neon']?.tier, 2);
 
   assert.equal(byId['augment/grok-4-7']?.tier, 2);
   assert.equal(byId['augment/grok-4-7']?.vendor, 'xai');
-  assert.equal(byId['augment/gpt-6-1-terra']?.tier, 2);
-  assert.equal(byId['augment/gemini-4-argon']?.tier, 2);
-  assert.equal(byId['augment/claude-sonnet-4-6']?.tier, 2);
+  assert.equal(byId['augment/gpt-6-1-terra']?.tier, 3);
+  assert.equal(byId['augment/gemini-4-argon']?.tier, 3);
+  assert.equal(byId['augment/claude-sonnet-4-6']?.tier, 3);
 
   assert.equal(byId['augment/claude-sonnet-5-5']?.tier, 3);
   assert.equal(byId['augment/gpt-6-2-sol']?.tier, 3);
-  assert.equal(byId['augment/gemini-4-neon']?.tier, 3);
 
   assert.equal(byId['augment/claude-opus-4-8']?.tier, 4);
   assert.equal(byId['augment/gemini-4-carbon']?.tier, 4);
@@ -396,9 +402,9 @@ test('code-writing prompts score standard coding across Auto profiles', () => {
     stickinessEnabled: false,
   });
   assert.equal(regular.intentLane, 'routine-code');
-  // Preferred fast models (e.g. gemini-4-flash) may be Tier 1 even on Regular.
+  // Preferred fast workhorses (e.g. gemini-4-flash) are Tier 2 on Regular.
   assert.ok(regular.tier >= 1 && regular.tier <= 3, `regular tier=${regular.tier}`);
-  assert.ok(/flash|sol|grok|haiku|luna/i.test(regular.resolvedModelId));
+  assert.ok(/flash|sol|grok|haiku|luna|neon/i.test(regular.resolvedModelId));
 
   const max = routeTurn({
     profile: 'auto:max',
@@ -599,7 +605,7 @@ test('fast-lane intent routing across Auto Efficient / Regular / Max', () => {
     stickinessEnabled: false,
   });
   assert.equal(docsReg.intentLane, 'docs-prose');
-  assert.ok(/haiku|flash/i.test(docsReg.resolvedModelId));
+  assert.ok(/haiku|flash|luna/i.test(docsReg.resolvedModelId));
 
   const docsMax = routeTurn({
     profile: 'auto:max',
@@ -714,4 +720,205 @@ test('fast-lane intent routing across Auto Efficient / Regular / Max', () => {
   assert.equal(excluded.intentLane, 'docs-prose');
   assert.ok(!/claude|gemini/i.test(excluded.resolvedModelId));
   assert.ok(/luna|gpt|grok|sol/i.test(excluded.resolvedModelId));
+});
+
+test('1.2.3 catalog exact tier map covers flash/neon/argon/carbon/terra/opus-4-8', () => {
+  const ids = [
+    'augment/gemini-4-flash',
+    'augment/gemini-4-neon',
+    'augment/gemini-4-argon',
+    'augment/gemini-4-carbon',
+    'augment/gpt-6-1-terra',
+    'augment/claude-opus-4-8',
+  ];
+  const expected: Record<string, number> = {
+    'augment/gemini-4-flash': 2,
+    'augment/gemini-4-neon': 2,
+    'augment/gemini-4-argon': 3,
+    'augment/gemini-4-carbon': 4,
+    'augment/gpt-6-1-terra': 3,
+    'augment/claude-opus-4-8': 4,
+  };
+  for (const id of ids) {
+    assert.equal(classifyOneModel(id).tier, expected[id], id);
+  }
+  assert.equal(classifyOneModel('butler_a').isPrism, true);
+  assert.ok(!filterCatalogForAuto(classifyModelCatalog(['butler_a', 'butler_b'])).length);
+});
+
+test('Cache-TTL stickiness holds at 2 minutes with 40k cache and releases at 6 minutes', () => {
+  const catalog = classified();
+  const prev = 'augment/gemini-4-flash';
+  const midPrompt =
+    'ok continue with that tweak please and keep going a bit more detail on the same approach without changing lanes or models yet';
+  assert.ok(midPrompt.length > 120 && midPrompt.length < 350, String(midPrompt.length));
+
+  const sticky = routeTurn({
+    profile: 'auto:regular',
+    promptText: midPrompt,
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 1,
+    previousRoutedModelId: prev,
+    previousRoutedProfile: 'auto:regular',
+    catalog,
+    stickinessEnabled: true,
+    telemetry: {
+      cachedTokens: 40_000,
+      lastAssistantTimestampMs: Date.now() - 2 * 60_000,
+    },
+  });
+  assert.equal(sticky.stickyReused, true);
+  assert.equal(sticky.resolvedModelId, prev);
+
+  const released = routeTurn({
+    profile: 'auto:regular',
+    promptText: midPrompt,
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 1,
+    previousRoutedModelId: prev,
+    previousRoutedProfile: 'auto:regular',
+    catalog,
+    stickinessEnabled: true,
+    telemetry: {
+      cachedTokens: 40_000,
+      lastAssistantTimestampMs: Date.now() - 6 * 60_000,
+    },
+  });
+  assert.equal(released.stickyReused, false);
+});
+
+test('Haiku 100k cliff and ratio-based context-window guard', () => {
+  const catalog = classifyModelCatalog([
+    'augment/claude-haiku-5-5',
+    'augment/gemini-4-flash',
+    'augment/gpt-6-1-sol',
+    'augment/gpt-6-luna',
+    'augment/claude-sonnet-5-5',
+  ]);
+
+  const cliff = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'quick note',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+    telemetry: { totalTokens: 96_000 },
+  });
+  assert.ok(!/haiku/i.test(cliff.resolvedModelId), cliff.resolvedModelId);
+  assert.ok(/flash|sol/i.test(cliff.resolvedModelId), cliff.resolvedModelId);
+
+  const overflow = routeTurn({
+    profile: 'auto:regular',
+    promptText: 'continue analysis',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+    telemetry: {
+      totalTokens: 270_000,
+      estimatedAttachmentTokens: 5_000,
+      learnedMaxContextByModel: {
+        'claude-sonnet-5-5': 200_000,
+        'gpt-6-luna': 304_800,
+        'gemini-4-flash': 1_000_000,
+        'gpt-6-1-sol': 1_000_000,
+        'claude-haiku-5-5': 1_000_000,
+      },
+    },
+  });
+  // 275k >= 0.85 * 200k and >= 0.85 * 304.8k → only 1M windows remain (haiku cliffed).
+  assert.ok(!/sonnet|luna/i.test(overflow.resolvedModelId));
+  assert.ok(/flash|sol/i.test(overflow.resolvedModelId));
+});
+
+test('correction escalation tags (escalated) and disables downward stickiness', () => {
+  const catalog = classified();
+  const escalated = routeTurn({
+    profile: 'auto:regular',
+    promptText: 'No, that is wrong — still failing, try again',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 1,
+    previousRoutedModelId: 'augment/claude-haiku-5-5',
+    previousRoutedProfile: 'auto:regular',
+    catalog,
+    stickinessEnabled: true,
+    telemetry: { previousTier: 1 },
+  });
+  assert.equal(escalated.escalated, true);
+  assert.ok(escalated.tier >= 2, `tier=${escalated.tier}`);
+  assert.match(escalated.reason, /\(escalated\)/);
+  assert.equal(escalated.stickyReused, false);
+});
+
+test('rolling latency EMA tie-breaker prefers faster error-free model', () => {
+  clearModelLatencyStats();
+  const catalog = classifyModelCatalog([
+    'augment/gemini-4-flash',
+    'augment/gpt-6-1-sol',
+  ]);
+  recordModelLatency('augment/gemini-4-flash', { latencyMs: 4_000 });
+  recordModelLatency('augment/gpt-6-1-sol', { latencyMs: 900 });
+
+  const picked = routeTurn({
+    profile: 'auto:regular',
+    promptText: 'Generate mock data fixtures and sample CSV seed rows',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+  });
+  assert.equal(picked.intentLane, 'mock-fixtures');
+  assert.match(picked.resolvedModelId, /gpt-6-1-sol/);
+  clearModelLatencyStats();
+});
+
+test('Cmd+L selection attachment uses compact chip and selected slice sizing', () => {
+  const att = buildSelectionAttachment({
+    filePath: 'C:/repo/src/modelRouter.ts',
+    startLine: 10,
+    endLine: 14,
+    selectedText: 'one\ntwo\nthree\nfour\nfive',
+  });
+  assert.equal(att.chip, 'modelRouter.ts:10-14');
+  assert.equal(att.lineCount, 5);
+  assert.equal(att.selectedText.split('\n').length, 5);
+  assert.ok(att.estimatedTokens >= 5);
+  assert.ok(!att.selectedText.includes('whole-file'));
+});
+
+test('safe Auto failover gate requires zero assistant text and zero mutations', () => {
+  assert.equal(
+    shouldAttemptAutoFailover({
+      isAuto: true,
+      hasEmittedAssistantText: false,
+      hasExecutedMutatingTool: false,
+      errorMessage: '429 rate limit from upstream provider',
+    }),
+    true,
+  );
+  assert.equal(
+    shouldAttemptAutoFailover({
+      isAuto: true,
+      hasEmittedAssistantText: false,
+      hasExecutedMutatingTool: true,
+      errorMessage: '429 rate limit',
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAttemptAutoFailover({
+      isAuto: true,
+      hasEmittedAssistantText: true,
+      hasExecutedMutatingTool: false,
+      errorMessage: 'timeout',
+    }),
+    false,
+  );
 });

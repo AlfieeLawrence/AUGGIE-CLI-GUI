@@ -139,6 +139,25 @@ export interface RouterExclusions {
   includeInternal?: boolean;
 }
 
+/** Active-tab telemetry snapshot for cache-aware / context-window Auto routing. */
+export interface RouterTelemetrySnapshot {
+  totalTokens?: number;
+  /** cacheRead + cacheWrite from latest assistant usage / session totals. */
+  cachedTokens?: number;
+  lastAssistantTimestampMs?: number;
+  /** Learned maxContextTokens by model id from sessions-v2 detailedContextUsage. */
+  learnedMaxContextByModel?: Map<string, number> | Record<string, number>;
+  estimatedAttachmentTokens?: number;
+  /** Soft preference when permission mode is Read-Only / strict. */
+  permissionPreset?: string;
+  /** Attachment paths for structural / vision / docs-only scoring. */
+  attachmentPaths?: string[];
+  /** Previous Auto turn's concrete model tier (for correction escalation). */
+  previousTier?: ModelTier;
+  /** Temporary vendor exclusion for same-turn failover retry. */
+  temporaryExcludedVendors?: string[];
+}
+
 export interface RouteTurnInput {
   profile: AutoSelection;
   promptText: string;
@@ -153,6 +172,7 @@ export interface RouteTurnInput {
   fallbackModelId?: string;
   /** Default true — keep previous model on short non-escalating follow-ups. */
   stickinessEnabled?: boolean;
+  telemetry?: RouterTelemetrySnapshot;
 }
 
 export interface RouteTurnResult {
@@ -164,6 +184,10 @@ export interface RouteTurnResult {
   intentLane?: IntentLane;
   reason: string;
   stickyReused: boolean;
+  /** Correction-triggered upward escalation. */
+  escalated?: boolean;
+  /** Safe same-turn cross-vendor failover retry. */
+  failover?: boolean;
   /** When true, host must NOT call session/set_config_option or session/prompt. */
   blocked?: boolean;
   error?: string;
@@ -183,6 +207,7 @@ export interface TurnRouteRequest {
   stickinessEnabled?: boolean;
   exclusions?: RouterExclusions;
   fallbackModelId?: string;
+  telemetry?: RouterTelemetrySnapshot;
 }
 
 export interface TurnRouteDecision {
@@ -198,6 +223,8 @@ export interface TurnRouteDecision {
   taskKind?: TaskKind;
   intentLane?: IntentLane;
   stickyReused?: boolean;
+  escalated?: boolean;
+  failover?: boolean;
   /** When true, host must abort before ACP prompt. */
   blocked?: boolean;
   error?: string;
@@ -277,50 +304,99 @@ export function parseModelVersion(modelId: string): number[] {
   return parts;
 }
 
+/**
+ * Exact Auggie 1.2.3 catalog tier map — no untiered fallbacks for known ids.
+ * Prism (`butler_*`) stays classified but is never Auto-picked (manual-only).
+ */
+const EXACT_MODEL_TIERS: Record<string, ModelTier> = {
+  // Tier 1 — Ultra-fast
+  'gpt-6-luna': 1,
+  'gpt-5-6-luna': 1,
+  'claude-haiku-5-5': 1,
+  // Tier 2 — Fast workhorses
+  'gemini-4-flash': 2,
+  'gemini-4-neon': 2,
+  'gemini-3-8-flash': 2,
+  'gemini-3-7-flash': 2,
+  'gpt-6-1-sol': 2,
+  'gpt-6-sol': 2,
+  'gpt-5-6-sol': 2,
+  'grok-4-7': 2,
+  'grok-4-6': 2,
+  'grok-4-5': 2,
+  // Tier 3 — Deep reasoning
+  'claude-sonnet-5-5': 3,
+  'claude-sonnet-5-0': 3,
+  'claude-sonnet-5-0-500k': 3,
+  'claude-sonnet-4-6': 3,
+  'gemini-4-argon': 3,
+  'gemini-3-1-pro-preview': 3,
+  'gpt-6-2-sol': 3,
+  'gpt-6-1-terra': 3,
+  'gpt-5-6-terra': 3,
+  'gpt-5-5': 3,
+  // Tier 4 — Frontier heavy
+  'claude-opus-4-8': 4,
+  'claude-opus-4-7': 4,
+  'claude-opus-4-7-500k': 4,
+  'claude-opus-4-6': 4,
+  'claude-opus-4-6-500k': 4,
+  'gemini-4-carbon': 4,
+};
+
 export function classifyModelTier(modelId: string): ModelTier {
   const s = shortModelId(modelId).toLowerCase();
+  const exact = EXACT_MODEL_TIERS[s];
+  if (exact) return exact;
 
-  // Tier 4 — flagship / heavy (check before broader family matches).
+  // Heuristic fallback for unknown / future catalog entries.
   if (/\bopus\b|opus-|\bcarbon\b|carbon-/.test(s) || /claude-opus|gemini-4-carbon/.test(s)) {
     return 4;
   }
-
-  // Tier 1 — fast / economy.
-  if (
-    /\bhaiku\b|haiku-|luna|\bflash\b|flash-/.test(s) ||
-    /claude-haiku|gpt-.*luna|gemini-.*flash/.test(s)
-  ) {
+  if (/\bhaiku\b|haiku-|luna/.test(s) || /claude-haiku|gpt-.*luna/.test(s)) {
     return 1;
   }
-
-  // Tier 3 — strong engineering (sonnet-5 / sol / neon / pro before tier-2 sonnet-4).
   if (
-    /sonnet-5|sonnet5|\bsol\b|sol-|\bneon\b|neon-|\bpro\b|pro-/.test(s) ||
-    /claude-sonnet-5|gpt-.*sol|gemini-.*neon|gemini-.*pro/.test(s)
-  ) {
-    return 3;
-  }
-
-  // Tier 2 — workhorse.
-  if (
-    /\bgrok\b|grok-|\bterra\b|terra-|\bargon\b|argon-|gpt-5-5|claude-sonnet-4/.test(s) ||
-    /sonnet-4/.test(s)
+    /\bflash\b|flash-|\bneon\b|neon-|grok-|\bgrok\b|gpt-6-1-sol|gpt-6-sol|gpt-5-6-sol/.test(s)
   ) {
     return 2;
   }
-
-  // Heuristic fallback by vendor naming when patterns miss.
-  if (/sonnet/.test(s)) {
+  if (
+    /sonnet|terra|argon|\bpro\b|pro-|gpt-6-2-sol|gpt-5-5/.test(s)
+  ) {
     return 3;
   }
-  if (/gpt-6|gpt-5/.test(s)) {
-    return 3;
+  if (/gpt-6|gpt-5|gemini/.test(s)) {
+    return 2;
   }
-  if (/gemini-4/.test(s)) {
-    return 3;
-  }
-
   return 2;
+}
+
+/** Default max context window when telemetry has not yet learned one. */
+export function defaultMaxContextTokens(modelId: string): number {
+  const s = shortModelId(modelId).toLowerCase();
+  if (/-500k\b/.test(s)) return 500_000;
+  if (/luna/.test(s)) return 304_800;
+  if (/haiku-5-5|gemini-|gpt-6|grok-4/.test(s)) return 1_000_000;
+  if (/sonnet|opus/.test(s)) return 200_000;
+  return 200_000;
+}
+
+export function resolveMaxContextTokens(
+  modelId: string,
+  learned?: Map<string, number> | Record<string, number>,
+): number {
+  const key = normalizeModelId(modelId);
+  if (learned instanceof Map) {
+    for (const [k, v] of learned) {
+      if (normalizeModelId(k) === key && Number.isFinite(v) && v > 0) return v;
+    }
+  } else if (learned) {
+    for (const [k, v] of Object.entries(learned)) {
+      if (normalizeModelId(k) === key && Number.isFinite(v) && v > 0) return v;
+    }
+  }
+  return defaultMaxContextTokens(modelId);
 }
 
 export function classifyOneModel(modelId: string, label?: string): ClassifiedModel {
@@ -824,6 +900,66 @@ function walkTiers(
   return present[0];
 }
 
+const CORRECTION_KEYWORDS =
+  /\b(no,?|wrong|still\s+failing|didn'?t\s+work|doesn'?t\s+work|broke|try\s+again|not\s+right|incorrect)\b/i;
+
+const CACHE_TTL_MS = 5 * 60_000;
+const CACHE_TTL_MIN_CACHED = 15_000;
+const CACHE_TTL_MAX_PROMPT_CHARS = 350;
+const HAIKU_CLIFF_TOKENS = 95_000;
+const CONTEXT_RATIO_LIMIT = 0.85;
+
+type LatencyStat = { latencyEmaMs: number; recentErrors: number; samples: number };
+const latencyByModel = new Map<string, LatencyStat>();
+
+/** Record turn latency / error for the rolling tie-breaker (in-memory only). */
+export function recordModelLatency(
+  modelId: string,
+  input: { latencyMs: number; error?: boolean },
+): void {
+  const key = normalizeModelId(modelId);
+  if (!key || !Number.isFinite(input.latencyMs) || input.latencyMs < 0) return;
+  const prev = latencyByModel.get(key) ?? { latencyEmaMs: input.latencyMs, recentErrors: 0, samples: 0 };
+  const alpha = 0.35;
+  const next: LatencyStat = {
+    latencyEmaMs:
+      prev.samples === 0
+        ? input.latencyMs
+        : prev.latencyEmaMs * (1 - alpha) + input.latencyMs * alpha,
+    recentErrors: Math.max(0, (prev.recentErrors || 0) * 0.7 + (input.error ? 1 : 0)),
+    samples: prev.samples + 1,
+  };
+  latencyByModel.set(key, next);
+}
+
+export function clearModelLatencyStats(): void {
+  latencyByModel.clear();
+}
+
+export function getModelLatencyStat(modelId: string): LatencyStat | undefined {
+  return latencyByModel.get(normalizeModelId(modelId));
+}
+
+export function isCorrectionEscalationPrompt(promptText: string): boolean {
+  const prompt = promptText || '';
+  if (CORRECTION_KEYWORDS.test(prompt)) return true;
+  if (/Traceback \(most recent call last\)/i.test(prompt)) return true;
+  if (/^\s*File ".*", line \d+/m.test(prompt)) return true;
+  if (/\bSQLSTATE\b|\bERROR:\s+/i.test(prompt)) return true;
+  return false;
+}
+
+export function isTransientProviderError(message: string): boolean {
+  const m = String(message || '');
+  return (
+    /\b429\b/.test(m) ||
+    /rate[\s_-]?limit/i.test(m) ||
+    /timeout|timed\s+out/i.test(m) ||
+    /temporar(?:y|ily)|unavailable|ECONNRESET|ETIMEDOUT|503|502|504/i.test(m) ||
+    /upstream|provider\s+error/i.test(m)
+  );
+}
+
 function isStickyEligible(input: {
   promptText: string;
   turnIndex: number;
@@ -833,8 +969,15 @@ function isStickyEligible(input: {
   complexity: Complexity;
   profile: AutoProfileId;
   previousRoutedProfile?: string;
+  telemetry?: RouterTelemetrySnapshot;
+  minTier?: ModelTier;
+  forceReleaseSticky?: boolean;
 }): boolean {
+  if (input.forceReleaseSticky) return false;
   if (!input.stickinessEnabled || input.turnIndex <= 0 || !input.previous) {
+    return false;
+  }
+  if (input.minTier && input.previous.tier < input.minTier) {
     return false;
   }
   // Profile change mid-chat always re-routes fresh (never reuse another Auto profile's model).
@@ -843,10 +986,29 @@ function isStickyEligible(input: {
     return false;
   }
   const prompt = (input.promptText || '').trim();
-  if (prompt.length >= 120) {
+  const telem = input.telemetry;
+  const cached = telem?.cachedTokens ?? 0;
+  const lastAt = telem?.lastAssistantTimestampMs;
+  const withinCacheTtl =
+    cached >= CACHE_TTL_MIN_CACHED &&
+    typeof lastAt === 'number' &&
+    Number.isFinite(lastAt) &&
+    Date.now() - lastAt < CACHE_TTL_MS;
+
+  // Cache expired (>= 5 min) → never sticky even with large cache.
+  if (
+    typeof lastAt === 'number' &&
+    Number.isFinite(lastAt) &&
+    Date.now() - lastAt >= CACHE_TTL_MS
+  ) {
     return false;
   }
-  if (ESCALATION_KEYWORDS.test(prompt)) {
+
+  const maxChars = withinCacheTtl ? CACHE_TTL_MAX_PROMPT_CHARS : 120;
+  if (prompt.length >= maxChars) {
+    return false;
+  }
+  if (ESCALATION_KEYWORDS.test(prompt) || isCorrectionEscalationPrompt(prompt)) {
     return false;
   }
   // Escalate immediately when complexity jumps to complex/heavy above current model tier.
@@ -858,6 +1020,48 @@ function isStickyEligible(input: {
   }
   const delta = Math.abs(input.previous.tier - input.targetTier);
   return delta <= 1;
+}
+
+function attachmentsAreDocsOnly(paths: string[] | undefined): boolean {
+  if (!paths?.length) return false;
+  return paths.every((p) => /\.(md|txt|csv|json|ya?ml|rst)$/i.test(p));
+}
+
+function isVisionCapableModel(model: ClassifiedModel): boolean {
+  const s = model.shortId.toLowerCase();
+  return /claude-|gpt-6|gemini-/.test(s) || model.vendor === 'anthropic' || model.vendor === 'google' || (model.vendor === 'openai' && /gpt-6/.test(s));
+}
+
+function filterByContextWindow(
+  candidates: ClassifiedModel[],
+  telem?: RouterTelemetrySnapshot,
+): ClassifiedModel[] {
+  const used = (telem?.totalTokens ?? 0) + (telem?.estimatedAttachmentTokens ?? 0);
+  if (used <= 0 || !candidates.length) return candidates;
+  const withWindows = candidates.map((m) => ({
+    m,
+    max: resolveMaxContextTokens(m.id, telem?.learnedMaxContextByModel),
+  }));
+  const ok = withWindows.filter((x) => used < x.max * CONTEXT_RATIO_LIMIT).map((x) => x.m);
+  if (ok.length) return ok;
+  // All exceed 85% — keep the largest available windows.
+  const maxWin = Math.max(...withWindows.map((x) => x.max));
+  return withWindows.filter((x) => x.max === maxWin).map((x) => x.m);
+}
+
+function pickByLatencyTieBreak(candidates: ClassifiedModel[]): ClassifiedModel | undefined {
+  if (!candidates.length) return undefined;
+  return [...candidates].sort((a, b) => {
+    const la = getModelLatencyStat(a.id);
+    const lb = getModelLatencyStat(b.id);
+    const errA = la?.recentErrors ?? 0;
+    const errB = lb?.recentErrors ?? 0;
+    if (errA !== errB) return errA - errB;
+    const latA = la?.latencyEmaMs ?? Number.POSITIVE_INFINITY;
+    const latB = lb?.latencyEmaMs ?? Number.POSITIVE_INFINITY;
+    if (latA !== latB) return latA - latB;
+    return compareVersions(b.version, a.version) || a.id.localeCompare(b.id);
+  })[0];
 }
 
 function blockedResult(input: {
@@ -901,43 +1105,120 @@ function fallbackAllowedForAuto(
 }
 
 /**
- * Deterministic Auto routing for one turn.
+ * Deterministic Auto routing for one turn (`selectAutoModel` alias).
  * Never throws. Distinguishes empty ACP catalog from "all models excluded".
  */
 export function routeTurn(input: RouteTurnInput): RouteTurnResult {
   const profile = normalizeAutoProfile(input.profile) ?? 'auto:regular';
-  const scored = scoreTaskSignals({
-    promptText: input.promptText,
-    attachedFileCount: input.attachedFileCount,
-    hasImages: input.hasImages,
-  });
-  const intentLane = classifyIntentLane({
-    promptText: input.promptText,
-    attachedFileCount: input.attachedFileCount,
-  });
-  const lanePrefs = laneRoutingPrefs(intentLane, profile);
-  // Lane drives complexity/effort/tier; keep scored taskKind for affinity.
-  const complexity = lanePrefs.complexity;
-  const taskKind = scored.taskKind;
-  const effort = lanePrefs.effort;
-  const targetTier = lanePrefs.tiers[0] ?? targetForProfile(profile, complexity).tier;
+  const telem = input.telemetry;
+  const attachmentPaths = telem?.attachmentPaths;
+  const hasImages =
+    input.hasImages || Boolean(attachmentPaths?.some((p) => /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(p)));
 
-  const eligible = filterCatalogForAuto(input.catalog, input.exclusions);
+  let scored = scoreTaskSignals({
+    promptText: input.promptText,
+    attachedFileCount: input.attachedFileCount,
+    hasImages,
+  });
+  // Structural complexity boosts.
+  const prompt = input.promptText || '';
+  let structuralBoost = 0;
+  if (/Traceback|SQLSTATE|\bERROR:\s+/i.test(prompt) || /@@\s*-\d/.test(prompt)) {
+    structuralBoost += 2;
+  }
+  if (/(?:^\s*\d+[\.\)]\s+.+$)/m.test(prompt)) {
+    structuralBoost += 1;
+  }
+  const codeInfraAttaches = (attachmentPaths || []).filter((p) =>
+    /\.(py|sql|tf|ts|tsx|js|jsx|go|rs)$/i.test(p),
+  ).length;
+  if (codeInfraAttaches >= 3 || input.attachedFileCount >= 3) {
+    structuralBoost += 2;
+  }
+  if (structuralBoost > 0) {
+    const nextScore = scored.score + structuralBoost;
+    let complexity: Complexity = scored.complexity;
+    if (nextScore <= 1) complexity = 'simple';
+    else if (nextScore <= 4) complexity = 'standard';
+    else if (nextScore <= 8) complexity = 'complex';
+    else complexity = 'heavy';
+    scored = { ...scored, score: nextScore, complexity };
+  }
+
+  let intentLane = classifyIntentLane({
+    promptText: input.promptText,
+    attachedFileCount: input.attachedFileCount,
+  });
+  // Doc/data-only attachments keep prose/fixture lanes even for long prompts.
+  if (attachmentsAreDocsOnly(attachmentPaths) && !/Traceback|SQLSTATE|@@\s*-/i.test(prompt)) {
+    if (intentLane !== 'mock-fixtures') intentLane = 'docs-prose';
+  }
+
+  const lanePrefs = laneRoutingPrefs(intentLane, profile);
+  let complexity = lanePrefs.complexity;
+  if (scored.complexity === 'heavy' || scored.complexity === 'complex') {
+    // Structural signals can escalate lane complexity one step.
+    if (complexity === 'simple') complexity = 'standard';
+    else if (complexity === 'standard' && scored.complexity === 'heavy') complexity = 'complex';
+  }
+  const taskKind = hasImages ? 'multimodal' : scored.taskKind;
+  const effort = lanePrefs.effort;
+  let targetTier = lanePrefs.tiers[0] ?? targetForProfile(profile, complexity).tier;
+
+  // Correction escalation: previous Tier 1/2 + correction cues → minTier = previous+1.
+  let escalated = false;
+  let minTier: ModelTier | undefined;
+  const prevTier = telem?.previousTier;
+  if (
+    prevTier != null &&
+    prevTier <= 2 &&
+    isCorrectionEscalationPrompt(prompt)
+  ) {
+    escalated = true;
+    minTier = Math.min(4, (prevTier + 1) as ModelTier) as ModelTier;
+    if (targetTier < minTier) targetTier = minTier;
+  }
+
+  // Merge temporary failover vendor exclusions.
+  const exclusions: RouterExclusions = {
+    ...input.exclusions,
+    excludedVendors: [
+      ...(input.exclusions?.excludedVendors ?? []),
+      ...(telem?.temporaryExcludedVendors ?? []),
+    ],
+  };
+
+  let eligible = filterCatalogForAuto(input.catalog, exclusions);
   const fallback = (input.fallbackModelId || '').trim();
 
+  // Vision-only filter when images are attached.
+  if (hasImages) {
+    const vision = eligible.filter(isVisionCapableModel);
+    if (vision.length) eligible = vision;
+  }
+
+  // Haiku 100k cliff.
+  if ((telem?.totalTokens ?? 0) >= HAIKU_CLIFF_TOKENS) {
+    eligible = eligible.filter((m) => !/claude-haiku-5-5/i.test(m.shortId));
+  }
+
+  // Ratio-based context-window guard.
+  eligible = filterByContextWindow(eligible, telem);
+
+  // Soft Read-Only / strict preference toward high-context fast analysis models.
+  const readOnly =
+    /read-?only|strict/i.test(String(telem?.permissionPreset || ''));
+
   if (!eligible.length) {
-    // Live catalog present but every Auto-eligible model is excluded → hard block.
-    // Never fall back to catalog[0], butler_a/Prism, previousRoutedModelId, or fallbackModelId.
     if (input.catalog.length > 0) {
       return blockedResult({
         effort,
         complexity,
         taskKind,
-        error: diagnoseEmptyAutoCandidates(input.catalog, input.exclusions),
+        error: diagnoseEmptyAutoCandidates(input.catalog, exclusions),
       });
     }
-    // ACP catalog not received yet — allow fallback ONLY when it itself is Auto-allowed.
-    if (fallback && fallbackAllowedForAuto(fallback, input.exclusions)) {
+    if (fallback && fallbackAllowedForAuto(fallback, exclusions)) {
       return {
         resolvedModelId: fallback,
         resolvedEffort: effort,
@@ -947,6 +1228,7 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
         intentLane,
         reason: `empty catalog · fallback ${shortModelId(fallback)}`,
         stickyReused: false,
+        escalated,
       };
     }
     return blockedResult({
@@ -959,10 +1241,15 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
 
   const byTier = new Map<ModelTier, ClassifiedModel[]>();
   for (const m of eligible) {
+    if (minTier && m.tier < minTier) continue;
     const list = byTier.get(m.tier) ?? [];
     list.push(m);
     byTier.set(m.tier, list);
   }
+  const tierFiltered = minTier
+    ? eligible.filter((m) => m.tier >= minTier)
+    : eligible;
+  const poolBase = tierFiltered.length ? tierFiltered : eligible;
 
   const prevId = (input.previousRoutedModelId || '').trim();
   const previousRaw = prevId
@@ -973,9 +1260,9 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
           normalizeModelId(m.id) === normalizeModelId(prevId),
       )
     : undefined;
-  // Stickiness must break immediately when the prior model/vendor is newly excluded.
   const previous =
     previousRaw &&
+    poolBase.some((m) => m.id === previousRaw.id) &&
     isModelAllowed(
       {
         id: previousRaw.id,
@@ -985,7 +1272,7 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
         isLongContext: previousRaw.isLongContext,
         isPrism: previousRaw.isPrism,
       },
-      input.exclusions,
+      exclusions,
       { forAuto: true },
     )
       ? previousRaw
@@ -1002,6 +1289,9 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
       complexity,
       profile,
       previousRoutedProfile: input.previousRoutedProfile,
+      telemetry: telem,
+      minTier,
+      forceReleaseSticky: escalated,
     }) &&
     previous
   ) {
@@ -1014,24 +1304,49 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
       intentLane,
       reason: `sticky follow-up · kept ${previous.label || previous.shortId} (tier ${previous.tier})`,
       stickyReused: true,
+      escalated,
     };
   }
 
-  // Fast-lane preferred models first (still within exclusion-filtered eligible set).
-  let picked = pickPreferredModel(eligible, lanePrefs.prefer, lanePrefs.tiers);
-  let chosenTier: ModelTier | undefined = picked?.tier;
+  // Prefer cliff-safe flat-rate models when past Haiku cliff.
+  let prefer = lanePrefs.prefer.slice();
+  let preferTiers = lanePrefs.tiers.slice();
+  if ((telem?.totalTokens ?? 0) >= HAIKU_CLIFF_TOKENS) {
+    prefer = [/gemini-4-flash/i, /gpt-6-1-sol/i, /gpt-6-sol/i, ...prefer];
+    // Flash / sol are Tier 2 — open the prefer pool so cliff prefs can win.
+    preferTiers = [...new Set<ModelTier>([2, ...preferTiers])];
+  }
+  if (readOnly) {
+    prefer = [/gemini-4-flash/i, /claude-sonnet-5-5/i, ...prefer];
+    preferTiers = [...new Set<ModelTier>([2, 3, ...preferTiers])];
+  }
+  if (minTier) {
+    preferTiers = preferTiers.filter((t) => t >= minTier);
+    if (!preferTiers.length) preferTiers = [minTier, 3, 4].filter((t) => t >= minTier) as ModelTier[];
+  }
 
+  let picked = pickPreferredModel(poolBase, prefer, preferTiers);
+  // Latency EMA tie-break only when we have observed samples (never override prefer by version).
+  if (picked) {
+    const peers = poolBase.filter((m) => m.tier === picked!.tier);
+    const anyStats = peers.some((m) => (getModelLatencyStat(m.id)?.samples ?? 0) > 0);
+    if (anyStats) {
+      picked = pickByLatencyTieBreak(peers) || picked;
+    }
+  }
+
+  let chosenTier: ModelTier | undefined = picked?.tier;
   if (!picked) {
     chosenTier = walkTiers(profile, targetTier, byTier) ?? targetTier;
-    const pool = byTier.get(chosenTier) ?? eligible;
+    const pool = byTier.get(chosenTier) ?? poolBase;
     picked =
-      pickBestInTier(pool, taskKind, input.hasImages) ||
-      pickBestInTier(eligible, taskKind, input.hasImages);
+      pickByLatencyTieBreak(pool) ||
+      pickBestInTier(pool, taskKind, hasImages) ||
+      pickBestInTier(poolBase, taskKind, hasImages);
   }
 
   if (!picked) {
-    // Eligible set was non-empty but pick failed — still never fall back to Prism/catalog[0].
-    if (fallback && fallbackAllowedForAuto(fallback, input.exclusions)) {
+    if (fallback && fallbackAllowedForAuto(fallback, exclusions)) {
       return {
         resolvedModelId: fallback,
         resolvedEffort: effort,
@@ -1041,6 +1356,7 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
         intentLane,
         reason: 'no eligible pick · fallback',
         stickyReused: false,
+        escalated,
       };
     }
     return blockedResult({
@@ -1052,9 +1368,15 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
   }
 
   const tierNote =
-    chosenTier === targetTier || lanePrefs.tiers.includes(picked.tier)
+    chosenTier === targetTier || preferTiers.includes(picked.tier)
       ? `tier ${picked.tier}`
       : `tier ${picked.tier} (target ${targetTier} empty)`;
+  const tags = [
+    escalated ? '(escalated)' : '',
+    telem?.temporaryExcludedVendors?.length ? '(failover)' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   return {
     resolvedModelId: picked.id,
@@ -1063,10 +1385,15 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
     complexity,
     taskKind,
     intentLane,
-    reason: `Fast lane (${intentLane}) · ${LANE_BLURB[intentLane]} · ${autoProfileLabel(profile)} · ${tierNote} · ${picked.label || picked.shortId}`,
+    reason: `Fast lane (${intentLane}) · ${LANE_BLURB[intentLane]} · ${autoProfileLabel(profile)} · ${tierNote} · ${picked.label || picked.shortId}${tags ? ` ${tags}` : ''}`,
     stickyReused: false,
+    escalated,
+    failover: Boolean(telem?.temporaryExcludedVendors?.length),
   };
 }
+
+/** Alias used by host failover / docs. */
+export const selectAutoModel = routeTurn;
 
 /** Map router effort onto a ThinkingEffort the catalog understands. */
 export function routerEffortToThinking(effort: RouterEffort): ThinkingEffort {
@@ -1181,6 +1508,10 @@ export class CrossVendorModelRouter implements ModelRouter {
       exclusions,
       fallbackModelId: safeFallback || undefined,
       stickinessEnabled: req.stickinessEnabled ?? cfg.stickinessEnabled ?? true,
+      telemetry: {
+        ...req.telemetry,
+        attachmentPaths: req.telemetry?.attachmentPaths ?? req.attachedFiles,
+      },
     });
 
     if (routed.blocked || !routed.resolvedModelId.trim()) {
@@ -1197,6 +1528,8 @@ export class CrossVendorModelRouter implements ModelRouter {
         taskKind: routed.taskKind,
         intentLane: routed.intentLane,
         stickyReused: false,
+        escalated: routed.escalated,
+        failover: routed.failover,
         blocked: true,
         error,
       };
@@ -1224,6 +1557,8 @@ export class CrossVendorModelRouter implements ModelRouter {
       taskKind: routed.taskKind,
       intentLane: routed.intentLane,
       stickyReused: routed.stickyReused,
+      escalated: routed.escalated,
+      failover: routed.failover,
     };
   }
 }

@@ -15,6 +15,8 @@ export interface OpenTabComposerPrefs {
   lastRoutedModelId?: string;
   /** Auto profile that produced lastRoutedModelId (stickiness resets on profile change). */
   lastRoutedProfile?: string;
+  /** Tier of lastRoutedModelId (correction escalation). */
+  lastRoutedTier?: 1 | 2 | 3 | 4;
   /** Auto turns completed on this tab (for cache-aware stickiness). */
   autoTurnIndex?: number;
 }
@@ -51,6 +53,9 @@ export class OpenTabPrefsStore {
     }
     if (value.lastRoutedProfile) {
       next.lastRoutedProfile = value.lastRoutedProfile;
+    }
+    if (value.lastRoutedTier === 1 || value.lastRoutedTier === 2 || value.lastRoutedTier === 3 || value.lastRoutedTier === 4) {
+      next.lastRoutedTier = value.lastRoutedTier;
     }
     if (typeof value.autoTurnIndex === 'number') {
       next.autoTurnIndex = value.autoTurnIndex;

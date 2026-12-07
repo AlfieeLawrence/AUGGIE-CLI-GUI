@@ -8,6 +8,7 @@ import {
   formatSessionStatsCost,
   formatSessionTotalsLabel,
   formatTokenCount,
+  getLearnedMaxContextByModel,
   parseJsonlSessionUsage,
   resolveSessionTelemetry,
   tokensFromUsage,
@@ -80,6 +81,8 @@ test('Auggie 1.2.3 jsonl: totalTokens + detailedContextUsage → 1.8% / 1.0M, br
   // cost.total === 0 → no displayable cost (never mislabeled as cr)
   assert.equal(parsed.cost, undefined);
   assert.equal(parsed.costSum, undefined);
+  // detailedContextUsage.maxContextTokens populates the learned map for Auto guards.
+  assert.equal(getLearnedMaxContextByModel().get('claude-opus-5-5'), 1_000_000);
 });
 
 test('sessions-v2/--workspace--/<uuid>.jsonl resolve + null credits → no bogus cr', async () => {

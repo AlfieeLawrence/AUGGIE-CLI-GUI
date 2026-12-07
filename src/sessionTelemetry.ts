@@ -33,6 +33,10 @@ export type SessionTelemetry = {
   failureReason?: string;
   breakdown?: ContextBreakdown;
   sessionTotals?: SessionTokenTotals;
+  /** cacheRead + cacheWrite from session totals (router Cache-TTL stickiness). */
+  cachedTokens?: number;
+  /** Latest assistant message timestamp from jsonl when present. */
+  lastAssistantTimestampMs?: number;
 };
 
 export type JsonlSessionUsage = ParsedUsage & {
@@ -40,6 +44,7 @@ export type JsonlSessionUsage = ParsedUsage & {
   modelId?: string;
   breakdown?: ContextBreakdown;
   sessionTotals?: SessionTokenTotals;
+  lastAssistantTimestampMs?: number;
 };
 
 const STATS_DEBOUNCE_MS = 400;
@@ -54,13 +59,39 @@ let modelWindows = new Map<string, number>();
 let modelWindowsAt = 0;
 const MODEL_WINDOW_TTL_MS = 12 * 60 * 60 * 1000;
 
+/**
+ * Learned maxContextTokens by concrete model id from sessions-v2
+ * `detailedContextUsage.maxContextTokens` (and optional model-list hydrate).
+ */
+let learnedMaxContextByModel = new Map<string, number>();
+
 export function clearSessionTelemetryCaches(): void {
   modelWindows = new Map();
   modelWindowsAt = 0;
+  learnedMaxContextByModel = new Map();
   jsonlPathCache.clear();
   lastStatsAt = 0;
   lastStatsKey = '';
   lastStatsResult = undefined;
+}
+
+/** Snapshot of learned context windows for Auto ratio-based guards. */
+export function getLearnedMaxContextByModel(): Map<string, number> {
+  return new Map(learnedMaxContextByModel);
+}
+
+/** Record / refresh a learned maxContextTokens for a concrete model. */
+export function rememberLearnedMaxContext(
+  modelId: string | undefined,
+  maxContextTokens: number | undefined,
+): void {
+  const key = normalizeModelId(modelId);
+  if (!key || maxContextTokens == null || !Number.isFinite(maxContextTokens) || maxContextTokens <= 0) {
+    return;
+  }
+  learnedMaxContextByModel.set(key, maxContextTokens);
+  modelWindows.set(key, maxContextTokens);
+  modelWindowsAt = Date.now();
 }
 
 export function normalizeModelId(id: string | undefined): string {
@@ -469,6 +500,7 @@ export function parseJsonlSessionUsage(jsonlText: string): JsonlSessionUsage {
   let lastAssistantUsage: Record<string, unknown> | undefined;
   let lastDetailed: Record<string, unknown> | undefined;
   let lastModelId: string | undefined;
+  let lastAssistantTimestampMs: number | undefined;
   let costSum = 0;
   let sawPositiveCost = false;
   const sessionTotals: SessionTokenTotals = {
@@ -560,6 +592,20 @@ export function parseJsonlSessionUsage(jsonlText: string): JsonlSessionUsage {
           ? (message.detailedContextUsage as Record<string, unknown>)
           : undefined;
       lastDetailed = detailed;
+      const ts = firstFinite(
+        message.timestamp,
+        message.timestampMs,
+        message.createdAt,
+        message.created_at,
+        rec.raw.timestamp,
+        rec.raw.timestampMs,
+        rec.raw.createdAt,
+        rec.raw.created_at,
+      );
+      if (ts != null) {
+        // Accept seconds or milliseconds.
+        lastAssistantTimestampMs = ts < 1_000_000_000_000 ? ts * 1000 : ts;
+      }
     }
   }
 
@@ -574,6 +620,9 @@ export function parseJsonlSessionUsage(jsonlText: string): JsonlSessionUsage {
     lastAssistantUsage?.contextSize,
     lastAssistantUsage?.context_size,
   );
+  if (lastModelId && size != null) {
+    rememberLearnedMaxContext(lastModelId, size);
+  }
   const breakdown = parseBreakdown(lastDetailed);
   const out: JsonlSessionUsage = {
     sessionTotals,
@@ -589,6 +638,7 @@ export function parseJsonlSessionUsage(jsonlText: string): JsonlSessionUsage {
   }
   if (lastModelId) out.modelId = lastModelId;
   if (breakdown) out.breakdown = breakdown;
+  if (lastAssistantTimestampMs != null) out.lastAssistantTimestampMs = lastAssistantTimestampMs;
   return out;
 }
 
@@ -749,6 +799,13 @@ export async function resolveSessionTelemetry(options: {
       (used != null && size != null && size > 0
         ? formatPctNumber((used / size) * 100)
         : undefined);
+    const totals = jsonlParsed?.sessionTotals;
+    const cachedTokens = totals
+      ? (totals.cacheRead || 0) + (totals.cacheWrite || 0)
+      : undefined;
+    if (jsonlParsed?.modelId && size != null) {
+      rememberLearnedMaxContext(jsonlParsed.modelId, size);
+    }
     return {
       contextPct: pct,
       contextUsed: used,
@@ -758,7 +815,9 @@ export async function resolveSessionTelemetry(options: {
       modelId: jsonlParsed?.modelId || options.modelId,
       jsonlPathFound: jsonlPath,
       breakdown: jsonlParsed?.breakdown,
-      sessionTotals: jsonlParsed?.sessionTotals,
+      sessionTotals: totals,
+      cachedTokens,
+      lastAssistantTimestampMs: jsonlParsed?.lastAssistantTimestampMs,
       failureReason:
         pct == null
           ? parseError || (jsonlPath ? 'context_pct_unavailable' : 'jsonl_not_found')
@@ -773,6 +832,11 @@ export async function resolveSessionTelemetry(options: {
     failureReason: !jsonlPath ? 'jsonl_not_found' : parseError || 'no_usage_or_cost',
     breakdown: jsonlParsed?.breakdown,
     sessionTotals: jsonlParsed?.sessionTotals,
+    cachedTokens: jsonlParsed?.sessionTotals
+      ? (jsonlParsed.sessionTotals.cacheRead || 0) +
+        (jsonlParsed.sessionTotals.cacheWrite || 0)
+      : undefined,
+    lastAssistantTimestampMs: jsonlParsed?.lastAssistantTimestampMs,
   };
 }
 

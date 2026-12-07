@@ -3113,6 +3113,21 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     case 'files:picked':
       insertPickedFiles(msg.files);
       break;
+    case 'composer:attachSelection': {
+      const chip = String(msg.chip || '').trim();
+      if (chip) {
+        state.attachedPills = [...new Set([...state.attachedPills, chip])];
+        renderAttachStrip();
+      }
+      const slice = String(msg.selectedText || '');
+      if (slice && !textarea.value.includes(slice.slice(0, Math.min(80, slice.length)))) {
+        const block = chip ? `\`\`\`${chip}\n${slice.trimEnd()}\n\`\`\`\n\n` : `${slice.trimEnd()}\n\n`;
+        textarea.value = `${textarea.value}${textarea.value && !textarea.value.endsWith('\n') ? '\n' : ''}${block}`;
+        autosize();
+      }
+      textarea.focus();
+      break;
+    }
     case 'composer:hint': {
       const hint = msg.message?.trim();
       const span = composerHint.querySelector('span');

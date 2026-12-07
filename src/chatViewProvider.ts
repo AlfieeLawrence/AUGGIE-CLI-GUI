@@ -36,15 +36,29 @@ import {
 } from './composerEffort';
 import { updateExtConfigIfChanged } from './extensionConfig';
 import {
+  buildSelectionAttachment,
+  failedVendorForModel,
+  formatSelectionPromptBlock,
+  mergeFailoverTelemetry,
+  shouldAttemptAutoFailover,
+  type SelectionAttachment,
+} from './autoTurnHelpers';
+import {
   CrossVendorModelRouter,
   detectHasImages,
   evaluateSendRouteDecision,
   filterCatalogForAuto,
   normalizeAutoProfile,
+  normalizeModelId,
   classifyModelCatalog,
+  classifyOneModel,
+  recordModelLatency,
   type ModelRouter,
+  type ModelTier,
   type RouterExclusions,
   type RouterRuntimeConfig,
+  type RouterTelemetrySnapshot,
+  type TurnRouteDecision,
 } from './modelRouter';
 import {
   countAllowedAutoCandidates,
@@ -95,6 +109,8 @@ import {
   findSessionJsonlPath,
   formatContextLabel,
   formatSessionTotalsLabel,
+  getLearnedMaxContextByModel,
+  rememberLearnedMaxContext,
   resolveSessionTelemetry,
   type ContextBreakdown,
   type SessionTokenTotals,
@@ -222,6 +238,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /** Per-tab Terminal handoff banner state — never a global boolean. */
   private handedOffTabs: Record<string, HandedOffTabState> = {};
   private terminalCloseSub?: vscode.Disposable;
+  /** Last assistant completion time (Cache-TTL stickiness). */
+  private lastAssistantTimestampMs?: number;
+  /** Pending Cmd/Ctrl+L selection slices awaiting the next send. */
+  private pendingSelectionAttachments: SelectionAttachment[] = [];
+  /** Auto-turn safety flags for same-turn failover. */
+  private turnHasEmittedAssistantText = false;
+  private turnHasExecutedMutatingTool = false;
+  private turnStartedAtMs = 0;
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.threads = new ThreadStore(context);
@@ -626,6 +650,70 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /**
+   * Cmd/Ctrl+L: focus Auggie chat and attach the editor selection as a compact
+   * `filename:start-end` chip + selected line slice (never the whole file).
+   */
+  async sendSelectionToChat(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.selection.isEmpty) {
+      void vscode.window.showWarningMessage('Auggie: select text in the editor first.');
+      return;
+    }
+    await this.ensureStarted();
+    await vscode.commands.executeCommand('auggieChat.sidebarView.focus');
+    const doc = editor.document;
+    const startLine = editor.selection.start.line + 1;
+    const endLine = editor.selection.end.line + 1;
+    const selectedText = doc.getText(editor.selection);
+    const att = buildSelectionAttachment({
+      filePath: doc.uri.fsPath,
+      startLine,
+      endLine,
+      selectedText,
+    });
+    this.pendingSelectionAttachments = [
+      ...this.pendingSelectionAttachments.filter((a) => a.chip !== att.chip),
+      att,
+    ];
+    this.post({
+      type: 'composer:attachSelection',
+      chip: att.chip,
+      selectedText: att.selectedText,
+      lineCount: att.lineCount,
+    });
+  }
+
+  private buildRouterTelemetry(input: {
+    attachedFiles: string[];
+    previousTier?: ModelTier;
+    temporaryExcludedVendors?: string[];
+    estimatedAttachmentTokens?: number;
+  }): RouterTelemetrySnapshot {
+    const cachedFromTotals = this.sessionTotals
+      ? (this.sessionTotals.cacheRead || 0) + (this.sessionTotals.cacheWrite || 0)
+      : undefined;
+    const selectionTokens = this.pendingSelectionAttachments.reduce(
+      (sum, a) => sum + a.estimatedTokens,
+      0,
+    );
+    return {
+      totalTokens: this.contextUsed,
+      cachedTokens: cachedFromTotals,
+      lastAssistantTimestampMs: this.lastAssistantTimestampMs,
+      learnedMaxContextByModel: getLearnedMaxContextByModel(),
+      estimatedAttachmentTokens:
+        (input.estimatedAttachmentTokens ?? 0) + selectionTokens,
+      permissionPreset: this.permissionPreset,
+      attachmentPaths: [
+        ...input.attachedFiles,
+        ...this.pendingSelectionAttachments.map((a) => a.chip),
+      ],
+      previousTier: input.previousTier,
+      temporaryExcludedVendors: input.temporaryExcludedVendors,
+    };
+  }
+
   resolveWebviewView(
     webviewView: vscode.WebviewView,
     _context: vscode.WebviewViewResolveContext,
@@ -960,6 +1048,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             this.currentAssistant = '';
           }
           this.currentAssistant += delta;
+          if (delta.trim()) {
+            this.turnHasEmittedAssistantText = true;
+          }
           this.post({ type: 'stream:chunk', turnId, delta });
         },
         onStep: (event) => this.handleStepEvent(event),
@@ -1242,8 +1333,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     const tabPrefs = this.openTabPrefs.get(threadId);
     const runtimeCfg = this.readRouterRuntimeConfig();
-    const decision = this.router.resolveBeforeTurn({
-      prompt: msg.text,
+    const selectionAtts = this.pendingSelectionAttachments.slice();
+    const selectionTokens = selectionAtts.reduce((sum, a) => sum + a.estimatedTokens, 0);
+    const routerTelemetry = this.buildRouterTelemetry({
+      attachedFiles: msg.attachedFiles,
+      previousTier: autoProfile ? tabPrefs?.lastRoutedTier : undefined,
+      estimatedAttachmentTokens: selectionTokens,
+    });
+    // Include selection slice text in the routed prompt (chip paths stay UI-only).
+    const selectionBlocks = selectionAtts.map(formatSelectionPromptBlock);
+    const routePrompt = [msg.text, ...selectionBlocks].filter(Boolean).join('\n\n');
+
+    let decision = this.router.resolveBeforeTurn({
+      prompt: routePrompt,
       attachedFiles: msg.attachedFiles,
       currentModel: this.activeModel,
       manualModel: selection,
@@ -1257,6 +1359,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       stickinessEnabled: runtimeCfg.stickinessEnabled,
       exclusions: runtimeCfg.exclusions,
       fallbackModelId: this.catalog.defaultModelId,
+      telemetry: routerTelemetry,
     });
 
     const gate = evaluateSendRouteDecision(decision);
@@ -1286,7 +1389,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const thinkingForAcp = autoProfile
       ? decision.thinking || undefined
       : decision.thinking || effort || undefined;
-    const switchResult = await this.transport.setModelBeforeTurn(
+    let switchResult = await this.transport.setModelBeforeTurn(
       decision.model,
       thinkingForAcp,
       {
@@ -1304,9 +1407,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.activeModel = autoProfile;
       // Preserve stored manual effort — never replace with router advisory / "auto".
       this.activeEffort = effort;
+      const routedTier =
+        decision.tier === 1 || decision.tier === 2 || decision.tier === 3 || decision.tier === 4
+          ? decision.tier
+          : classifyOneModel(decision.model).tier;
       this.openTabPrefs.update(threadId, {
         lastRoutedModelId: decision.model,
         lastRoutedProfile: autoProfile,
+        lastRoutedTier: routedTier,
         autoTurnIndex: (tabPrefs?.autoTurnIndex ?? 0) + 1,
         effort,
       });
@@ -1323,6 +1431,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           tier: decision.tier,
           complexity: decision.complexity,
           stickyReused: Boolean(decision.stickyReused),
+          escalated: Boolean(decision.escalated),
+          failover: Boolean(decision.failover),
           thoughtApplied: Boolean(switchResult.thoughtApplied),
           reason: decision.reason,
           excludedVendors: excl?.excludedVendors ?? [],
@@ -1349,6 +1459,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.currentTurnId = turnId;
     this.currentAssistant = '';
     this.currentTurnSteps.clear();
+    this.turnHasEmittedAssistantText = false;
+    this.turnHasExecutedMutatingTool = false;
+    this.turnStartedAtMs = Date.now();
     this.runningThreadId = threadId;
     this.threads.appendMessage(threadId, { role: 'user', text: msg.text, turnId });
     this.pushThreads();
@@ -1356,9 +1469,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Snapshot on-disk baselines before Auggie runs (never dirty TextDocument buffers).
     this.turnEditPaths.clear();
     const root = this.workspaceRoot();
+    const selectionChips = new Set(selectionAtts.map((a) => a.chip));
     const attachedAbs = msg.attachedFiles
       .map((f) => f.trim().replace(/^@/, ''))
       .filter(Boolean)
+      .filter((f) => !selectionChips.has(f))
       .map((f) => resolveAttachmentPath(f, root));
     await this.review?.startTurn({ attachedPaths: attachedAbs });
     this.maybeHintUnsavedActiveEditor();
@@ -1370,17 +1485,57 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const attachments = msg.attachedFiles
       .map((f) => f.trim())
       .filter(Boolean)
+      .filter((f) => !selectionChips.has(f.replace(/^@/, '')))
       .map((f) => (f.startsWith('@') ? f : `@${f}`));
-    const prompt = [msg.text.trim(), ...attachments].filter(Boolean).join('\n');
+    const prompt = [msg.text.trim(), ...selectionBlocks, ...attachments]
+      .filter(Boolean)
+      .join('\n');
+    this.pendingSelectionAttachments = [];
 
     const expectedSessionId = this.resolveThread(threadId)?.nativeSessionId;
     try {
       await this.transport.sendTurn(turnId, prompt, { expectedSessionId });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      acpLog.warn('sendTurn blocked / failed', { threadId, expectedSessionId, message });
-      this.post({ type: 'error:banner', message, recoverable: true });
+      const failoverDecision = await this.maybeFailoverAndRetry({
+        autoProfile,
+        threadId,
+        turnId,
+        prompt,
+        routePrompt,
+        msgText: msg.text,
+        attachedFiles: msg.attachedFiles,
+        effort,
+        expectedSessionId,
+        failedModelId: decision.model,
+        errorMessage: message,
+        baseTelemetry: routerTelemetry,
+        runtimeCfg,
+      });
+      if (failoverDecision) {
+        decision = failoverDecision;
+        this.lastRouteReason = decision.reason;
+        this.lastResolvedModelId = decision.model;
+      } else {
+        acpLog.warn('sendTurn blocked / failed', { threadId, expectedSessionId, message });
+        this.post({ type: 'error:banner', message, recoverable: true });
+        if (decision.model) {
+          recordModelLatency(decision.model, {
+            latencyMs: Math.max(0, Date.now() - this.turnStartedAtMs),
+            error: true,
+          });
+        }
+      }
     } finally {
+      if (this.currentAssistant.trim() && decision.model) {
+        recordModelLatency(decision.model, {
+          latencyMs: Math.max(0, Date.now() - this.turnStartedAtMs),
+          error: false,
+        });
+      }
+      if (this.currentAssistant.trim()) {
+        this.lastAssistantTimestampMs = Date.now();
+      }
       this.finalizeAssistantTurn();
       await this.review?.endTurn([...this.turnEditPaths]);
       this.turnEditPaths.clear();
@@ -1404,6 +1559,108 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.refreshStats({ preferAcpUsage: this.transport.didReportUsageThisTurn });
       this.post({ type: 'composer:hint' });
       this.postTurnState('idle', decision.reason);
+    }
+  }
+
+  /**
+   * Safe Auto failover: only when zero assistant text and zero mutating tools,
+   * then set_config_option(fallback) before retrying session/prompt.
+   */
+  private async maybeFailoverAndRetry(input: {
+    autoProfile: ReturnType<typeof normalizeAutoProfile>;
+    threadId: string;
+    turnId: string;
+    prompt: string;
+    routePrompt: string;
+    msgText: string;
+    attachedFiles: string[];
+    effort: ThinkingEffort;
+    expectedSessionId?: string;
+    failedModelId: string;
+    errorMessage: string;
+    baseTelemetry: RouterTelemetrySnapshot;
+    runtimeCfg: RouterRuntimeConfig;
+  }): Promise<TurnRouteDecision | undefined> {
+    if (
+      !shouldAttemptAutoFailover({
+        isAuto: Boolean(input.autoProfile),
+        hasEmittedAssistantText: this.turnHasEmittedAssistantText,
+        hasExecutedMutatingTool: this.turnHasExecutedMutatingTool,
+        errorMessage: input.errorMessage,
+      })
+    ) {
+      return undefined;
+    }
+    const failedVendor = failedVendorForModel(input.failedModelId);
+    if (!failedVendor) {
+      return undefined;
+    }
+    const failoverTelem = mergeFailoverTelemetry(input.baseTelemetry, failedVendor);
+    const retry = this.router.resolveBeforeTurn({
+      prompt: input.routePrompt,
+      attachedFiles: input.attachedFiles,
+      currentModel: this.activeModel,
+      manualModel: input.autoProfile || this.activeModel,
+      thinkingEffort: input.autoProfile ? undefined : input.effort,
+      contextPercent: this.contextPct ?? 0,
+      turnIndex: this.openTabPrefs.get(input.threadId)?.autoTurnIndex ?? 0,
+      previousRoutedModelId: undefined,
+      previousRoutedProfile: input.autoProfile || undefined,
+      hasImages: detectHasImages(input.attachedFiles, input.msgText),
+      stickinessEnabled: false,
+      exclusions: input.runtimeCfg.exclusions,
+      fallbackModelId: this.catalog.defaultModelId,
+      telemetry: failoverTelem,
+    });
+    if (evaluateSendRouteDecision(retry).abort || !retry.model.trim()) {
+      return undefined;
+    }
+    if (normalizeModelId(retry.model) === normalizeModelId(input.failedModelId)) {
+      return undefined;
+    }
+    acpLog.warn('auto.failover.retry', {
+      failedModel: input.failedModelId,
+      failedVendor,
+      fallbackModel: retry.model,
+      reason: retry.reason,
+    });
+    // Explicit session/set_config_option BEFORE session/prompt retry.
+    await this.transport.setModelBeforeTurn(
+      retry.model,
+      input.autoProfile ? retry.thinking || undefined : retry.thinking || input.effort || undefined,
+      {
+        allowRespawn: false,
+        persistThinkingHint: !input.autoProfile,
+      },
+    );
+    if (input.autoProfile) {
+      const routedTier =
+        retry.tier === 1 || retry.tier === 2 || retry.tier === 3 || retry.tier === 4
+          ? retry.tier
+          : classifyOneModel(retry.model).tier;
+      this.openTabPrefs.update(input.threadId, {
+        lastRoutedModelId: retry.model,
+        lastRoutedProfile: input.autoProfile,
+        lastRoutedTier: routedTier,
+      });
+    }
+    this.lastRouteReason = retry.reason;
+    this.lastResolvedModelId = retry.model;
+    this.postTurnState('running', retry.reason);
+    try {
+      await this.transport.sendTurn(input.turnId, input.prompt, {
+        expectedSessionId: input.expectedSessionId,
+      });
+      return { ...retry, failover: true };
+    } catch (retryErr) {
+      const retryMessage = retryErr instanceof Error ? retryErr.message : String(retryErr);
+      acpLog.warn('auto.failover.retry_failed', { message: retryMessage });
+      this.post({ type: 'error:banner', message: retryMessage, recoverable: true });
+      recordModelLatency(retry.model, {
+        latencyMs: Math.max(0, Date.now() - this.turnStartedAtMs),
+        error: true,
+      });
+      return { ...retry, failover: true };
     }
   }
 
@@ -1573,6 +1830,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     upsertStep(this.currentTurnSteps, step);
     if (step.kind === 'edit' && step.path) {
       this.turnEditPaths.add(step.path);
+      this.turnHasExecutedMutatingTool = true;
+    } else if (/write|edit|apply_patch|str_replace/i.test(event.toolName || '')) {
+      this.turnHasExecutedMutatingTool = true;
     }
     const ownerThreadId = this.runningThreadId || this.activeThreadId;
     if (ownerThreadId && this.currentTurnId) {
@@ -3753,6 +4013,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     else if (telem.source !== 'acp') this.contextUsed = undefined;
     if (telem.contextSize != null) this.contextSize = telem.contextSize;
     else if (telem.source !== 'acp') this.contextSize = undefined;
+    if (telem.lastAssistantTimestampMs != null) {
+      this.lastAssistantTimestampMs = telem.lastAssistantTimestampMs;
+    }
+    if (telem.modelId && telem.contextSize != null) {
+      rememberLearnedMaxContext(telem.modelId, telem.contextSize);
+    } else if (this.lastResolvedModelId && this.contextSize != null) {
+      rememberLearnedMaxContext(this.lastResolvedModelId, this.contextSize);
+    }
     // Cost is only set when Auggie reports a real value — never invent `cr` from tokens.
     if (telem.source === 'acp') {
       if (telem.cost) this.cost = telem.cost;
@@ -3796,6 +4064,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (hint.phase === 'start') {
       await this.review.snapshotPath(hint.path, `acp-tool:${hint.kind || 'edit'}`);
       this.turnEditPaths.add(hint.path);
+      this.turnHasExecutedMutatingTool = true;
       return;
     }
     if (hint.phase === 'diff') {

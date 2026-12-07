@@ -42,6 +42,8 @@
     "src/defaults.test.ts",
     "src/modelRouter.ts",
     "src/modelRouter.test.ts",
+    "src/autoTurnHelpers.ts",
+    "src/autoTurnHelpers.test.ts",
     "src/routerExclusions.ts",
     "src/routerExclusions.test.ts",
     "src/composerEffort.ts",
