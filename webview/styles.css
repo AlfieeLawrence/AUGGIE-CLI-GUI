@@ -1691,3 +1691,127 @@ button, select, textarea, input {
 .step-card:hover {
   background: var(--surface-hover) !important;
 }
+
+/* ── Subagent live outline + inspect drawer ───────────────────────── */
+.step-card.agent .agent-summary {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+}
+.step-card.agent .agent-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.step-card.agent .agent-chevron {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  opacity: 0.75;
+}
+.status-dot.pulse {
+  animation: agent-pulse 1.2s ease-in-out infinite;
+}
+@keyframes agent-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+
+.subagent-drawer {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px 14px;
+  overflow: auto;
+  background: var(--vscode-sideBar-background, #1e1e1e);
+  border-top: 1px solid var(--border);
+}
+.subagent-drawer.hidden { display: none; }
+.subagent-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-bottom: 6px;
+  background: inherit;
+}
+.subagent-back {
+  font-weight: 600;
+  margin-right: auto;
+}
+.subagent-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--vscode-foreground);
+  background: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
+}
+.subagent-status {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  text-transform: lowercase;
+}
+.subagent-status.running {
+  color: var(--vscode-progressBar-background, #3794ff);
+  background: color-mix(in srgb, var(--vscode-progressBar-background, #3794ff) 16%, transparent);
+}
+.subagent-status.completed {
+  color: var(--ok, #3fb950);
+  background: color-mix(in srgb, var(--ok, #3fb950) 14%, transparent);
+}
+.subagent-status.failed {
+  color: var(--danger, #f85149);
+  background: color-mix(in srgb, var(--danger, #f85149) 14%, transparent);
+}
+.subagent-duration { font-size: 11px; }
+.subagent-task-card,
+.subagent-stream {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  background: color-mix(in srgb, var(--vscode-editor-background, #1e1e1e) 70%, transparent);
+}
+.subagent-section-title {
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.subagent-task-body {
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.subagent-substeps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+.subagent-substep {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.subagent-output {
+  font-size: 12px;
+  line-height: 1.5;
+}

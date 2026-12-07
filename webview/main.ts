@@ -8,6 +8,7 @@ import type {
   SettingsView,
   StepKind,
   StepSummary,
+  SubagentRunView,
   ThinkingEffort,
   ThreadSummary,
   ToolDecision,
@@ -172,6 +173,10 @@ const state = {
   liveSteps: new Map<string, StepSummary>() as Map<string, StepState>,
   liveStepsOpen: true,
   liveTurnId: '' as string,
+  /** Subagent runs keyed by toolCallId (live + historical). */
+  subagentRuns: new Map<string, SubagentRunView>(),
+  inspectingSubagentId: undefined as string | undefined,
+  transcriptScrollBeforeInspect: 0,
   /** Blocking approvals — independent of step cards / collapse. */
   pendingApprovals: new PendingApprovalsStore(),
   /** Thread ids with unanswered approvals (amber tab dots). */
@@ -586,6 +591,11 @@ slashMenu.id = 'slash-menu';
 composerCard.append(attachStrip, textarea, footer, ctxPopover, suggest, slashMenu);
 composerWrap.append(composerHint, terminalBanner, composerCard, statusStrip);
 
+const subagentDrawer = el('div', 'subagent-drawer hidden') as HTMLDivElement;
+subagentDrawer.id = 'subagent-drawer';
+subagentDrawer.setAttribute('role', 'dialog');
+subagentDrawer.setAttribute('aria-label', 'Subagent history');
+
 app.append(
   tabBar,
   historyPanel,
@@ -597,6 +607,7 @@ app.append(
   reviewDock,
   approvalDock,
   composerWrap,
+  subagentDrawer,
 );
 showEmptyState();
 renderModelOptions();
@@ -890,6 +901,7 @@ function beginLiveTurn(): void {
   state.liveSteps.clear();
   state.liveStepsOpen = true;
   state.liveTurnId = '';
+  // Keep historical subagentRuns; only clear when a new live agent id arrives.
   liveStepsHost?.remove();
   liveStepsHost = null;
 }
@@ -1350,6 +1362,9 @@ function buildCollapsedSteps(steps: StepSummary[]): HTMLDivElement {
 
 function renderStepCard(step: StepState): HTMLElement {
   const kind: StepKind = step.kind ?? classifyStepKind(step);
+  if (kind === 'agent' || step.subagent) {
+    return renderAgentCard(step);
+  }
   if (kind === 'edit') {
     return renderEditCard(step);
   }
@@ -1358,6 +1373,138 @@ function renderStepCard(step: StepState): HTMLElement {
   }
   return renderToolCard(step);
 }
+
+function renderAgentCard(step: StepState): HTMLElement {
+  const card = el('div', `step-card agent ${step.status}`);
+  const summary = el('button', 'step-summary agent-summary') as HTMLButtonElement;
+  summary.type = 'button';
+  summary.title = step.subagent?.runStatus === 'running'
+    ? 'Subagent running'
+    : 'Click to inspect subagent history';
+  summary.appendChild(el('span', `status-dot${step.status === 'running' ? ' pulse' : ''}`));
+  summary.appendChild(el('span', 'prompt', '>_'));
+  const label =
+    step.label ||
+    `Agent (${step.subagent?.agentType || 'general-purpose'})`;
+  summary.appendChild(el('span', 'cmd agent-label', label));
+  summary.appendChild(el('span', 'agent-chevron', '›'));
+  summary.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openSubagentDrawer(step.callId);
+  });
+  card.appendChild(summary);
+  return card;
+}
+
+function openSubagentDrawer(subagentId: string): void {
+  const run = state.subagentRuns.get(subagentId);
+  if (!run) {
+    // Seed a stub from the step rail so the drawer still opens.
+    const step = state.liveSteps.get(subagentId) as StepState | undefined;
+    if (!step?.subagent) return;
+    state.subagentRuns.set(subagentId, {
+      subagentId,
+      agentType: step.subagent.agentType,
+      delegatedPrompt: '',
+      status: step.subagent.runStatus,
+      startedAt: Date.now() - (step.subagent.elapsedMs || 0),
+      completedAt:
+        step.subagent.runStatus === 'running'
+          ? undefined
+          : Date.now(),
+      streamLines: [],
+      subSteps: [],
+      outputMarkdown: '',
+      latestLine: step.subagent.latestLine,
+    });
+  }
+  state.transcriptScrollBeforeInspect = transcript.scrollTop;
+  state.inspectingSubagentId = subagentId;
+  renderSubagentDrawer();
+}
+
+function closeSubagentDrawer(): void {
+  state.inspectingSubagentId = undefined;
+  renderSubagentDrawer();
+  requestAnimationFrame(() => {
+    transcript.scrollTop = state.transcriptScrollBeforeInspect;
+  });
+}
+
+function formatElapsed(ms: number): string {
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s ? `${m}m ${s}s` : `${m}m`;
+}
+
+function renderSubagentDrawer(): void {
+  const id = state.inspectingSubagentId;
+  if (!id) {
+    subagentDrawer.classList.add('hidden');
+    subagentDrawer.innerHTML = '';
+    return;
+  }
+  const run = state.subagentRuns.get(id);
+  if (!run) {
+    subagentDrawer.classList.add('hidden');
+    return;
+  }
+  subagentDrawer.classList.remove('hidden');
+  subagentDrawer.innerHTML = '';
+
+  const top = el('div', 'subagent-top');
+  const back = el('button', 'text-btn subagent-back', '← Back to Chat') as HTMLButtonElement;
+  back.type = 'button';
+  back.addEventListener('click', () => closeSubagentDrawer());
+  const badge = el('span', 'subagent-badge', run.agentType || 'general-purpose');
+  const statusPill = el(
+    'span',
+    `subagent-status ${run.status}`,
+    run.status === 'running' ? 'running' : run.status === 'failed' ? 'failed' : 'completed',
+  );
+  const end = run.completedAt ?? Date.now();
+  const duration = el('span', 'subagent-duration muted', formatElapsed(end - run.startedAt));
+  top.append(back, badge, statusPill, duration);
+
+  const task = el('div', 'subagent-task-card');
+  task.appendChild(el('div', 'subagent-section-title', 'Task'));
+  task.appendChild(
+    el('div', 'subagent-task-body', run.delegatedPrompt || '—'),
+  );
+
+  const stream = el('div', 'subagent-stream');
+  stream.appendChild(el('div', 'subagent-section-title', 'Execution & Output'));
+  if (run.subSteps.length) {
+    const list = el('div', 'subagent-substeps');
+    for (const step of run.subSteps) {
+      const row = el('div', `subagent-substep ${step.status}`);
+      row.appendChild(el('span', 'status-dot'));
+      row.appendChild(el('span', '', step.label));
+      list.appendChild(row);
+    }
+    stream.appendChild(list);
+  }
+  const md = el('div', 'md subagent-output');
+  const html = renderMarkdownHtml(run.outputMarkdown || '');
+  if (html) {
+    md.innerHTML = html;
+    bindCodeCopyButtons(md);
+  } else {
+    md.textContent = run.outputMarkdown || (run.status === 'running' ? 'Waiting for output…' : '—');
+  }
+  stream.appendChild(md);
+
+  subagentDrawer.append(top, task, stream);
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.inspectingSubagentId) {
+    e.preventDefault();
+    closeSubagentDrawer();
+  }
+});
 
 function renderToolCard(step: StepState): HTMLElement {
   const card = el('div', `step-card ${step.status}`);
@@ -2708,6 +2855,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         path: msg.path ?? prev?.path,
         kind: msg.kind ?? prev?.kind,
         diffCounts: msg.diffCounts ?? prev?.diffCounts,
+        subagent: msg.subagent ?? prev?.subagent,
       });
       const updated = state.liveSteps.get(msg.callId) as StepState | undefined;
       if (updated) {
@@ -2716,8 +2864,28 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         if (toolName) updated.toolName = toolName;
         const argsPreview = msg.argsPreview ?? prev?.argsPreview;
         if (argsPreview) updated.argsPreview = argsPreview;
+        if (msg.subagent) updated.subagent = msg.subagent;
       }
       renderLiveSteps();
+      break;
+    }
+    case 'subagent:update': {
+      state.subagentRuns.set(msg.run.subagentId, msg.run);
+      if (state.inspectingSubagentId === msg.run.subagentId) {
+        renderSubagentDrawer();
+      }
+      break;
+    }
+    case 'subagent:sync': {
+      state.subagentRuns.clear();
+      for (const run of msg.runs || []) {
+        state.subagentRuns.set(run.subagentId, run);
+      }
+      if (state.inspectingSubagentId && !state.subagentRuns.has(state.inspectingSubagentId)) {
+        closeSubagentDrawer();
+      } else if (state.inspectingSubagentId) {
+        renderSubagentDrawer();
+      }
       break;
     }
     case 'approval:request':

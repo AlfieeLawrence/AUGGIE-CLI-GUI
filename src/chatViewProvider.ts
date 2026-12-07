@@ -90,6 +90,7 @@ import {
   readJsonlStat,
   readJsonlStatAsync,
 } from './sessionHistory';
+import { reconstructSubagentRunsFromJsonl } from './subagentTracker';
 import {
   findSessionJsonlPath,
   formatContextLabel,
@@ -962,6 +963,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.post({ type: 'stream:chunk', turnId, delta });
         },
         onStep: (event) => this.handleStepEvent(event),
+        onSubagent: (run) => {
+          this.post({
+            type: 'subagent:update',
+            turnId: this.currentTurnId || undefined,
+            run,
+          });
+        },
         // Dedicated approval dock — never depend on step-card classification for Allow/Deny.
         onPermission: (approval) => {
           const stamped = this.rememberApproval(approval);
@@ -1558,6 +1566,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     kind?: import('./stepSummary').StepKind;
     toolName?: string;
     argsPreview?: string;
+    subagent?: import('./stepSummary').StepSubagentMeta;
   }): void {
     // Persist only the lightweight StepSummary — never args payloads / stdout.
     const step = sanitizeStepSummary(event);
@@ -1580,6 +1589,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       toolName: event.toolName,
       // Live UI only — intentionally omitted from threadStore sanitizer.
       argsPreview: event.argsPreview,
+      subagent: step.subagent,
     });
   }
 
@@ -2045,6 +2055,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       mtimeMs: transcript.stat.mtimeMs,
       size: transcript.stat.size,
     });
+
+    // Reconstruct historical subagent runs for the inspect drawer.
+    try {
+      const jsonlText = fs.readFileSync(transcript.jsonlPath, 'utf8');
+      const runs = reconstructSubagentRunsFromJsonl(jsonlText);
+      if (this.activeThreadId === threadId) {
+        this.post({ type: 'subagent:sync', runs });
+      }
+    } catch {
+      // fail-silent
+    }
 
     this.pushThreads();
     if (this.activeThreadId === threadId) {

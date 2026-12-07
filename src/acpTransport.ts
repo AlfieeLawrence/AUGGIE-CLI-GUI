@@ -48,6 +48,10 @@ import {
 import { pickPermissionOptionIds } from './permissionOptions';
 import { pickDenyOptionId } from './sdkPermissionBridge';
 import { shouldSkipSessionResume } from './sessionBind';
+import {
+  formatSubagentOutlineLabel,
+  SubagentTracker,
+} from './subagentTracker';
 import { parseAcpUsageFields } from './usageParse';
 import { resolveAttachmentPath } from './fileMentions';
 
@@ -82,7 +86,11 @@ export interface AcpStepEvent {
   toolName?: string;
   /** Redacted args for live approval UI only — never write to threadStore. */
   argsPreview?: string;
+  /** Present for ACP subagent (`agent` / Task) tool calls. */
+  subagent?: import('./stepSummary').StepSubagentMeta;
 }
+
+export type AcpSubagentEvent = import('./subagentTracker').SubagentRun;
 
 export interface ModelSwitchResult {
   switched: boolean;
@@ -95,6 +103,8 @@ export interface ModelSwitchResult {
 export interface AcpTransportHandlers {
   onChunk: (turnId: string, delta: string) => void;
   onStep: (event: AcpStepEvent) => void;
+  /** Full subagent run snapshot for the inspect drawer (live updates). */
+  onSubagent?: (run: AcpSubagentEvent) => void;
   /** Dedicated approval UI — never rely on step-card classification for Allow/Deny. */
   onPermission: (approval: PendingApproval) => void;
   onPermissionResolved?: (requestId: string) => void;
@@ -171,6 +181,8 @@ export class AcpTransport {
   /** Absolute paths the user attached via `@` / paperclip for the in-flight turn. */
   private attachedReadAllowlist: string[] = [];
   private reviewFsBridge: AcpFsBridge | undefined;
+  /** Live subagent runs for the current ACP session/turn. */
+  private readonly subagents = new SubagentTracker();
 
   get isTurning(): boolean {
     return this.turning;
@@ -861,6 +873,7 @@ export class AcpTransport {
     this.turning = true;
     this.currentTurnId = turnId;
     this.seenToolCalls.clear();
+    this.subagents.clear();
     this.turnUpdateKinds.clear();
     this.usageReportedThisTurn = false;
 
@@ -1017,6 +1030,7 @@ export class AcpTransport {
     this.startGeneration += 1;
     this.sessionAllowedTools.clear();
     this.toolCallCache.clear();
+    this.subagents.clear();
     this.recentToolCalls.length = 0;
     try {
       await this.stop();
@@ -1629,6 +1643,48 @@ export class AcpTransport {
         }
 
         this.seenToolCalls.add(callId);
+
+        const rawInput = cached?.rawInput ?? update.rawInput;
+        const subagentRun = this.subagents.upsertFromToolCall({
+          toolCallId: callId,
+          name: toolName,
+          title,
+          rawInput,
+          status: statusRaw,
+          content: contentBlocks,
+          rawOutput: update.rawOutput,
+        });
+        if (subagentRun) {
+          const outline = formatSubagentOutlineLabel(subagentRun);
+          this.handlers?.onSubagent?.(subagentRun);
+          this.handlers?.onStep({
+            callId,
+            status:
+              subagentRun.status === 'failed'
+                ? 'error'
+                : subagentRun.status === 'completed'
+                  ? 'done'
+                  : 'running',
+            label: outline.text,
+            command: command || undefined,
+            path: filePath,
+            kind: 'agent',
+            toolName: toolName || 'agent',
+            subagent: {
+              agentType: subagentRun.agentType,
+              runStatus: subagentRun.status,
+              latestLine: subagentRun.latestLine,
+              stepCount: outline.stepCount,
+              elapsedMs: outline.elapsedMs,
+              durationMs:
+                subagentRun.completedAt != null
+                  ? Math.max(0, subagentRun.completedAt - subagentRun.startedAt)
+                  : undefined,
+            },
+          });
+          break;
+        }
+
         this.handlers?.onStep({
           callId,
           status,
@@ -1636,6 +1692,7 @@ export class AcpTransport {
           command: command || undefined,
           path: filePath,
           kind: stepKind,
+          toolName: toolName || undefined,
         });
         break;
       }

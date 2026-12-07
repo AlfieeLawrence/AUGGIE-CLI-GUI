@@ -1,10 +1,20 @@
 import type { StepStatus } from './types';
 
-export type StepKind = 'command' | 'read' | 'edit' | 'other';
+export type StepKind = 'command' | 'read' | 'edit' | 'other' | 'agent';
 
 export interface StepDiffCounts {
   additions?: number;
   deletions?: number;
+}
+
+/** Compact subagent outline metadata for the step rail (display-only). */
+export interface StepSubagentMeta {
+  agentType: string;
+  runStatus: 'running' | 'completed' | 'failed';
+  latestLine?: string;
+  stepCount?: number;
+  elapsedMs?: number;
+  durationMs?: number;
 }
 
 /**
@@ -19,6 +29,8 @@ export interface StepSummary {
   command?: string;
   path?: string;
   diffCounts?: StepDiffCounts;
+  /** Present when this step is an ACP subagent (`agent` / Task) invocation. */
+  subagent?: StepSubagentMeta;
 }
 
 const MAX_LABEL_CHARS = 240;
@@ -49,16 +61,20 @@ export function sanitizeStepSummary(input: {
   diffCounts?: StepDiffCounts;
   additions?: number;
   deletions?: number;
+  subagent?: StepSubagentMeta;
 }): StepSummary {
   const command = clip(input.command, MAX_COMMAND_CHARS);
   const path = clip(input.path, MAX_PATH_CHARS);
   const kind =
-    input.kind ??
-    classifyStepKind({
-      command,
-      path,
-      title: input.label,
-    });
+    input.kind === 'agent'
+      ? 'agent'
+      : input.kind ??
+        classifyStepKind({
+          command,
+          path,
+          title: input.label,
+          toolName: undefined,
+        });
   const additions = input.diffCounts?.additions ?? input.additions;
   const deletions = input.diffCounts?.deletions ?? input.deletions;
   const diffCounts =
@@ -75,14 +91,35 @@ export function sanitizeStepSummary(input: {
         }
       : undefined;
 
+  const subagent =
+    input.subagent && typeof input.subagent === 'object'
+      ? {
+          agentType: String(input.subagent.agentType || 'general-purpose').slice(0, 80),
+          runStatus: input.subagent.runStatus,
+          ...(input.subagent.latestLine
+            ? { latestLine: clip(input.subagent.latestLine, 120) }
+            : {}),
+          ...(typeof input.subagent.stepCount === 'number'
+            ? { stepCount: input.subagent.stepCount }
+            : {}),
+          ...(typeof input.subagent.elapsedMs === 'number'
+            ? { elapsedMs: input.subagent.elapsedMs }
+            : {}),
+          ...(typeof input.subagent.durationMs === 'number'
+            ? { durationMs: input.subagent.durationMs }
+            : {}),
+        }
+      : undefined;
+
   return {
     callId: String(input.callId),
-    kind,
+    kind: input.kind === 'agent' || subagent ? 'agent' : kind,
     label: clip(input.label, MAX_LABEL_CHARS) || command || path || 'Tool',
     status: input.status,
     ...(command ? { command } : {}),
     ...(path ? { path } : {}),
     ...(diffCounts && Object.keys(diffCounts).length ? { diffCounts } : {}),
+    ...(subagent ? { subagent } : {}),
   };
 }
 
@@ -125,6 +162,16 @@ export function classifyStepKind(input: {
   const toolName = (input.toolName ?? '').trim().toLowerCase();
   const title = (input.title ?? '').trim().toLowerCase();
   const blob = `${kind} ${toolName} ${title}`;
+
+  if (
+    toolName === 'agent' ||
+    toolName === 'task' ||
+    /^agent\b/.test(title) ||
+    kind === 'agent' ||
+    /\bsubagent\b/.test(blob)
+  ) {
+    return 'agent';
+  }
 
   if (/bash|terminal|shell|launch-process|launch_process/.test(blob) || toolName === 'bash') {
     return 'command';
@@ -177,6 +224,8 @@ export function summarizeSteps(steps: StepSummary[]): string {
     } else if (kind === 'read') {
       const key = (step.path || step.label || step.callId).replace(/\\/g, '/');
       readPaths.add(key);
+    } else if (kind === 'agent') {
+      other += 1;
     } else {
       other += 1;
     }
@@ -236,6 +285,7 @@ export function upsertStep(
       path: sanitized.path ?? prev?.path,
       kind: sanitized.kind ?? prev?.kind,
       diffCounts: sanitized.diffCounts ?? prev?.diffCounts,
+      subagent: sanitized.subagent ?? prev?.subagent,
     }),
   );
   return steps;

@@ -65,6 +65,13 @@ export type TaskKind =
   | 'architecture'
   | 'multimodal';
 
+/** Deterministic Auto fast-lane intent (evaluated before model pick). */
+export type IntentLane =
+  | 'docs-prose'
+  | 'mock-fixtures'
+  | 'routine-code'
+  | 'deep-debug-architecture';
+
 export type RouterEffort = 'low' | 'medium' | 'high';
 
 export const AUTO_PROFILES: ReadonlyArray<{
@@ -154,6 +161,7 @@ export interface RouteTurnResult {
   tier: ModelTier | 0;
   complexity: Complexity;
   taskKind: TaskKind;
+  intentLane?: IntentLane;
   reason: string;
   stickyReused: boolean;
   /** When true, host must NOT call session/set_config_option or session/prompt. */
@@ -188,6 +196,7 @@ export interface TurnRouteDecision {
   tier?: ModelTier | 0;
   complexity?: Complexity;
   taskKind?: TaskKind;
+  intentLane?: IntentLane;
   stickyReused?: boolean;
   /** When true, host must abort before ACP prompt. */
   blocked?: boolean;
@@ -415,7 +424,207 @@ const CODE_WRITE_KEYWORDS =
 const QUICK_EDIT_KEYWORDS =
   /\b(typo|rename|tweak|adjust|change\s+line|update\s+text|fix\s+string)\b/i;
 
+const DOCS_PROSE_KEYWORDS =
+  /\b(readme|proposal|documentation|docs?|changelog|docstring|comments?|summarize|rewrite|reword|format)\b/i;
+
+const DOCS_FILE_EXT = /\.(md|txt|rst)\b/i;
+
+const MOCK_FIXTURE_KEYWORDS =
+  /\b(mock\s+data|test\s+data|dummy|fixtures?|sample|messy\s+document|seed|faker|scaffolding|generate\s+(?:a\s+)?(?:csv|json|sql|md|markdown|yaml|xml))\b/i;
+
+const ROUTINE_CODE_KEYWORDS =
+  /\b(sql|query|unit\s*tests?|refactor|implement|endpoint|function|component|patch|fix)\b/i;
+
+const DEEP_DEBUG_KEYWORDS =
+  /\b(root\s+cause|architect(?:ure|ing)?|trade-?offs?|security\s+audit|migration\s+plan|distributed|multi[- ]?service|concurrency|race\s+condition|stack\s*trace|traceback|segfault)\b/i;
+
+const LANE_BLURB: Record<IntentLane, string> = {
+  'docs-prose': 'Documentation / prose',
+  'mock-fixtures': 'High-throughput generation',
+  'routine-code': 'Balanced implementation',
+  'deep-debug-architecture': 'Deep analysis',
+};
+
 const CODE_BLOCK_RE = /```[\s\S]*?```|\b(?:function|class|const|let|var|import|export|def |async )\b/;
+
+/**
+ * Deterministic intent lane for Auto fast-path routing.
+ * Priority: deep-debug → mock-fixtures → docs-prose → routine-code.
+ */
+export function classifyIntentLane(input: {
+  promptText: string;
+  attachedFileCount: number;
+}): IntentLane {
+  const prompt = input.promptText || '';
+  const files = Math.max(0, input.attachedFileCount | 0);
+  const len = prompt.trim().length;
+  const hasStack =
+    /Traceback \(most recent call last\)/i.test(prompt) ||
+    /^\s*File ".*", line \d+/m.test(prompt) ||
+    /\bat\s+\S+\s*\([^)]+\.(?:ts|js|tsx|jsx|py|go|rs):\d+/i.test(prompt) ||
+    /Error:\s+/i.test(prompt);
+
+  if (
+    hasStack ||
+    files >= 3 ||
+    DEEP_DEBUG_KEYWORDS.test(prompt) ||
+    (ARCH_KEYWORDS.test(prompt) && len > 200) ||
+    ESCALATION_KEYWORDS.test(prompt)
+  ) {
+    return 'deep-debug-architecture';
+  }
+
+  if (MOCK_FIXTURE_KEYWORDS.test(prompt) && !DEBUG_KEYWORDS.test(prompt)) {
+    return 'mock-fixtures';
+  }
+
+  if (DOCS_FILE_EXT.test(prompt) || DOCS_PROSE_KEYWORDS.test(prompt)) {
+    // Prefer docs lane when writing/editing docs; skip if clearly heavy code debug.
+    if (!hasStack && files < 3) {
+      return 'docs-prose';
+    }
+  }
+
+  if (
+    files < 3 &&
+    len < 600 &&
+    !hasStack &&
+    !ARCH_KEYWORDS.test(prompt) &&
+    (ROUTINE_CODE_KEYWORDS.test(prompt) ||
+      CODING_KEYWORDS.test(prompt) ||
+      CODE_WRITE_KEYWORDS.test(prompt) ||
+      files > 0)
+  ) {
+    return 'routine-code';
+  }
+
+  // Soft defaults: prose-ish → docs; else routine code for remaining coding; else docs for QA.
+  if (DOCS_PROSE_KEYWORDS.test(prompt) || (!CODING_KEYWORDS.test(prompt) && len < 400)) {
+    return 'docs-prose';
+  }
+  return 'routine-code';
+}
+
+/** Preferred short-id patterns (ordered) + target tiers per lane × Auto profile. */
+export function laneRoutingPrefs(
+  lane: IntentLane,
+  profile: AutoProfileId,
+): { tiers: ModelTier[]; prefer: RegExp[]; complexity: Complexity; effort: RouterEffort } {
+  const tables: Record<
+    IntentLane,
+    Record<
+      AutoProfileId,
+      { tiers: ModelTier[]; prefer: RegExp[]; complexity: Complexity; effort: RouterEffort }
+    >
+  > = {
+    'docs-prose': {
+      'auto:efficient': {
+        tiers: [1],
+        prefer: [/gpt-6-luna/i, /claude-haiku-5-5/i, /haiku/i, /luna/i],
+        complexity: 'simple',
+        effort: 'low',
+      },
+      'auto:regular': {
+        tiers: [1, 2],
+        prefer: [/claude-haiku-5-5/i, /gemini-4-flash/i, /haiku/i, /flash/i],
+        complexity: 'simple',
+        effort: 'low',
+      },
+      'auto:max': {
+        tiers: [3],
+        prefer: [/claude-sonnet-5-5/i, /sonnet-5/i],
+        complexity: 'standard',
+        effort: 'medium',
+      },
+    },
+    'mock-fixtures': {
+      'auto:efficient': {
+        tiers: [1],
+        prefer: [/gpt-6-luna/i, /claude-haiku-5-5/i, /haiku/i, /luna/i],
+        complexity: 'simple',
+        effort: 'low',
+      },
+      'auto:regular': {
+        tiers: [2, 1, 3],
+        prefer: [/gemini-4-flash/i, /gpt-6-1-sol/i, /gpt-6-sol/i, /flash/i],
+        complexity: 'standard',
+        effort: 'medium',
+      },
+      'auto:max': {
+        tiers: [3],
+        prefer: [/gpt-6-2-sol/i, /claude-sonnet-5-5/i, /sonnet-5/i],
+        complexity: 'complex',
+        effort: 'medium',
+      },
+    },
+    'routine-code': {
+      'auto:efficient': {
+        tiers: [1],
+        prefer: [/claude-haiku-5-5/i, /gpt-6-luna/i, /haiku/i, /luna/i],
+        complexity: 'standard',
+        effort: 'low',
+      },
+      'auto:regular': {
+        tiers: [2, 3, 1],
+        prefer: [/gpt-6-1-sol/i, /gemini-4-flash/i, /grok-4-7/i, /flash/i, /grok/i],
+        complexity: 'standard',
+        effort: 'medium',
+      },
+      'auto:max': {
+        tiers: [3],
+        prefer: [/claude-sonnet-5-5/i, /gpt-6-2-sol/i, /sonnet-5/i],
+        complexity: 'complex',
+        effort: 'medium',
+      },
+    },
+    'deep-debug-architecture': {
+      'auto:efficient': {
+        tiers: [1, 2],
+        prefer: [/claude-haiku-5-5/i, /gpt-6-1-sol/i, /haiku/i],
+        complexity: 'standard',
+        effort: 'medium',
+      },
+      'auto:regular': {
+        tiers: [3],
+        prefer: [/claude-sonnet-5-5/i, /claude-sonnet-4-6/i, /gpt-6-2-sol/i, /sonnet/i],
+        complexity: 'complex',
+        effort: 'medium',
+      },
+      'auto:max': {
+        tiers: [4, 3],
+        prefer: [/claude-opus-4-8/i, /claude-opus-4-7/i, /gpt-6-2-sol/i, /opus/i],
+        complexity: 'heavy',
+        effort: 'high',
+      },
+    },
+  };
+  return tables[lane][profile];
+}
+
+function pickPreferredModel(
+  eligible: ClassifiedModel[],
+  prefer: RegExp[],
+  tiers: ModelTier[],
+): ClassifiedModel | undefined {
+  if (!eligible.length) return undefined;
+  const tierSet = new Set(tiers);
+  const inTier = eligible.filter((m) => tierSet.has(m.tier));
+  const pools = [inTier, eligible];
+  for (const pool of pools) {
+    for (const re of prefer) {
+      const hit = pool.find((m) => re.test(m.shortId) || re.test(m.id) || re.test(m.label || ''));
+      if (hit) return hit;
+    }
+  }
+  // Fall back to first preferred tier pool.
+  for (const t of tiers) {
+    const pool = eligible.filter((m) => m.tier === t);
+    if (pool.length) {
+      return [...pool].sort((a, b) => compareVersions(b.version, a.version) || a.id.localeCompare(b.id))[0];
+    }
+  }
+  return undefined;
+}
 
 function countCodeSignals(prompt: string): number {
   let n = 0;
@@ -697,12 +906,21 @@ function fallbackAllowedForAuto(
  */
 export function routeTurn(input: RouteTurnInput): RouteTurnResult {
   const profile = normalizeAutoProfile(input.profile) ?? 'auto:regular';
-  const { complexity, taskKind } = scoreTaskSignals({
+  const scored = scoreTaskSignals({
     promptText: input.promptText,
     attachedFileCount: input.attachedFileCount,
     hasImages: input.hasImages,
   });
-  const { tier: targetTier, effort } = targetForProfile(profile, complexity);
+  const intentLane = classifyIntentLane({
+    promptText: input.promptText,
+    attachedFileCount: input.attachedFileCount,
+  });
+  const lanePrefs = laneRoutingPrefs(intentLane, profile);
+  // Lane drives complexity/effort/tier; keep scored taskKind for affinity.
+  const complexity = lanePrefs.complexity;
+  const taskKind = scored.taskKind;
+  const effort = lanePrefs.effort;
+  const targetTier = lanePrefs.tiers[0] ?? targetForProfile(profile, complexity).tier;
 
   const eligible = filterCatalogForAuto(input.catalog, input.exclusions);
   const fallback = (input.fallbackModelId || '').trim();
@@ -726,6 +944,7 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
         tier: 0,
         complexity,
         taskKind,
+        intentLane,
         reason: `empty catalog · fallback ${shortModelId(fallback)}`,
         stickyReused: false,
       };
@@ -792,16 +1011,23 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
       tier: previous.tier,
       complexity,
       taskKind,
+      intentLane,
       reason: `sticky follow-up · kept ${previous.label || previous.shortId} (tier ${previous.tier})`,
       stickyReused: true,
     };
   }
 
-  const chosenTier = walkTiers(profile, targetTier, byTier) ?? targetTier;
-  const pool = byTier.get(chosenTier) ?? eligible;
-  const picked =
-    pickBestInTier(pool, taskKind, input.hasImages) ||
-    pickBestInTier(eligible, taskKind, input.hasImages);
+  // Fast-lane preferred models first (still within exclusion-filtered eligible set).
+  let picked = pickPreferredModel(eligible, lanePrefs.prefer, lanePrefs.tiers);
+  let chosenTier: ModelTier | undefined = picked?.tier;
+
+  if (!picked) {
+    chosenTier = walkTiers(profile, targetTier, byTier) ?? targetTier;
+    const pool = byTier.get(chosenTier) ?? eligible;
+    picked =
+      pickBestInTier(pool, taskKind, input.hasImages) ||
+      pickBestInTier(eligible, taskKind, input.hasImages);
+  }
 
   if (!picked) {
     // Eligible set was non-empty but pick failed — still never fall back to Prism/catalog[0].
@@ -812,6 +1038,7 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
         tier: 0,
         complexity,
         taskKind,
+        intentLane,
         reason: 'no eligible pick · fallback',
         stickyReused: false,
       };
@@ -825,9 +1052,9 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
   }
 
   const tierNote =
-    chosenTier === targetTier
-      ? `tier ${chosenTier}`
-      : `tier ${chosenTier} (target ${targetTier} empty)`;
+    chosenTier === targetTier || lanePrefs.tiers.includes(picked.tier)
+      ? `tier ${picked.tier}`
+      : `tier ${picked.tier} (target ${targetTier} empty)`;
 
   return {
     resolvedModelId: picked.id,
@@ -835,7 +1062,8 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
     tier: picked.tier,
     complexity,
     taskKind,
-    reason: `${autoProfileLabel(profile)} · ${complexity} ${taskKind} · ${tierNote} · ${picked.label || picked.shortId}`,
+    intentLane,
+    reason: `Fast lane (${intentLane}) · ${LANE_BLURB[intentLane]} · ${autoProfileLabel(profile)} · ${tierNote} · ${picked.label || picked.shortId}`,
     stickyReused: false,
   };
 }
@@ -967,6 +1195,7 @@ export class CrossVendorModelRouter implements ModelRouter {
         tier: routed.tier,
         complexity: routed.complexity,
         taskKind: routed.taskKind,
+        intentLane: routed.intentLane,
         stickyReused: false,
         blocked: true,
         error,
@@ -993,6 +1222,7 @@ export class CrossVendorModelRouter implements ModelRouter {
       tier: routed.tier,
       complexity: routed.complexity,
       taskKind: routed.taskKind,
+      intentLane: routed.intentLane,
       stickyReused: routed.stickyReused,
     };
   }

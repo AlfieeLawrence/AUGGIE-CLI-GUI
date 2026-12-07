@@ -15,6 +15,27 @@ export type TurnStatus = 'idle' | 'running';
 
 export type StepStatus = 'running' | 'done' | 'error' | 'pending_approval';
 
+/** Serializable subagent inspect-drawer payload (host → webview). */
+export interface SubagentRunView {
+  subagentId: string;
+  agentType: string;
+  delegatedPrompt: string;
+  status: 'running' | 'completed' | 'failed';
+  startedAt: number;
+  completedAt?: number;
+  streamLines: string[];
+  subSteps: Array<{
+    id: string;
+    kind: string;
+    label: string;
+    status: StepStatus;
+    at?: string;
+  }>;
+  outputMarkdown: string;
+  latestLine?: string;
+  childJsonlPath?: string;
+}
+
 export type ReviewFileStatus = 'added' | 'modified' | 'deleted';
 
 export type SessionOp = 'list' | 'new' | 'resume' | 'fork' | 'compact' | 'clear' | 'export';
@@ -318,6 +339,18 @@ export type HostToWebviewMessage =
       toolName?: string;
       /** Live approval UI only — redacted JSON args; never persisted to threadStore. */
       argsPreview?: string;
+      subagent?: StepSummary['subagent'];
+    }
+  | {
+      /** Full subagent run for the click-to-inspect drawer (live + historical). */
+      type: 'subagent:update';
+      turnId?: string;
+      run: SubagentRunView;
+    }
+  | {
+      /** Replace historical subagent runs for the active tab (jsonl rehydrate). */
+      type: 'subagent:sync';
+      runs: SubagentRunView[];
     }
   | {
       type: 'mcp:warning';

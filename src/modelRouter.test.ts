@@ -202,7 +202,11 @@ test('routeTurn differs across auto:efficient / regular / max', () => {
     catalog,
   });
 
-  assert.ok(effHeavy.tier >= 2);
+  assert.equal(effHeavy.intentLane, 'deep-debug-architecture');
+  assert.equal(regHeavy.intentLane, 'deep-debug-architecture');
+  assert.equal(maxHeavy.intentLane, 'deep-debug-architecture');
+  // Efficient deep lane may stay on Tier 1/2 (haiku / gpt-6-1-sol); Regular/Max escalate.
+  assert.ok(effHeavy.tier >= 1);
   assert.ok(regHeavy.tier >= 3);
   assert.ok(maxHeavy.tier >= 3);
   assert.ok(maxHeavy.tier >= regHeavy.tier);
@@ -377,7 +381,9 @@ test('code-writing prompts score standard coding across Auto profiles', () => {
     hasImages: false,
     turnIndex: 0,
     catalog,
+    stickinessEnabled: false,
   });
+  assert.equal(efficient.intentLane, 'routine-code');
   assert.ok(efficient.tier === 1 || efficient.tier === 2, `efficient tier=${efficient.tier}`);
 
   const regular = routeTurn({
@@ -387,8 +393,12 @@ test('code-writing prompts score standard coding across Auto profiles', () => {
     hasImages: false,
     turnIndex: 0,
     catalog,
+    stickinessEnabled: false,
   });
-  assert.equal(regular.tier, 2, `regular tier=${regular.tier}`);
+  assert.equal(regular.intentLane, 'routine-code');
+  // Preferred fast models (e.g. gemini-4-flash) may be Tier 1 even on Regular.
+  assert.ok(regular.tier >= 1 && regular.tier <= 3, `regular tier=${regular.tier}`);
+  assert.ok(/flash|sol|grok|haiku|luna/i.test(regular.resolvedModelId));
 
   const max = routeTurn({
     profile: 'auto:max',
@@ -397,7 +407,9 @@ test('code-writing prompts score standard coding across Auto profiles', () => {
     hasImages: false,
     turnIndex: 0,
     catalog,
+    stickinessEnabled: false,
   });
+  assert.equal(max.intentLane, 'routine-code');
   assert.equal(max.tier, 3, `max tier=${max.tier}`);
 });
 
@@ -554,4 +566,152 @@ test('native ~/.augment defaultModel never accepts virtual auto:* ids', () => {
   assert.equal(isValidNativeDefaultModel('auto:max'), false);
   assert.equal(isValidNativeDefaultModel('augment/claude-sonnet-5-5'), true);
   assert.equal(isValidNativeDefaultModel(''), false);
+});
+
+test('fast-lane intent routing across Auto Efficient / Regular / Max', () => {
+  const catalog = classifyModelCatalog([
+    ...AUGGIE_123_CATALOG,
+    'augment/gpt-6-1-sol',
+    'augment/gpt-6-sol',
+    'augment/claude-opus-4-7',
+  ]);
+
+  const docsEff = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'Rewrite the README.md documentation and summarize the changelog',
+    attachedFileCount: 1,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+  });
+  assert.equal(docsEff.intentLane, 'docs-prose');
+  assert.match(docsEff.reason, /Fast lane \(docs-prose\)/);
+  assert.ok(/haiku|luna/i.test(docsEff.resolvedModelId));
+
+  const docsReg = routeTurn({
+    profile: 'auto:regular',
+    promptText: 'Format these docs and rewrite the proposal.md comments',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+  });
+  assert.equal(docsReg.intentLane, 'docs-prose');
+  assert.ok(/haiku|flash/i.test(docsReg.resolvedModelId));
+
+  const docsMax = routeTurn({
+    profile: 'auto:max',
+    promptText: 'Write documentation for the API in docs/guide.md',
+    attachedFileCount: 1,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+  });
+  assert.equal(docsMax.intentLane, 'docs-prose');
+  assert.ok(/sonnet-5/i.test(docsMax.resolvedModelId));
+
+  const mockReg = routeTurn({
+    profile: 'auto:regular',
+    promptText: 'Generate mock data fixtures and sample CSV seed rows for tests',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+  });
+  assert.equal(mockReg.intentLane, 'mock-fixtures');
+  assert.match(mockReg.reason, /High-throughput generation/);
+  assert.ok(/flash|sol/i.test(mockReg.resolvedModelId));
+
+  const mockEff = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'Create dummy fixtures / faker sample JSON',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+  });
+  assert.equal(mockEff.intentLane, 'mock-fixtures');
+  assert.ok(/haiku|luna/i.test(mockEff.resolvedModelId));
+
+  const mockMax = routeTurn({
+    profile: 'auto:max',
+    promptText: 'Generate scaffolding and messy document fixtures',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+  });
+  assert.equal(mockMax.intentLane, 'mock-fixtures');
+  assert.ok(/sol|sonnet/i.test(mockMax.resolvedModelId));
+
+  const routineReg = routeTurn({
+    profile: 'auto:regular',
+    promptText: 'Write a SQL query and a unit test for the users endpoint',
+    attachedFileCount: 1,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+  });
+  assert.equal(routineReg.intentLane, 'routine-code');
+  assert.match(routineReg.reason, /Balanced implementation/);
+
+  const routineEff = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'Fix this small function implementation',
+    attachedFileCount: 1,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+  });
+  assert.equal(routineEff.intentLane, 'routine-code');
+  assert.ok(/haiku|luna/i.test(routineEff.resolvedModelId));
+
+  const deepReg = routeTurn({
+    profile: 'auto:regular',
+    promptText:
+      'Root cause the race condition across our multi-service pipeline and propose architecture trade-offs.\nTraceback (most recent call last):\n  File "app.py", line 12',
+    attachedFileCount: 4,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+  });
+  assert.equal(deepReg.intentLane, 'deep-debug-architecture');
+  assert.match(deepReg.reason, /Deep analysis/);
+  assert.ok(/sonnet|sol/i.test(deepReg.resolvedModelId));
+
+  const deepMax = routeTurn({
+    profile: 'auto:max',
+    promptText: 'Security audit and migration plan for distributed concurrency bugs',
+    attachedFileCount: 3,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+  });
+  assert.equal(deepMax.intentLane, 'deep-debug-architecture');
+  assert.ok(/opus|sol/i.test(deepMax.resolvedModelId));
+
+  // Exclusions still honored inside a fast lane.
+  const excluded = routeTurn({
+    profile: 'auto:regular',
+    promptText: 'Rewrite the README documentation',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+    exclusions: { excludedVendors: ['anthropic', 'google'] },
+  });
+  assert.equal(excluded.intentLane, 'docs-prose');
+  assert.ok(!/claude|gemini/i.test(excluded.resolvedModelId));
+  assert.ok(/luna|gpt|grok|sol/i.test(excluded.resolvedModelId));
 });
