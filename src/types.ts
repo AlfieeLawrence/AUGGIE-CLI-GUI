@@ -356,9 +356,28 @@ export type HostToWebviewMessage =
       contextPct?: number;
       contextUsed?: number;
       contextSize?: number;
-      /** e.g. `18.4k / 1M (2%)` */
+      /** e.g. `17.6k / 1.0M (1.8%)` */
       contextLabel?: string;
+      /** Formatted credits/cost when reported; omit when N/A. */
       cost?: string;
+      /** Native `detailedContextUsage` breakdown from the latest assistant turn. */
+      contextBreakdown?: {
+        systemPromptTokens?: number;
+        toolDefinitionsTokens?: number;
+        chatHistoryTokens?: number;
+        toolResultTokens?: number;
+        assistantResponseTokens?: number;
+        currentMessageTokens?: number;
+      };
+      /** Summed assistant usage across the `.jsonl` (TUI session totals). */
+      sessionTotals?: {
+        input: number;
+        output: number;
+        cacheRead: number;
+        cacheWrite: number;
+      };
+      /** Preformatted `↑5.8k (R 83k · W 86k) ↓3.0k` */
+      sessionTotalsLabel?: string;
       cliVersion?: string;
       freshContext?: boolean;
       activeThreadId?: string;

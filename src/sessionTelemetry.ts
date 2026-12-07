@@ -4,36 +4,55 @@ import * as path from 'path';
 import { runAuggie } from './cli';
 import { parseAcpUsageFields, type ParsedUsage } from './usageParse';
 
+export type ContextBreakdown = {
+  systemPromptTokens?: number;
+  toolDefinitionsTokens?: number;
+  chatHistoryTokens?: number;
+  toolResultTokens?: number;
+  assistantResponseTokens?: number;
+  currentMessageTokens?: number;
+};
+
+export type SessionTokenTotals = {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+};
+
 export type SessionTelemetry = {
   contextPct?: number;
   contextUsed?: number;
   contextSize?: number;
+  /** Formatted cost/credits when Auggie reports a real value; omitted/undefined when N/A. */
   cost?: string;
   source: 'acp' | 'jsonl' | 'session-stats' | 'none';
   modelId?: string;
   /** Diagnostic fields for Auggie ACP output channel. */
   jsonlPathFound?: string;
   failureReason?: string;
+  breakdown?: ContextBreakdown;
+  sessionTotals?: SessionTokenTotals;
 };
 
-export type JsonlUsageTurn = {
-  totalTokens?: number;
-  input?: number;
-  output?: number;
-  cacheRead?: number;
-  cacheWrite?: number;
-  costTotal?: number;
+export type JsonlSessionUsage = ParsedUsage & {
+  costSum?: number;
+  modelId?: string;
+  breakdown?: ContextBreakdown;
+  sessionTotals?: SessionTokenTotals;
 };
 
-const MODEL_WINDOW_TTL_MS = 12 * 60 * 60 * 1000;
 const STATS_DEBOUNCE_MS = 400;
 
-let modelWindows = new Map<string, number>();
-let modelWindowsAt = 0;
 const jsonlPathCache = new Map<string, string>();
 let lastStatsAt = 0;
 let lastStatsKey = '';
 let lastStatsResult: { cost?: string } | undefined;
+
+/** Retained for tests/compat — model list is NOT used for contextWindow (Auggie 1.2.3 omits it). */
+let modelWindows = new Map<string, number>();
+let modelWindowsAt = 0;
+const MODEL_WINDOW_TTL_MS = 12 * 60 * 60 * 1000;
 
 export function clearSessionTelemetryCaches(): void {
   modelWindows = new Map();
@@ -55,23 +74,48 @@ export function normalizeModelId(id: string | undefined): string {
 export function formatTokenCount(n: number): string {
   if (!Number.isFinite(n) || n < 0) return '—';
   if (n >= 1_000_000) {
-    const m = n / 1_000_000;
-    return `${Number.isInteger(m) ? m.toFixed(0) : m.toFixed(1).replace(/\.0$/, '')}M`;
+    return `${(n / 1_000_000).toFixed(1)}M`;
   }
   if (n >= 1_000) {
     const k = n / 1_000;
+    // TUI style: `5.8k` / `3.0k` under 10k; `83k` at ≥10k.
+    if (k < 10) return `${k.toFixed(1)}k`;
     return `${Number.isInteger(k) ? k.toFixed(0) : k.toFixed(1).replace(/\.0$/, '')}k`;
   }
   return String(Math.round(n));
 }
 
+/** `< 10%` → one decimal (`1.8`); `>= 10%` → rounded integer (`18`). */
+export function formatContextPct(pct: number): string {
+  if (!Number.isFinite(pct) || pct < 0) return '—';
+  if (pct < 10) {
+    return (Math.round(pct * 10) / 10).toFixed(1);
+  }
+  return String(Math.round(pct));
+}
+
+function formatPctNumber(pct: number): number {
+  if (!Number.isFinite(pct) || pct < 0) return pct;
+  if (pct < 10) return Math.round(pct * 10) / 10;
+  return Math.round(pct);
+}
+
 export function formatContextLabel(used?: number, size?: number, pct?: number): string {
   if (used != null && size != null && size > 0) {
-    const p = pct != null ? pct : Math.round((used / size) * 1000) / 10;
-    return `${formatTokenCount(used)} / ${formatTokenCount(size)} (${p}%)`;
+    const p = pct != null ? pct : (used / size) * 100;
+    return `${formatTokenCount(used)} / ${formatTokenCount(size)} (${formatContextPct(p)}%)`;
   }
-  if (pct != null) return `${pct}%`;
+  if (pct != null) return `${formatContextPct(pct)}%`;
   return '—';
+}
+
+export function formatSessionTotalsLabel(totals?: SessionTokenTotals): string | undefined {
+  if (!totals) return undefined;
+  const up = formatTokenCount(totals.input);
+  const down = formatTokenCount(totals.output);
+  const r = formatTokenCount(totals.cacheRead);
+  const w = formatTokenCount(totals.cacheWrite);
+  return `↑${up} (R ${r} · W ${w}) ↓${down}`;
 }
 
 export function getCachedContextWindow(modelId: string | undefined): number | undefined {
@@ -79,7 +123,6 @@ export function getCachedContextWindow(modelId: string | undefined): number | un
   if (!key) return undefined;
   const exact = modelWindows.get(key);
   if (exact != null) return exact;
-  // Flexible match: id contained in stored key or vice versa (alias / display name).
   for (const [stored, win] of modelWindows) {
     if (stored === key) return win;
     if (stored.includes(key) || key.includes(stored)) return win;
@@ -110,7 +153,10 @@ export function seedModelContextWindows(
   modelWindowsAt = Date.now();
 }
 
-/** Non-blocking hydrate of official model context windows from `auggie model list --json`. */
+/**
+ * Optional hydrate — Auggie 1.2.3 `model list --json` does NOT emit contextWindow.
+ * Context size comes from `message.detailedContextUsage.maxContextTokens` instead.
+ */
 export async function refreshModelContextWindows(options?: {
   auggiePath?: string;
   cwd?: string;
@@ -165,7 +211,7 @@ export async function refreshModelContextWindows(options?: {
       modelWindowsAt = now;
     }
   } catch {
-    // fail-silent
+    // fail-silent — expected on 1.2.3 (no contextWindow field)
   }
   return new Map(modelWindows);
 }
@@ -222,8 +268,6 @@ function readJsonlHeaderIds(filePath: string): string[] {
 /**
  * Locate nested `*<sessionId>*.jsonl` under sessions-v2 and sessions
  * (`~/.augment/sessions-v2/--workspace--/<uuid>.jsonl` and `~/.augment/sessions/…`).
- * 1) Filename / path substring match
- * 2) First-line header `id` / `sessionId` match on recently modified .jsonl files
  */
 export function findSessionJsonlPath(
   sessionId: string | undefined,
@@ -290,7 +334,6 @@ export function findSessionJsonlPath(
     return bestName.path;
   }
 
-  // Newest-first header scan (cap to keep this cheap).
   headerCandidates.sort((a, b) => b.mtime - a.mtime);
   for (const cand of headerCandidates.slice(0, 400)) {
     const ids = readJsonlHeaderIds(cand.path);
@@ -370,15 +413,42 @@ export function costFromUsage(usage: Record<string, unknown> | undefined): numbe
   return firstFinite(usage.costTotal, usage.totalCost);
 }
 
+function usagePart(
+  usage: Record<string, unknown> | undefined,
+  ...keys: string[]
+): number {
+  if (!usage) return 0;
+  for (const key of keys) {
+    const n = firstFinite(usage[key]);
+    if (n != null) return n;
+  }
+  return 0;
+}
+
+function parseBreakdown(raw: Record<string, unknown> | undefined): ContextBreakdown | undefined {
+  if (!raw) return undefined;
+  const breakdown: ContextBreakdown = {
+    systemPromptTokens: firstFinite(raw.systemPromptTokens, raw.system_prompt_tokens),
+    toolDefinitionsTokens: firstFinite(raw.toolDefinitionsTokens, raw.tool_definitions_tokens),
+    chatHistoryTokens: firstFinite(raw.chatHistoryTokens, raw.chat_history_tokens),
+    toolResultTokens: firstFinite(raw.toolResultTokens, raw.tool_result_tokens),
+    assistantResponseTokens: firstFinite(
+      raw.assistantResponseTokens,
+      raw.assistant_response_tokens,
+    ),
+    currentMessageTokens: firstFinite(raw.currentMessageTokens, raw.current_message_tokens),
+  };
+  const hasAny = Object.values(breakdown).some((n) => n != null);
+  return hasAny ? breakdown : undefined;
+}
+
 /**
  * Walk `.jsonl` lines. After the last `type:"compaction"`, take the most recent
- * assistant message with finite `message.usage` for context occupancy.
- * Sum finite `message.usage.cost.total` across assistant turns for secondary cost.
+ * assistant message for context occupancy + detailedContextUsage.
+ * Session token totals sum usage across ALL assistant messages (TUI match).
+ * Cost sums finite `message.usage.cost.total` across assistant turns (only > 0 is displayable).
  */
-export function parseJsonlSessionUsage(
-  jsonlText: string,
-  options?: { contextWindow?: number },
-): ParsedUsage & { costSum?: number; modelId?: string } {
+export function parseJsonlSessionUsage(jsonlText: string): JsonlSessionUsage {
   const lines = jsonlText.split(/\r?\n/).filter((l) => l.trim());
   let lastCompactionIdx = -1;
   const records: Array<{ idx: number; type: string; raw: Record<string, unknown> }> = [];
@@ -397,12 +467,18 @@ export function parseJsonlSessionUsage(
   }
 
   let lastAssistantUsage: Record<string, unknown> | undefined;
+  let lastDetailed: Record<string, unknown> | undefined;
   let lastModelId: string | undefined;
   let costSum = 0;
-  let sawCost = false;
+  let sawPositiveCost = false;
+  const sessionTotals: SessionTokenTotals = {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+  };
 
   for (const rec of records) {
-    if (rec.idx < lastCompactionIdx) continue;
     const role = String(
       rec.raw.role ??
         (rec.raw.message as { role?: unknown } | undefined)?.role ??
@@ -411,8 +487,8 @@ export function parseJsonlSessionUsage(
     const isAssistant =
       role === 'assistant' ||
       rec.type === 'assistant' ||
-      rec.type === 'message' && role === 'assistant';
-    if (!isAssistant && rec.type !== 'assistant') continue;
+      (rec.type === 'message' && role === 'assistant');
+    if (!isAssistant) continue;
 
     const message =
       rec.raw.message && typeof rec.raw.message === 'object'
@@ -426,6 +502,49 @@ export function parseJsonlSessionUsage(
           : undefined;
     if (!usage) continue;
 
+    // Session totals: all assistant turns (pre + post compaction).
+    sessionTotals.input += usagePart(
+      usage,
+      'input',
+      'inputTokens',
+      'input_tokens',
+      'promptTokens',
+      'prompt_tokens',
+    );
+    sessionTotals.output += usagePart(
+      usage,
+      'output',
+      'outputTokens',
+      'output_tokens',
+      'completionTokens',
+      'completion_tokens',
+    );
+    sessionTotals.cacheRead += usagePart(
+      usage,
+      'cacheRead',
+      'cache_read',
+      'cacheReadTokens',
+      'cache_read_input_tokens',
+      'cacheReadInputTokens',
+    );
+    sessionTotals.cacheWrite += usagePart(
+      usage,
+      'cacheWrite',
+      'cache_write',
+      'cacheWriteTokens',
+      'cache_creation_input_tokens',
+      'cacheCreationInputTokens',
+    );
+
+    const c = costFromUsage(usage);
+    if (c != null) {
+      costSum += c;
+      if (c > 0) sawPositiveCost = true;
+    }
+
+    // Context occupancy: only after last compaction.
+    if (rec.idx < lastCompactionIdx) continue;
+
     const tokens = tokensFromUsage(usage);
     if (tokens != null) {
       lastAssistantUsage = usage;
@@ -436,37 +555,80 @@ export function parseJsonlSessionUsage(
             (message.modelId as string | undefined) ??
             '',
         ).trim() || lastModelId;
-    }
-    const c = costFromUsage(usage);
-    if (c != null) {
-      costSum += c;
-      sawCost = true;
+      const detailed =
+        message.detailedContextUsage && typeof message.detailedContextUsage === 'object'
+          ? (message.detailedContextUsage as Record<string, unknown>)
+          : undefined;
+      lastDetailed = detailed;
     }
   }
 
   const used = tokensFromUsage(lastAssistantUsage);
-  const size =
-    options?.contextWindow ??
-    firstFinite(
-      lastAssistantUsage?.contextWindow,
-      lastAssistantUsage?.context_window,
-      lastAssistantUsage?.contextSize,
-      lastAssistantUsage?.context_size,
-      lastAssistantUsage?.maxContextTokens,
-      lastAssistantUsage?.max_context_tokens,
-    );
-  const out: ParsedUsage & { costSum?: number; modelId?: string } = {};
+  const size = firstFinite(
+    lastDetailed?.maxContextTokens,
+    lastDetailed?.max_context_tokens,
+    lastAssistantUsage?.maxContextTokens,
+    lastAssistantUsage?.max_context_tokens,
+    lastAssistantUsage?.contextWindow,
+    lastAssistantUsage?.context_window,
+    lastAssistantUsage?.contextSize,
+    lastAssistantUsage?.context_size,
+  );
+  const breakdown = parseBreakdown(lastDetailed);
+  const out: JsonlSessionUsage = {
+    sessionTotals,
+  };
   if (used != null) out.used = used;
   if (size != null) out.size = size;
   if (used != null && size != null && size > 0) {
-    out.contextPct = Math.round((used / size) * 1000) / 10;
+    out.contextPct = formatPctNumber((used / size) * 100);
   }
-  if (sawCost) {
+  if (sawPositiveCost && costSum > 0) {
     out.costSum = costSum;
-    out.cost = `$${costSum.toFixed(2)}`;
+    out.cost = formatDollar(costSum);
   }
   if (lastModelId) out.modelId = lastModelId;
+  if (breakdown) out.breakdown = breakdown;
   return out;
+}
+
+export type SessionStatsJson = {
+  sessionId?: string;
+  messageCount?: number;
+  toolCount?: number;
+  usageUnit?: string;
+  creditsUsed?: number | null;
+  parentCreditsUsed?: number | null;
+  subAgentCreditsUsed?: number | null;
+};
+
+/**
+ * Format Auggie 1.2.3 `session stats --json` cost/credits.
+ * Returns undefined when `creditsUsed === null` / missing — never invents `cr` from token counts.
+ */
+export function formatSessionStatsCost(raw: Record<string, unknown>): string | undefined {
+  const creditsRaw = raw.creditsUsed;
+  if (creditsRaw === null || creditsRaw === undefined) {
+    return undefined;
+  }
+  if (typeof creditsRaw !== 'number' || !Number.isFinite(creditsRaw)) {
+    return undefined;
+  }
+  const unit = String(raw.usageUnit ?? '')
+    .trim()
+    .toLowerCase();
+  if (unit === 'usd' || unit === 'dollars' || unit === 'dollar' || unit === '$') {
+    return formatDollar(creditsRaw);
+  }
+  if (unit === 'credits' || unit === 'credit' || unit === 'cr' || unit === '') {
+    return `${creditsRaw} cr`;
+  }
+  if (unit === 'unknown') {
+    // Finite credits with unknown unit — still a real reported value; prefer credits label.
+    return `${creditsRaw} cr`;
+  }
+  // Unknown but non-empty unit: surface the number with the native unit token.
+  return `${creditsRaw} ${unit}`;
 }
 
 export async function fetchSessionStatsCost(options: {
@@ -485,7 +647,7 @@ export async function fetchSessionStatsCost(options: {
   const run = options.run ?? runAuggie;
   let cost: string | undefined;
 
-  // Prefer --json
+  // Strict JSON only — never regex-scrape plain text (that produced bogus `94023 cr`).
   try {
     const json = await run(['session', 'stats', id, '--json'], {
       auggiePath: options.auggiePath,
@@ -494,25 +656,10 @@ export async function fetchSessionStatsCost(options: {
     });
     if (json.code === 0 && json.stdout.trim()) {
       const raw = JSON.parse(stripBom(json.stdout).trim()) as Record<string, unknown>;
-      cost = formatNativeCost(raw);
+      cost = formatSessionStatsCost(raw);
     }
   } catch {
-    // fall through to text
-  }
-
-  if (!cost) {
-    try {
-      const text = await run(['session', 'stats', id], {
-        auggiePath: options.auggiePath,
-        cwd: options.cwd,
-        timeoutMs: 5_000,
-      });
-      if (text.code === 0) {
-        cost = parseSessionStatsText(text.stdout + '\n' + text.stderr);
-      }
-    } catch {
-      // ignore
-    }
+    // leave cost undefined
   }
 
   lastStatsKey = id;
@@ -521,20 +668,11 @@ export async function fetchSessionStatsCost(options: {
   return cost;
 }
 
-export function parseSessionStatsText(text: string): string | undefined {
-  const dollar = text.match(/\$\s*([0-9]+(?:\.[0-9]+)?)/);
-  if (dollar) return `$${Number(dollar[1]).toFixed(4)}`;
-  const credits = text.match(/([0-9]+(?:\.[0-9]+)?)\s*cr(?:edits?)?/i);
-  if (credits) return `${credits[1]} cr`;
-  return undefined;
-}
-
-function formatNativeCost(raw: Record<string, unknown>): string | undefined {
-  const dollars = firstFinite(raw.cost, raw.totalCost, raw.costUsd);
-  if (dollars != null) return `$${dollars.toFixed(4)}`;
-  if (typeof raw.cost === 'string' && raw.cost.trim()) return raw.cost.trim();
-  const credits = firstFinite(raw.creditsUsed, raw.credits);
-  if (credits != null) return `${credits} cr`;
+/**
+ * @deprecated Text fallback removed — kept as a no-op stub so old tests can migrate.
+ * Prefer `formatSessionStatsCost` on parsed JSON only.
+ */
+export function parseSessionStatsText(_text: string): string | undefined {
   return undefined;
 }
 
@@ -575,28 +713,16 @@ export async function resolveSessionTelemetry(options: {
 
   const find = options.findJsonl ?? findSessionJsonlPath;
   const jsonlPath = find(sessionId, { homeDir: options.homeDir });
-  let jsonlParsed: (ParsedUsage & { costSum?: number; modelId?: string }) | undefined;
+  let jsonlParsed: JsonlSessionUsage | undefined;
   let parseError: string | undefined;
   if (jsonlPath) {
     try {
       const read = options.readFile ?? ((p: string) => fs.readFileSync(p, 'utf8'));
-      const modelId = options.modelId || undefined;
-      const window = getCachedContextWindow(modelId);
-      jsonlParsed = parseJsonlSessionUsage(read(jsonlPath), {
-        contextWindow: window,
-      });
-      // If window missing on first pass, try model from jsonl (+ flexible normalize).
-      if (jsonlParsed.contextPct == null && jsonlParsed.used != null) {
-        const mid = jsonlParsed.modelId || modelId;
-        const w = getCachedContextWindow(mid) ?? jsonlParsed.size;
-        if (w) {
-          jsonlParsed = parseJsonlSessionUsage(read(jsonlPath), { contextWindow: w });
-        }
-      }
+      jsonlParsed = parseJsonlSessionUsage(read(jsonlPath));
       if (jsonlParsed.used == null) {
         parseError = 'jsonl_no_assistant_usage';
       } else if (jsonlParsed.contextPct == null) {
-        parseError = 'jsonl_missing_context_window';
+        parseError = 'jsonl_missing_max_context_tokens';
       }
     } catch (err) {
       jsonlParsed = undefined;
@@ -604,26 +730,24 @@ export async function resolveSessionTelemetry(options: {
     }
   }
 
-  let cost: string | undefined;
   const fetchStats = options.fetchStats ?? fetchSessionStatsCost;
-  cost = await fetchStats({
+  let cost = await fetchStats({
     sessionId,
     auggiePath: options.auggiePath,
     cwd: options.cwd,
   });
-  if (!cost && jsonlParsed?.cost) {
+  // Fallback: positive summed jsonl cost only (never treat 0 / missing as billable).
+  if (!cost && jsonlParsed?.costSum != null && jsonlParsed.costSum > 0 && jsonlParsed.cost) {
     cost = jsonlParsed.cost;
   }
 
   if (jsonlParsed?.contextPct != null || jsonlParsed?.used != null || cost) {
-    const size =
-      jsonlParsed?.size ??
-      getCachedContextWindow(jsonlParsed?.modelId || options.modelId);
+    const size = jsonlParsed?.size;
     const used = jsonlParsed?.used;
     const pct =
       jsonlParsed?.contextPct ??
       (used != null && size != null && size > 0
-        ? Math.round((used / size) * 1000) / 10
+        ? formatPctNumber((used / size) * 100)
         : undefined);
     return {
       contextPct: pct,
@@ -633,6 +757,8 @@ export async function resolveSessionTelemetry(options: {
       source: cost && pct == null ? 'session-stats' : 'jsonl',
       modelId: jsonlParsed?.modelId || options.modelId,
       jsonlPathFound: jsonlPath,
+      breakdown: jsonlParsed?.breakdown,
+      sessionTotals: jsonlParsed?.sessionTotals,
       failureReason:
         pct == null
           ? parseError || (jsonlPath ? 'context_pct_unavailable' : 'jsonl_not_found')
@@ -645,7 +771,17 @@ export async function resolveSessionTelemetry(options: {
     modelId: options.modelId,
     jsonlPathFound: jsonlPath,
     failureReason: !jsonlPath ? 'jsonl_not_found' : parseError || 'no_usage_or_cost',
+    breakdown: jsonlParsed?.breakdown,
+    sessionTotals: jsonlParsed?.sessionTotals,
   };
+}
+
+function formatDollar(n: number): string {
+  if (!Number.isFinite(n)) return '$0';
+  if (Math.abs(n) >= 1) return `$${n.toFixed(2)}`;
+  // trim trailing zeros but keep at least 2 decimals when helpful
+  const fixed = n.toFixed(4);
+  return `$${fixed.replace(/0+$/, '').replace(/\.$/, '')}`;
 }
 
 function firstFinite(...values: unknown[]): number | undefined {

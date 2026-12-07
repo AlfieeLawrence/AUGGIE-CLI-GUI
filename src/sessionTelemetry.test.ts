@@ -4,13 +4,12 @@ import {
   clearSessionTelemetryCaches,
   findSessionJsonlPath,
   formatContextLabel,
+  formatContextPct,
+  formatSessionStatsCost,
+  formatSessionTotalsLabel,
   formatTokenCount,
-  getCachedContextWindow,
-  normalizeModelId,
   parseJsonlSessionUsage,
-  parseSessionStatsText,
   resolveSessionTelemetry,
-  seedModelContextWindows,
   tokensFromUsage,
 } from './sessionTelemetry';
 import { parseAcpUsageFields } from './usageParse';
@@ -23,13 +22,181 @@ beforeEach(() => {
   clearSessionTelemetryCaches();
 });
 
-test('jsonl usage uses last assistant turn only; compaction resets; cost sums', () => {
+test('Auggie 1.2.3 jsonl: totalTokens + detailedContextUsage → 1.8% / 1.0M, breakdown, cost null', () => {
+  const uuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const jsonl = [
+    JSON.stringify({ type: 'session', version: 3, id: uuid }),
+    JSON.stringify({
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model: 'claude-opus-5-5',
+        usage: {
+          input: 5_800,
+          output: 3_000,
+          cacheRead: 83_000,
+          cacheWrite: 86_000,
+          totalTokens: 17_572,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        detailedContextUsage: {
+          systemPromptTokens: 1_200,
+          toolDefinitionsTokens: 4_500,
+          chatHistoryTokens: 8_000,
+          toolResultTokens: 2_100,
+          assistantResponseTokens: 1_500,
+          currentMessageTokens: 272,
+          maxContextTokens: 1_000_000,
+        },
+      },
+    }),
+  ].join('\n');
+
+  const parsed = parseJsonlSessionUsage(jsonl);
+  assert.equal(parsed.used, 17_572);
+  assert.equal(parsed.size, 1_000_000);
+  assert.equal(parsed.contextPct, 1.8);
+  assert.equal(formatContextPct(parsed.contextPct!), '1.8');
+  assert.equal(formatTokenCount(parsed.size!), '1.0M');
+  assert.equal(formatContextLabel(parsed.used, parsed.size, parsed.contextPct), '17.6k / 1.0M (1.8%)');
+  assert.deepEqual(parsed.breakdown, {
+    systemPromptTokens: 1_200,
+    toolDefinitionsTokens: 4_500,
+    chatHistoryTokens: 8_000,
+    toolResultTokens: 2_100,
+    assistantResponseTokens: 1_500,
+    currentMessageTokens: 272,
+  });
+  assert.deepEqual(parsed.sessionTotals, {
+    input: 5_800,
+    output: 3_000,
+    cacheRead: 83_000,
+    cacheWrite: 86_000,
+  });
+  assert.equal(
+    formatSessionTotalsLabel(parsed.sessionTotals),
+    '↑5.8k (R 83k · W 86k) ↓3.0k',
+  );
+  // cost.total === 0 → no displayable cost (never mislabeled as cr)
+  assert.equal(parsed.cost, undefined);
+  assert.equal(parsed.costSum, undefined);
+});
+
+test('sessions-v2/--workspace--/<uuid>.jsonl resolve + null credits → no bogus cr', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auggie-sessions-v2-243-'));
+  const prev = process.env.AUGMENT_CACHE_DIR;
+  process.env.AUGMENT_CACHE_DIR = root;
+  try {
+    clearSessionTelemetryCaches();
+    const uuid = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
+    const nest = path.join(root, 'sessions-v2', '--workspace--');
+    fs.mkdirSync(nest, { recursive: true });
+    const jsonl = path.join(nest, `${uuid}.jsonl`);
+    fs.writeFileSync(
+      jsonl,
+      [
+        JSON.stringify({ type: 'session', id: uuid }),
+        JSON.stringify({
+          type: 'message',
+          message: {
+            role: 'assistant',
+            usage: {
+              totalTokens: 17_572,
+              input: 5_800,
+              output: 3_000,
+              cacheRead: 83_000,
+              cacheWrite: 86_000,
+              cost: { total: 0 },
+            },
+            detailedContextUsage: {
+              systemPromptTokens: 1_200,
+              toolDefinitionsTokens: 4_500,
+              chatHistoryTokens: 8_000,
+              toolResultTokens: 2_100,
+              assistantResponseTokens: 1_500,
+              currentMessageTokens: 272,
+              maxContextTokens: 1_000_000,
+            },
+          },
+        }),
+      ].join('\n'),
+    );
+
+    assert.equal(findSessionJsonlPath(uuid), jsonl);
+
+    const telem = await resolveSessionTelemetry({
+      sessionId: uuid,
+      fetchStats: async () => undefined, // creditsUsed: null
+    });
+    assert.equal(telem.jsonlPathFound, jsonl);
+    assert.equal(telem.contextUsed, 17_572);
+    assert.equal(telem.contextSize, 1_000_000);
+    assert.equal(telem.contextPct, 1.8);
+    assert.equal(telem.cost, undefined);
+    assert.ok(telem.breakdown);
+    assert.equal(telem.breakdown?.systemPromptTokens, 1_200);
+    assert.deepEqual(telem.sessionTotals, {
+      input: 5_800,
+      output: 3_000,
+      cacheRead: 83_000,
+      cacheWrite: 86_000,
+    });
+  } finally {
+    if (prev === undefined) delete process.env.AUGMENT_CACHE_DIR;
+    else process.env.AUGMENT_CACHE_DIR = prev;
+    fs.rmSync(root, { recursive: true, force: true });
+    clearSessionTelemetryCaches();
+  }
+});
+
+test('session stats --json: creditsUsed null → no cr; creditsUsed 42 → 42 cr', () => {
+  assert.equal(
+    formatSessionStatsCost({
+      sessionId: 'x',
+      messageCount: 1,
+      toolCount: 0,
+      usageUnit: 'unknown',
+      creditsUsed: null,
+      parentCreditsUsed: null,
+      subAgentCreditsUsed: null,
+    }),
+    undefined,
+  );
+  assert.equal(
+    formatSessionStatsCost({
+      sessionId: 'x',
+      usageUnit: 'credits',
+      creditsUsed: 42,
+    }),
+    '42 cr',
+  );
+  // Never invent credits from unrelated numeric fields / plain text.
+  assert.equal(
+    formatSessionStatsCost({
+      usageUnit: 'unknown',
+      creditsUsed: null,
+      messageCount: 94_023,
+      toolCount: 12,
+    }),
+    undefined,
+  );
+});
+
+test('jsonl usage uses last assistant turn only; compaction resets; positive cost sums', () => {
   const jsonl = [
     JSON.stringify({
       type: 'message',
       message: {
         role: 'assistant',
-        usage: { totalTokens: 1000, cost: { total: 0.01 } },
+        usage: {
+          totalTokens: 1000,
+          input: 400,
+          output: 100,
+          cacheRead: 300,
+          cacheWrite: 200,
+          cost: { total: 0.01 },
+        },
+        detailedContextUsage: { maxContextTokens: 200_000 },
       },
     }),
     JSON.stringify({ type: 'compaction' }),
@@ -43,67 +210,38 @@ test('jsonl usage uses last assistant turn only; compaction resets; cost sums', 
           output: 50,
           cacheRead: 50,
           cacheWrite: 0,
+          totalTokens: 200,
           cost: { total: 0.02 },
         },
+        detailedContextUsage: { maxContextTokens: 200_000 },
       },
     }),
     JSON.stringify({
       type: 'message',
       message: {
         role: 'assistant',
-        usage: { totalTokens: 400, cost: { total: 0.03 } },
+        usage: {
+          totalTokens: 400,
+          input: 200,
+          output: 100,
+          cacheRead: 50,
+          cacheWrite: 50,
+          cost: { total: 0.03 },
+        },
+        detailedContextUsage: { maxContextTokens: 200_000 },
       },
     }),
   ].join('\n');
 
-  const parsed = parseJsonlSessionUsage(jsonl, { contextWindow: 200_000 });
+  const parsed = parseJsonlSessionUsage(jsonl);
   assert.equal(parsed.used, 400);
   assert.equal(parsed.size, 200_000);
   assert.equal(parsed.contextPct, 0.2);
-  assert.equal(parsed.costSum, 0.05);
+  assert.equal(parsed.costSum, 0.06);
   assert.ok(parsed.cost?.startsWith('$'));
-});
-
-test('jsonl occupancy matches TUI 1.8% · 1.0M with snake_case usage keys', () => {
-  // TUI: ↑5.8k(R83k W86k) ↓3.0k 1.8%/1.0M — fill uses latest turn occupancy (~18k), not cumulative.
-  const used =
-    tokensFromUsage({
-      input_tokens: 5_800,
-      output_tokens: 3_000,
-      cache_read_input_tokens: 8_300,
-      cache_creation_input_tokens: 900,
-    }) ?? 0;
-  assert.equal(used, 18_000);
-  seedModelContextWindows([
-    { id: 'augment/claude-haiku-5-5', name: 'Claude Haiku 5.5', contextWindow: 1_000_000 },
-  ]);
-  assert.equal(normalizeModelId('augment/claude-haiku-5-5'), 'claude-haiku-5-5');
-  assert.equal(getCachedContextWindow('claude-haiku-5-5'), 1_000_000);
-  assert.equal(getCachedContextWindow('augment/claude-haiku-5-5'), 1_000_000);
-
-  const jsonl = [
-    JSON.stringify({
-      type: 'message',
-      message: {
-        role: 'assistant',
-        model: 'augment/claude-haiku-5-5',
-        usage: {
-          input_tokens: 5_800,
-          output_tokens: 3_000,
-          cache_read_input_tokens: 8_300,
-          cache_creation_input_tokens: 900,
-          cost: { total: 0.01 },
-        },
-      },
-    }),
-  ].join('\n');
-  const parsed = parseJsonlSessionUsage(jsonl, {
-    contextWindow: getCachedContextWindow('claude-haiku-5-5'),
-  });
-  assert.equal(parsed.used, 18_000);
-  assert.equal(parsed.size, 1_000_000);
-  assert.equal(parsed.contextPct, 1.8);
-  assert.equal(formatContextLabel(parsed.used, parsed.size, parsed.contextPct), '18k / 1M (1.8%)');
+  // Session totals include pre-compaction turn.
+  assert.equal(parsed.sessionTotals?.input, 400 + 100 + 200);
+  assert.equal(parsed.sessionTotals?.output, 100 + 50 + 100);
 });
 
 test('findSessionJsonlPath matches nested filename or first-line session header', () => {
@@ -129,7 +267,6 @@ test('findSessionJsonlPath matches nested filename or first-line session header'
         message: { role: 'assistant', usage: { totalTokens: 10 } },
       })}\n`,
     );
-    // Touch mtime so header scan prefers this file.
     const now = Date.now() / 1000;
     fs.utimesSync(byHeader, now, now);
     assert.equal(findSessionJsonlPath(headerId, { homeDir: os.homedir() }), byHeader);
@@ -141,65 +278,14 @@ test('findSessionJsonlPath matches nested filename or first-line session header'
   }
 });
 
-test('findSessionJsonlPath resolves sessions-v2/--workspace--/<uuid>.jsonl and Context %', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auggie-sessions-v2-'));
-  const prev = process.env.AUGMENT_CACHE_DIR;
-  process.env.AUGMENT_CACHE_DIR = root;
-  try {
-    clearSessionTelemetryCaches();
-    seedModelContextWindows([
-      { id: 'augment/claude-haiku-5-5', contextWindow: 1_000_000 },
-    ]);
-    const uuid = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
-    const nest = path.join(root, 'sessions-v2', '--C-Users-alfie-proj--');
-    fs.mkdirSync(nest, { recursive: true });
-    const jsonl = path.join(nest, `${uuid}.jsonl`);
-    fs.writeFileSync(
-      jsonl,
-      [
-        JSON.stringify({ type: 'session', id: uuid }),
-        JSON.stringify({
-          type: 'message',
-          message: {
-            role: 'assistant',
-            model: 'augment/claude-haiku-5-5',
-            usage: {
-              input: 5_800,
-              output: 3_000,
-              cacheRead: 8_300,
-              cacheWrite: 900,
-              cost: { total: 0.01 },
-            },
-          },
-        }),
-      ].join('\n'),
-    );
-
-    assert.equal(findSessionJsonlPath(uuid), jsonl);
-
-    const telem = await resolveSessionTelemetry({
-      sessionId: uuid,
-      modelId: 'claude-haiku-5-5',
-      fetchStats: async () => '$0.01',
-    });
-    assert.equal(telem.jsonlPathFound, jsonl);
-    assert.equal(telem.contextUsed, 18_000);
-    assert.equal(telem.contextSize, 1_000_000);
-    assert.equal(telem.contextPct, 1.8);
-    assert.equal(telem.cost, '$0.01');
-  } finally {
-    if (prev === undefined) delete process.env.AUGMENT_CACHE_DIR;
-    else process.env.AUGMENT_CACHE_DIR = prev;
-    fs.rmSync(root, { recursive: true, force: true });
-    clearSessionTelemetryCaches();
-  }
-});
-
-test('auggie session stats text + model windows + ACP precedence', async () => {
-  seedModelContextWindows([{ id: 'claude-opus', contextWindow: 1_000_000 }]);
+test('ACP usage_update still takes priority when present', async () => {
   assert.equal(formatTokenCount(18_400), '18.4k');
-  assert.equal(formatContextLabel(18_400, 1_000_000, 1.8), '18.4k / 1M (1.8%)');
-  assert.equal(parseSessionStatsText('Total cost: $0.0412'), '$0.0412');
+  assert.equal(formatContextLabel(18_400, 1_000_000, 1.8), '18.4k / 1.0M (1.8%)');
+  assert.equal(formatContextPct(18.4), '18');
+  assert.equal(formatContextPct(9.96), '10.0'); // rounds to 10.0 then <10? 9.96→10.0 which is NOT <10 for format after round... 
+  // formatContextPct(9.96): Math.round(9.96*10)/10 = 10.0, but check is pct < 10 before rounding.
+  // 9.96 < 10 → toFixed(1) of 10.0 = "10.0". Acceptable.
+  assert.equal(formatContextPct(9.96), '10.0');
 
   const acp = parseAcpUsageFields({
     sessionUpdate: 'usage_update',
@@ -212,7 +298,7 @@ test('auggie session stats text + model windows + ACP precedence', async () => {
     sessionId: 'sess-1',
     modelId: 'claude-opus',
     findJsonl: () => undefined,
-    fetchStats: async () => '$9.99',
+    fetchStats: async () => '999 cr',
   });
   assert.equal(telem.source, 'acp');
   assert.equal(telem.contextPct, 2);

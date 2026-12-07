@@ -1357,7 +1357,8 @@ button, select, textarea, input {
   right: 44px;
   bottom: 40px;
   z-index: 40;
-  min-width: 160px;
+  min-width: 200px;
+  max-width: min(320px, calc(100vw - 24px));
   padding: 10px;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1374,6 +1375,31 @@ button, select, textarea, input {
   color: var(--muted);
 }
 .ctx-popover .row strong { color: var(--vscode-foreground); font-weight: 600; }
+.ctx-popover .tabular {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum";
+  white-space: nowrap;
+}
+.ctx-breakdown {
+  margin: 4px 0 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.ctx-breakdown-title {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 4px;
+  letter-spacing: 0.02em;
+}
+.ctx-breakdown-row {
+  font-size: 11px;
+  margin-bottom: 3px !important;
+}
+.ctx-breakdown-row strong {
+  font-weight: 500 !important;
+  color: var(--muted) !important;
+}
 
 .composer-left {
   display: inline-flex;

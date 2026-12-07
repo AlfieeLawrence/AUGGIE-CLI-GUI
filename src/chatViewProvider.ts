@@ -86,8 +86,10 @@ import {
 } from './sdkPermissionBridge';
 import {
   formatContextLabel,
-  refreshModelContextWindows,
+  formatSessionTotalsLabel,
   resolveSessionTelemetry,
+  type ContextBreakdown,
+  type SessionTokenTotals,
 } from './sessionTelemetry';
 import {
   discoverSlashCommands,
@@ -183,6 +185,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private contextSize?: number;
   private cost?: string;
   private contextLabel?: string;
+  private contextBreakdown?: ContextBreakdown;
+  private sessionTotals?: SessionTokenTotals;
+  private sessionTotalsLabel?: string;
   private ready = false;
   private startPromise: Promise<void> | undefined;
   private currentAssistant = '';
@@ -940,7 +945,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           return {};
         },
       });
-      void refreshModelContextWindows({ auggiePath, cwd: root });
       this.transport.setHandlers({
         onChunk: (turnId, delta) => {
           if (turnId !== this.currentTurnId) {
@@ -3539,10 +3543,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private async refreshStats(opts?: { preferAcpUsage?: boolean }): Promise<void> {
     const cfg = vscode.workspace.getConfiguration('auggieChat');
     const auggiePath = cfg.get<string>('auggiePath') || 'auggie';
-    void refreshModelContextWindows({
-      auggiePath,
-      cwd: this.workspaceRoot(),
-    });
 
     const acp =
       opts?.preferAcpUsage && (this.contextPct != null || this.cost)
@@ -3572,8 +3572,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     else if (telem.source !== 'acp') this.contextUsed = undefined;
     if (telem.contextSize != null) this.contextSize = telem.contextSize;
     else if (telem.source !== 'acp') this.contextSize = undefined;
-    if (telem.cost) this.cost = telem.cost;
-    else if (telem.source !== 'acp') this.cost = undefined;
+    // Cost is only set when Auggie reports a real value — never invent `cr` from tokens.
+    if (telem.source === 'acp') {
+      if (telem.cost) this.cost = telem.cost;
+    } else {
+      this.cost = telem.cost;
+      this.contextBreakdown = telem.breakdown;
+      this.sessionTotals = telem.sessionTotals;
+      this.sessionTotalsLabel = formatSessionTotalsLabel(telem.sessionTotals);
+    }
     this.contextLabel = formatContextLabel(
       this.contextUsed,
       this.contextSize,
@@ -3587,7 +3594,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       used: this.contextUsed,
       contextWindow: this.contextSize,
       pct: this.contextPct,
-      cost: this.cost,
+      cost: this.cost ?? null,
+      breakdown: this.contextBreakdown,
+      sessionTotals: this.sessionTotals,
       modelFromJsonl: telem.modelId,
       failureReason: telem.failureReason,
       source: telem.source,
@@ -3652,6 +3661,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       contextSize: this.contextSize,
       contextLabel: this.contextLabel,
       cost: this.cost,
+      contextBreakdown: this.contextBreakdown,
+      sessionTotals: this.sessionTotals,
+      sessionTotalsLabel: this.sessionTotalsLabel,
       cliVersion: getLastAgentVersion(),
       freshContext: this.freshContext,
       activeThreadId: this.activeThreadId,

@@ -148,8 +148,24 @@ const state = {
   thinkingEffort: 'medium' as ThinkingEffort,
   permissionPreset: 'assisted' as PermissionPreset,
   contextPct: undefined as number | undefined,
+  contextUsed: undefined as number | undefined,
+  contextSize: undefined as number | undefined,
   contextLabel: undefined as string | undefined,
   cost: undefined as string | undefined,
+  contextBreakdown: undefined as
+    | {
+        systemPromptTokens?: number;
+        toolDefinitionsTokens?: number;
+        chatHistoryTokens?: number;
+        toolResultTokens?: number;
+        assistantResponseTokens?: number;
+        currentMessageTokens?: number;
+      }
+    | undefined,
+  sessionTotals: undefined as
+    | { input: number; output: number; cacheRead: number; cacheWrite: number }
+    | undefined,
+  sessionTotalsLabel: undefined as string | undefined,
   cliVersion: undefined as string | undefined,
   freshContext: false,
   /** Live steps for the in-flight turn only (keyed by callId). */
@@ -1096,8 +1112,10 @@ function renderCtxRing(): void {
   const cost = (state.cost || '').trim();
   const bits: string[] = [];
   if (pct != null) {
-    bits.push(sizeLabel ? `${pct}% · ${sizeLabel}` : `${pct}%`);
+    const pctLabel = formatPctShort(pct);
+    bits.push(sizeLabel ? `${pctLabel}% · ${sizeLabel}` : `${pctLabel}%`);
   }
+  // Only append cost when Auggie reported a real value — never fake `cr`.
   if (cost) bits.push(cost);
   costReadout.textContent = bits.join('  |  ') || '—';
   costReadout.title = state.contextLabel || costReadout.textContent;
@@ -1107,13 +1125,18 @@ function renderCtxRing(): void {
   renderBusyElsewhereBanner();
 }
 
+function formatPctShort(pct: number): string {
+  if (pct < 10) return (Math.round(pct * 10) / 10).toFixed(1);
+  return String(Math.round(pct));
+}
+
 function formatTokenCountShort(n: number): string {
   if (n >= 1_000_000) {
-    const m = n / 1_000_000;
-    return `${Number.isInteger(m) ? m.toFixed(0) : m.toFixed(1).replace(/\.0$/, '')}M`;
+    return `${(n / 1_000_000).toFixed(1)}M`;
   }
   if (n >= 1_000) {
     const k = n / 1_000;
+    if (k < 10) return `${k.toFixed(1)}k`;
     return `${Number.isInteger(k) ? k.toFixed(0) : k.toFixed(1).replace(/\.0$/, '')}k`;
   }
   return String(Math.round(n));
@@ -1126,17 +1149,55 @@ function renderCtxPopover(): void {
   const pctRow = el('div', 'row');
   const contextText =
     state.contextLabel ||
-    (state.contextPct != null ? `${state.contextPct}%` : '—');
+    (state.contextPct != null ? `${formatPctShort(state.contextPct)}%` : '—');
   pctRow.append(el('span', '', 'Context'), el('strong', '', contextText));
+  ctxPopover.append(pctRow);
+
+  const bd = state.contextBreakdown;
+  if (bd) {
+    const section = el('div', 'ctx-breakdown');
+    section.appendChild(el('div', 'ctx-breakdown-title', 'Breakdown'));
+    const rows: Array<[string, number | undefined]> = [
+      ['System prompt', bd.systemPromptTokens],
+      ['Tool definitions', bd.toolDefinitionsTokens],
+      ['Chat history', bd.chatHistoryTokens],
+      ['Tool results', bd.toolResultTokens],
+      ['Last response', bd.assistantResponseTokens],
+    ];
+    for (const [label, value] of rows) {
+      if (value == null) continue;
+      const row = el('div', 'row ctx-breakdown-row');
+      row.append(
+        el('span', '', label),
+        el('strong', 'tabular', formatTokenCountShort(value)),
+      );
+      section.appendChild(row);
+    }
+    ctxPopover.appendChild(section);
+  }
+
+  if (state.sessionTotalsLabel) {
+    const totalsRow = el('div', 'row');
+    totalsRow.append(
+      el('span', '', 'Session Tokens'),
+      el('strong', 'tabular', state.sessionTotalsLabel),
+    );
+    ctxPopover.appendChild(totalsRow);
+  }
+
   const costRow = el('div', 'row');
-  costRow.append(el('span', '', 'Cost'), el('strong', '', state.cost || '—'));
-  ctxPopover.append(pctRow, costRow);
-  if (state.contextPct == null && !state.cost) {
-    const ver = state.cliVersion ? ` ${state.cliVersion}` : ' 1.2.3';
+  const costValue = (state.cost || '').trim();
+  costRow.append(
+    el('span', '', 'Cost / Credits'),
+    el('strong', '', costValue || 'N/A'),
+  );
+  ctxPopover.appendChild(costRow);
+  if (!costValue) {
     ctxPopover.appendChild(
-      el('div', 'ctx-note', `Not reported by Auggie CLI${ver} over ACP`),
+      el('div', 'ctx-note', 'Billing: N/A (not reported by Auggie CLI)'),
     );
   }
+
   const compact = el('button', 'primary-btn', 'Compact') as HTMLButtonElement;
   compact.type = 'button';
   compact.style.width = '100%';
@@ -2707,8 +2768,13 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       if (msg.routeReason != null) state.streamRouteReason = msg.routeReason;
       if (msg.routeProfile != null) state.streamRouteProfile = msg.routeProfile;
       state.contextPct = msg.contextPct;
+      state.contextUsed = msg.contextUsed;
+      state.contextSize = msg.contextSize;
       state.contextLabel = msg.contextLabel;
       state.cost = msg.cost;
+      state.contextBreakdown = msg.contextBreakdown;
+      state.sessionTotals = msg.sessionTotals;
+      state.sessionTotalsLabel = msg.sessionTotalsLabel;
       if (msg.cliVersion != null) state.cliVersion = msg.cliVersion;
       if (msg.freshContext != null) state.freshContext = msg.freshContext;
       if (msg.activeThreadId) state.activeThreadId = msg.activeThreadId;
