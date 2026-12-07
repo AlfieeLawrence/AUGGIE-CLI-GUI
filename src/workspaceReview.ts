@@ -33,6 +33,7 @@ import {
   listWorkspaceReviewFiles,
   newFilesSinceTurnStart,
 } from './workspaceWalk';
+import { assertSafeFsPath } from './processSafety';
 
 export {
   buildNativeReviewDiff,
@@ -673,6 +674,7 @@ export class WorkspaceReview {
 
   /** ACP fs/write_text_file: snapshot first, write, recompute. */
   async handleFsWriteTextFile(rawPath: string, content: string): Promise<void> {
+    assertSafeFsPath(rawPath);
     const ref = toReviewKey(this.workspaceRoot, rawPath, this.workspaceRoot);
     if (!ref) return;
     await this.snapshotPath(rawPath, 'acp.fs_write');
@@ -699,6 +701,7 @@ export class WorkspaceReview {
     line?: number;
     limit?: number;
   }): Promise<{ content: string }> {
+    assertSafeFsPath(opts.path);
     const abs = canonicalizeFsPath(opts.path, this.workspaceRoot);
     const open = vscode.workspace.textDocuments.find(
       (d) =>

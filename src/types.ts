@@ -34,6 +34,8 @@ export interface SubagentRunView {
   outputMarkdown: string;
   latestLine?: string;
   childJsonlPath?: string;
+  /** Assisted ask-user blocked write/shell inside a non-interactive subagent. */
+  permissionHint?: string;
 }
 
 export type ReviewFileStatus = 'added' | 'modified' | 'deleted';

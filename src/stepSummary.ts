@@ -201,10 +201,18 @@ export function classifyStepKind(input: {
   return 'other';
 }
 
+/** Normalize step paths so "Edited N files" matches unique Change Review keys. */
+function stepPathKey(step: StepSummary): string {
+  return (step.path || step.label || step.callId || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .toLowerCase();
+}
+
 /** Cursor-style collapsed summary, e.g. `Ran 4 commands · Read 2 files`. */
 export function summarizeSteps(steps: StepSummary[]): string {
   let commands = 0;
-  let edits = 0;
+  const editPaths = new Set<string>();
   const readPaths = new Set<string>();
   let other = 0;
 
@@ -220,10 +228,9 @@ export function summarizeSteps(steps: StepSummary[]): string {
     if (kind === 'command') {
       commands += 1;
     } else if (kind === 'edit') {
-      edits += 1;
+      editPaths.add(stepPathKey(step));
     } else if (kind === 'read') {
-      const key = (step.path || step.label || step.callId).replace(/\\/g, '/');
-      readPaths.add(key);
+      readPaths.add(stepPathKey(step));
     } else if (kind === 'agent') {
       other += 1;
     } else {
@@ -238,8 +245,10 @@ export function summarizeSteps(steps: StepSummary[]): string {
   if (readPaths.size) {
     parts.push(readPaths.size === 1 ? 'Read 1 file' : `Read ${readPaths.size} files`);
   }
-  if (edits) {
-    parts.push(edits === 1 ? 'Edited 1 file' : `Edited ${edits} files`);
+  if (editPaths.size) {
+    parts.push(
+      editPaths.size === 1 ? 'Edited 1 file' : `Edited ${editPaths.size} files`,
+    );
   }
   if (other) {
     parts.push(other === 1 ? '1 tool' : `${other} tools`);

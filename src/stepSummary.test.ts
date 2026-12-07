@@ -162,3 +162,30 @@ test('summarizeSteps dedupes repeated reads and formats Cursor-style text', () =
   ]);
   assert.equal(text, 'Ran 2 commands · Read 1 file · Edited 1 file');
 });
+
+test('summarizeSteps counts unique edit paths (matches Change Review dock)', () => {
+  const text = summarizeSteps([
+    {
+      callId: 'e1',
+      kind: 'edit',
+      label: 'a.md',
+      status: 'done',
+      path: 'docling-test/tests/a.md',
+    },
+    {
+      callId: 'e2',
+      kind: 'edit',
+      label: 'a.md again',
+      status: 'done',
+      path: 'docling-test\\tests\\a.md',
+    },
+    {
+      callId: 'e3',
+      kind: 'edit',
+      label: 'b.md',
+      status: 'done',
+      path: 'docling-test/tests/b.md',
+    },
+  ]);
+  assert.equal(text, 'Edited 2 files');
+});
