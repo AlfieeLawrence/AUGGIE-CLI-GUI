@@ -23,6 +23,8 @@ export type TabSessionRef = {
 export type HandedOffTabState = {
   terminalName: string;
   openedAt: number;
+  /** Pre-handoff `.jsonl` snapshot for post-TUI drift detection. */
+  jsonlStat?: { path?: string; mtimeMs: number; size: number };
 };
 
 /**

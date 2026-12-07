@@ -16,12 +16,20 @@ export interface ThreadMessage {
   steps?: StepSummary[];
 }
 
+export type SyncedJsonlStat = {
+  path?: string;
+  mtimeMs: number;
+  size: number;
+};
+
 export interface ThreadRecord {
   id: string;
   title: string;
   updatedAt: string;
   nativeSessionId?: string;
   messages: ThreadMessage[];
+  /** Last `.jsonl` mtime/size synced into `messages` (drift detection). */
+  lastSyncedJsonlStat?: SyncedJsonlStat;
 }
 
 const STORAGE_KEY = 'auggieChat.uiThreads.v2';
@@ -77,6 +85,7 @@ export class ThreadStore {
       updatedAt: thread.updatedAt || new Date().toISOString(),
       nativeSessionId: thread.nativeSessionId,
       messages: thread.messages.slice(),
+      lastSyncedJsonlStat: thread.lastSyncedJsonlStat,
     };
     others.unshift(record);
     this.write(others.slice(0, MAX_THREADS));
@@ -127,6 +136,29 @@ export class ThreadStore {
         t.title = message.text.trim().slice(0, 80) || t.title;
       }
       t.updatedAt = new Date().toISOString();
+    });
+  }
+
+  /** Replace the entire UI transcript (e.g. after CLI TUI disk rehydrate). */
+  replaceMessages(threadId: string, messages: ThreadMessage[]): void {
+    this.update(threadId, (t) => {
+      t.messages = messages.slice(-MAX_MESSAGES_PER_THREAD);
+      t.updatedAt = new Date().toISOString();
+      if (
+        (!t.title || t.title === 'New Task' || t.title === 'New chat') &&
+        messages.length
+      ) {
+        const firstUser = messages.find((m) => m.role === 'user' && m.text.trim());
+        if (firstUser) {
+          t.title = firstUser.text.trim().slice(0, 80);
+        }
+      }
+    });
+  }
+
+  setLastSyncedJsonlStat(threadId: string, stat: SyncedJsonlStat | undefined): void {
+    this.update(threadId, (t) => {
+      t.lastSyncedJsonlStat = stat;
     });
   }
 

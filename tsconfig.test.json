@@ -74,7 +74,10 @@
     "src/slashCommands.ts",
     "src/slashCommands.test.ts",
     "src/terminalHandoff.ts",
-    "src/terminalHandoff.test.ts"
+    "src/terminalHandoff.test.ts",
+    "src/sessionHistory.ts",
+    "src/sessionHistory.test.ts",
+    "src/threadStore.ts"
   ],
   "exclude": [],
   "compilerOptions": {

@@ -314,6 +314,75 @@ export class AcpTransport {
   }
 
   /**
+   * Best-effort ACP `session/close` so a warm process releases its in-memory copy
+   * before Terminal TUI takes the same session. Fail-silent when unsupported.
+   */
+  async tryCloseSession(sessionId?: string): Promise<boolean> {
+    const client = this.client as unknown as {
+      connection?: {
+        closeSession?: (params: { sessionId: string }) => Promise<unknown>;
+      };
+      sessionId?: string | null;
+    } | null;
+    if (!client?.connection) return false;
+    const id =
+      (sessionId || client.sessionId || this.runtimeAcpSessionId || '').trim() || undefined;
+    if (!id || typeof client.connection.closeSession !== 'function') {
+      return false;
+    }
+    try {
+      acpLog.info('session/close →', { sessionId: id });
+      await client.connection.closeSession({ sessionId: id });
+      if (this.runtimeAcpSessionId === id) {
+        this.runtimeAcpSessionId = undefined;
+      }
+      acpLog.info('session/close ←', { sessionId: id });
+      return true;
+    } catch (err) {
+      acpLog.warn('session/close failed (best-effort)', {
+        sessionId: id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  /**
+   * Force disk→RAM alignment: close (best-effort), clear bound id, recycle the
+   * idle `auggie --acp` subprocess, then resume the UUID from `.jsonl`.
+   * Call only when no turn is streaming.
+   */
+  async recycleAndResumeSession(sessionId: string): Promise<{ recycled: boolean }> {
+    const target = nativeSessionRef(sessionId);
+    if (!target) {
+      return { recycled: false };
+    }
+    if (this.isTurning) {
+      throw new Error('Cannot recycle ACP while a turn is in progress.');
+    }
+    await this.enqueueLifecycle(async () => {
+      await this.tryCloseSession(target);
+      // Clear so the next spawn cannot no-op via shouldSkipSessionResume.
+      this.runtimeAcpSessionId = undefined;
+      if (!this.options) {
+        throw new Error('ACP transport has not been started.');
+      }
+      this.options = {
+        ...this.options,
+        sessionId: target,
+        forkFrom: undefined,
+      };
+      await this.respawnUnlocked({ reason: 'session.refresh_sync' });
+      if (isSessionUuid(target) && this.runtimeAcpSessionId && this.runtimeAcpSessionId !== target) {
+        throw new Error(
+          `ACP rebound to ${this.runtimeAcpSessionId} instead of ${target} after refresh sync.`,
+        );
+      }
+    });
+    return { recycled: true };
+  }
+
+  /**
    * Before every session/prompt: assert the live ACP session matches the target thread.
    * Draft / unbound threads must use a fresh session (caller should have called newSession).
    */

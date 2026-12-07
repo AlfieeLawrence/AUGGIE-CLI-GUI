@@ -85,6 +85,13 @@ import {
   setActivePermissionModeGetter,
 } from './sdkPermissionBridge';
 import {
+  jsonlStatDrifted,
+  loadSessionTranscript,
+  readJsonlStat,
+  readJsonlStatAsync,
+} from './sessionHistory';
+import {
+  findSessionJsonlPath,
   formatContextLabel,
   formatSessionTotalsLabel,
   resolveSessionTelemetry,
@@ -114,7 +121,7 @@ import {
   focusOrCreateDraft,
   type DraftThreadRecord,
 } from './threadDrafts';
-import { ThreadStore, type ThreadRecord } from './threadStore';
+import { ThreadStore, type SyncedJsonlStat, type ThreadRecord } from './threadStore';
 import type {
   HostToWebviewMessage,
   PendingApproval,
@@ -1182,6 +1189,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
+    // Pre-send drift guard: if CLI/TUI appended to `.jsonl` since last sync, rehydrate
+    // + recycle ACP BEFORE session/prompt so we chain onto the newest parentId.
+    try {
+      if (await this.tabJsonlDrifted(threadId)) {
+        await this.syncTabFromDisk(threadId, {
+          recycleAcp: true,
+          reason: 'pre_send_drift',
+          clearHandoffBanner: true,
+        });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      acpLog.warn('pre_send_drift sync failed', { threadId, message });
+      this.post({
+        type: 'error:banner',
+        message: `Session sync before send failed: ${message}`,
+        recoverable: true,
+        restoreComposerText: msg.text,
+      });
+      return;
+    }
+
     // Refresh catalog occasionally so router validation stays current.
     if (this.catalog.models.length === 0) {
       await this.refreshModels();
@@ -1358,6 +1387,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (this.activeThreadId === threadId) {
         this.activeSessionId = this.transport.nativeSessionId ?? this.activeSessionId;
       }
+      this.rememberJsonlStatForTab(
+        threadId,
+        this.transport.nativeSessionId ?? this.resolveThread(threadId)?.nativeSessionId,
+      );
       this.runningThreadId = undefined;
       this.pushThreads();
       await this.refreshStats({ preferAcpUsage: this.transport.didReportUsageThisTurn });
@@ -1904,12 +1937,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.syncActiveTabId(threadId);
     const thread = this.resolveThread(threadId);
     // Strictly this tab's session — never transport.nativeSessionId / stale activeSessionId.
+    const resumeTarget = resumeTargetForThread(thread?.nativeSessionId);
     const sessionPath = resolveTabSessionForHandoff({
       tabId: threadId,
       title: thread?.title,
-      sessionId: resumeTargetForThread(thread?.nativeSessionId),
+      sessionId: resumeTarget,
       sessionFilePath: undefined,
     });
+    // Release warm ACP's in-memory copy before TUI takes the same session.
+    if (resumeTarget) {
+      void this.transport.tryCloseSession(resumeTarget);
+    }
+    const preStat = sessionPath ? readJsonlStat(sessionPath) : undefined;
     const cfg = vscode.workspace.getConfiguration('auggieChat');
     const auggiePath = cfg.get<string>('auggiePath') || 'auggie';
     const prefs = this.openTabPrefs.get(threadId);
@@ -1925,6 +1964,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       sessionId: thread?.nativeSessionId,
       sessionPath: sessionPath || null,
       fresh: !sessionPath,
+      jsonlStat: preStat || null,
     });
     const terminal = vscode.window.createTerminal({
       name: plan.name,
@@ -1934,7 +1974,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.handedOffTabs = setHandedOffTab(this.handedOffTabs, threadId, {
       terminalName: plan.name,
       openedAt: Date.now(),
+      jsonlStat: preStat,
     });
+    if (preStat) {
+      this.threads.setLastSyncedJsonlStat(threadId, {
+        path: preStat.path,
+        mtimeMs: preStat.mtimeMs,
+        size: preStat.size,
+      });
+    }
     terminal.show(true);
     terminal.sendText(plan.commandLine, true);
     this.pushTerminalHandoffBanner(threadId);
@@ -1942,27 +1990,62 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private async refreshAfterTerminalHandoff(threadId: string | undefined): Promise<void> {
     if (!threadId) return;
-    this.clearTerminalHandoffForTab(threadId);
-    await this.ensureStarted();
+    await this.syncTabFromDisk(threadId, {
+      recycleAcp: true,
+      reason: 'terminal_refresh',
+      clearHandoffBanner: true,
+    });
+  }
+
+  /**
+   * Rehydrate tab transcript from sessions-v2 `.jsonl` (active leaf branch),
+   * push webview + telemetry, and optionally recycle idle ACP so the next
+   * prompt chains onto the CLI's latest parentId.
+   */
+  private async syncTabFromDisk(
+    threadId: string,
+    opts?: {
+      recycleAcp?: boolean;
+      reason?: string;
+      clearHandoffBanner?: boolean;
+    },
+  ): Promise<{
+    synced: boolean;
+    messageCount: number;
+    leafId?: string;
+    acpRecycled: boolean;
+  }> {
     const thread = this.resolveThread(threadId);
-    const resumeTarget = resumeTargetForThread(thread?.nativeSessionId);
-    if (this.activeThreadId === threadId && resumeTarget) {
-      try {
-        await this.transport.setSessionBinding({ sessionId: resumeTarget });
-        this.activeSessionId = this.transport.nativeSessionId ?? resumeTarget;
-        if (this.activeSessionId) {
-          this.threads.bindNativeSession(threadId, this.activeSessionId);
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        this.post({
-          type: 'error:banner',
-          message: `Could not re-bind session after Terminal: ${message}`,
-          recoverable: true,
-        });
-      }
+    const sessionId = resumeTargetForThread(thread?.nativeSessionId);
+    if (!sessionId) {
+      if (opts?.clearHandoffBanner) this.clearTerminalHandoffForTab(threadId);
+      return { synced: false, messageCount: 0, acpRecycled: false };
     }
-    await this.refreshStats();
+
+    const transcript = loadSessionTranscript(sessionId);
+    if (!transcript) {
+      if (opts?.clearHandoffBanner) this.clearTerminalHandoffForTab(threadId);
+      acpLog.warn('session.refresh_sync missing jsonl', {
+        tabId: threadId,
+        sessionId,
+        reason: opts?.reason,
+      });
+      return { synced: false, messageCount: 0, acpRecycled: false };
+    }
+
+    // Completely replace UI messages with the active disk branch.
+    if (this.draftThread?.id === threadId) {
+      this.draftThread.messages = transcript.messages.slice() as DraftThreadRecord['messages'];
+      this.draftThread.updatedAt = new Date().toISOString();
+    } else {
+      this.threads.replaceMessages(threadId, transcript.messages);
+    }
+    this.threads.setLastSyncedJsonlStat(threadId, {
+      path: transcript.stat.path,
+      mtimeMs: transcript.stat.mtimeMs,
+      size: transcript.stat.size,
+    });
+
     this.pushThreads();
     if (this.activeThreadId === threadId) {
       const shown = this.resolveThread(threadId);
@@ -1970,12 +2053,89 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.post({
           type: 'thread:show',
           thread: this.toThreadSummary(shown),
-          freshContext: this.freshContext,
+          freshContext: false,
         });
       }
+    }
+
+    await this.refreshStats();
+    if (this.activeThreadId === threadId) {
       this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
     }
-    this.pushTerminalHandoffBanner(threadId);
+
+    let acpRecycled = false;
+    const shouldRecycle =
+      Boolean(opts?.recycleAcp) &&
+      !this.transport.isTurning &&
+      !this.runningThreadId;
+    if (shouldRecycle) {
+      try {
+        await this.ensureStarted();
+        const result = await this.transport.recycleAndResumeSession(sessionId);
+        acpRecycled = result.recycled;
+        this.activeSessionId = this.transport.nativeSessionId ?? sessionId;
+        this.threads.bindNativeSession(threadId, this.activeSessionId);
+        this.freshContext = false;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.post({
+          type: 'error:banner',
+          message: `Could not re-bind session after sync: ${message}`,
+          recoverable: true,
+        });
+      }
+    }
+
+    if (opts?.clearHandoffBanner) {
+      this.clearTerminalHandoffForTab(threadId);
+    }
+
+    acpLog.info('session.refresh_sync', {
+      tabId: threadId,
+      sessionId,
+      messageCount: transcript.messages.length,
+      leafId: transcript.leafId,
+      acpRecycled,
+      reason: opts?.reason || 'sync',
+      jsonlPath: transcript.jsonlPath,
+    });
+
+    return {
+      synced: true,
+      messageCount: transcript.messages.length,
+      leafId: transcript.leafId,
+      acpRecycled,
+    };
+  }
+
+  /** Compare on-disk `.jsonl` mtime/size to the tab's lastSyncedJsonlStat. */
+  private async tabJsonlDrifted(threadId: string): Promise<boolean> {
+    const thread = this.resolveThread(threadId);
+    const sessionId = resumeTargetForThread(thread?.nativeSessionId);
+    if (!sessionId) return false;
+    const jsonlPath =
+      thread && 'lastSyncedJsonlStat' in thread && thread.lastSyncedJsonlStat?.path
+        ? thread.lastSyncedJsonlStat.path
+        : findSessionJsonlPath(sessionId);
+    if (!jsonlPath) return false;
+    const current = await readJsonlStatAsync(jsonlPath);
+    const previous: SyncedJsonlStat | undefined =
+      thread && 'lastSyncedJsonlStat' in thread ? thread.lastSyncedJsonlStat : undefined;
+    return jsonlStatDrifted(previous, current);
+  }
+
+  private rememberJsonlStatForTab(threadId: string, sessionId?: string): void {
+    const id = resumeTargetForThread(sessionId);
+    if (!id) return;
+    const jsonlPath = findSessionJsonlPath(id);
+    if (!jsonlPath) return;
+    const stat = readJsonlStat(jsonlPath);
+    if (!stat) return;
+    this.threads.setLastSyncedJsonlStat(threadId, {
+      path: stat.path,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+    });
   }
 
   /**
