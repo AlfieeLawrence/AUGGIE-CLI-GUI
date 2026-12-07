@@ -55,6 +55,12 @@ import {
   vendorLabel,
 } from '../src/routerExclusions';
 import {
+  formatCliStatusLine,
+  formatExcludedModelsSummary,
+  nextSettingsScrollAnchors,
+  PERMISSION_SEGMENTS,
+} from '../src/settingsUi';
+import {
   classifyStepKind,
   isSyntheticApprovalEcho,
   summarizeSteps,
@@ -154,7 +160,7 @@ const ICONS = {
     '<svg viewBox="0 0 16 16"><path d="M4 8h7.5A2.5 2.5 0 0 0 14 5.5v0A2.5 2.5 0 0 0 11.5 3H9"/><path d="M4 8 6.5 5.5M4 8l2.5 2.5"/></svg>',
   rename: '<svg viewBox="0 0 16 16"><path d="M3 12.5 12.5 3l1.5 1.5L4.5 14H3z"/></svg>',
   trash: '<svg viewBox="0 0 16 16"><path d="M3.5 5h9M6 5V3.5h4V5M5 5.5l.5 7h5l.5-7"/></svg>',
-  gear: '<svg viewBox="0 0 16 16"><path d="M6.4 1.8h3.2l.35 1.45 1.35.55 1.25-.9 1.6 1.6-.9 1.25.55 1.35 1.45.35v3.2l-1.45.35-.55 1.35.9 1.25-1.6 1.6-1.25-.9-1.35.55-.35 1.45H6.4l-.35-1.45-1.35-.55-1.25.9-1.6-1.6.9-1.25L2.2 9.6 1.8 9.25V6.05l1.45-.35.55-1.35-.9-1.25 1.6-1.6 1.25.9 1.35-.55z"/><circle cx="8" cy="8" r="2.1"/></svg>',
+  gear: '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.99997 6C6.89497 6 5.99997 6.895 5.99997 8C5.99997 9.105 6.89497 10 7.99997 10C9.10497 10 9.99997 9.105 9.99997 8C9.99997 6.895 9.10497 6 7.99997 6ZM7.99997 9C7.44797 9 6.99997 8.552 6.99997 8C6.99997 7.448 7.44797 7 7.99997 7C8.55197 7 8.99997 7.448 8.99997 8C8.99997 8.552 8.55197 9 7.99997 9ZM14.565 9.715L13.279 8.628C13.245 8.599 13.213 8.567 13.184 8.533C12.888 8.186 12.931 7.667 13.279 7.372L14.565 6.285C14.693 6.177 14.742 6.003 14.691 5.844C14.386 4.903 13.882 4.04 13.219 3.308C13.139 3.22 13.027 3.172 12.912 3.172C12.865 3.172 12.818 3.18 12.773 3.196L11.186 3.761C11.144 3.776 11.1 3.788 11.056 3.796C11.006 3.805 10.956 3.81 10.907 3.81C10.515 3.81 10.167 3.532 10.094 3.134L9.79097 1.482C9.76097 1.318 9.63397 1.188 9.46997 1.153C8.98997 1.051 8.49897 1 8.00097 1C7.50297 1 7.01097 1.052 6.53097 1.153C6.36697 1.188 6.23997 1.318 6.20997 1.482L5.90797 3.134C5.89997 3.178 5.88797 3.221 5.87297 3.263C5.75197 3.6 5.43397 3.81 5.09397 3.81C5.00197 3.81 4.90797 3.794 4.81597 3.762L3.22897 3.197C3.18397 3.181 3.13597 3.173 3.08997 3.173C2.97497 3.173 2.86297 3.221 2.78297 3.309C2.11897 4.041 1.61597 4.904 1.30997 5.845C1.25797 6.004 1.30797 6.178 1.43597 6.286L2.72197 7.373C2.75597 7.402 2.78797 7.434 2.81697 7.468C3.11297 7.815 3.06997 8.334 2.72197 8.629L1.43597 9.716C1.30797 9.824 1.25897 9.998 1.30997 10.157C1.61497 11.098 2.11897 11.961 2.78297 12.693C2.86297 12.781 2.97497 12.829 3.08997 12.829C3.13697 12.829 3.18397 12.821 3.22897 12.805L4.81597 12.24C4.85797 12.225 4.90197 12.213 4.94597 12.205C4.99597 12.196 5.04597 12.192 5.09497 12.192C5.48697 12.192 5.83497 12.47 5.90797 12.868L6.20997 14.52C6.23997 14.684 6.36697 14.814 6.53097 14.849C7.01097 14.951 7.50297 15.002 8.00097 15.002C8.49897 15.002 8.99097 14.95 9.46997 14.849C9.63397 14.814 9.76097 14.684 9.79097 14.52L10.094 12.868C10.102 12.824 10.114 12.781 10.129 12.739C10.25 12.402 10.568 12.192 10.908 12.192C11 12.192 11.094 12.208 11.186 12.24L12.772 12.805C12.818 12.821 12.865 12.829 12.911 12.829C13.026 12.829 13.138 12.781 13.218 12.693C13.882 11.961 14.385 11.098 14.69 10.157C14.742 9.998 14.692 9.824 14.564 9.716L14.565 9.715ZM12.728 11.726L11.521 11.296C11.323 11.226 11.117 11.19 10.908 11.19C10.139 11.19 9.44697 11.676 9.18797 12.399C9.15397 12.492 9.12897 12.588 9.11097 12.686L8.88097 13.937C8.59097 13.979 8.29597 14 8.00097 14C7.70597 14 7.41097 13.979 7.11997 13.936L6.89097 12.685C6.73197 11.818 5.97697 11.189 5.09497 11.189C4.98697 11.189 4.87697 11.199 4.76597 11.219C4.66897 11.237 4.57397 11.262 4.47997 11.295L3.27297 11.725C2.90497 11.264 2.61097 10.759 2.39397 10.214L3.36797 9.391C3.74097 9.076 3.96797 8.634 4.00797 8.148C4.04797 7.662 3.89497 7.19 3.57797 6.818C3.51397 6.743 3.44297 6.672 3.36797 6.608L2.39397 5.785C2.61097 5.24 2.90497 4.734 3.27297 4.274L4.47997 4.704C4.67797 4.774 4.88397 4.81 5.09397 4.81C5.86297 4.81 6.55497 4.324 6.81397 3.601C6.84797 3.507 6.87297 3.411 6.89097 3.314L7.11997 2.063C7.41097 2.021 7.70597 1.999 8.00097 1.999C8.29597 1.999 8.59097 2.02 8.88097 2.062L9.10997 3.313C9.26897 4.18 10.024 4.809 10.906 4.809C11.014 4.809 11.124 4.799 11.234 4.779C11.331 4.761 11.427 4.736 11.521 4.703L12.728 4.273C13.096 4.733 13.39 5.239 13.607 5.784L12.634 6.607C12.261 6.922 12.033 7.364 11.994 7.85C11.954 8.336 12.107 8.809 12.424 9.18C12.489 9.256 12.559 9.326 12.635 9.39L13.609 10.213C13.392 10.758 13.098 11.264 12.73 11.724L12.728 11.726Z"/></svg>',
   fork: '<svg viewBox="0 0 16 16"><path d="M5 3v6.5A2.5 2.5 0 0 0 7.5 12H11"/><circle cx="5" cy="3" r="1.4"/><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/></svg>',
   sparkle:
     '<svg viewBox="0 0 16 16"><path d="M8 2.5v2.2M8 11.3V13.5M2.5 8h2.2M11.3 8H13.5M4.2 4.2l1.5 1.5M10.3 10.3l1.5 1.5M11.8 4.2l-1.5 1.5M5.7 10.3l-1.5 1.5"/><circle cx="8" cy="8" r="1.6"/></svg>',
@@ -305,6 +311,7 @@ const actions = el('div', 'chrome-actions');
 const btnTerminal = iconBtn('Open in Terminal', ICONS.terminal, 'chrome-terminal');
 const btnHistory = iconBtn('Session History', ICONS.history, 'chrome-history');
 const btnSettings = iconBtn('Settings', ICONS.gear, 'chrome-settings');
+btnSettings.classList.add('icon-fill');
 const settingsUpdateDot = el('span', 'update-dot');
 settingsUpdateDot.hidden = true;
 settingsUpdateDot.setAttribute('aria-hidden', 'true');
@@ -355,40 +362,54 @@ function updateCliBadge(): void {
 function patchCliSettingsDom(settings: NonNullable<typeof state.settings>): void {
   const row = settingsPanel.querySelector('#cli-version-row');
   if (row) {
-    const installedLabel = settings.cliInstalledVersion
-      ? `Installed: v${settings.cliInstalledVersion}`
-      : 'Installed: unknown';
-    const latestLabel = settings.cliLatestLabel || '—';
-    const note = row.querySelector('.settings-note') || row;
-    note.textContent = `${installedLabel}  ·  Latest: ${latestLabel}`;
+    const statusText = row.querySelector('.cli-status-text');
+    if (statusText) {
+      statusText.textContent = formatCliStatusLine({
+        installedVersion: settings.cliInstalledVersion,
+        updateAvailable: settings.cliUpdateAvailable,
+        latestVersion: settings.cliLatestVersion,
+        checkFailed: settings.cliCheckFailed,
+      });
+    }
+    const dot = row.querySelector('.cli-status-dot');
+    if (dot) {
+      dot.classList.toggle('update', Boolean(settings.cliUpdateAvailable));
+      dot.classList.toggle('warn', Boolean(settings.cliCheckFailed));
+      dot.classList.toggle('ok', !settings.cliUpdateAvailable && !settings.cliCheckFailed);
+    }
   }
   const actions = settingsPanel.querySelector('#cli-version-actions');
   if (!actions) return;
-  const checkBtn = actions.querySelector('button') as HTMLButtonElement | null;
-  if (checkBtn) checkBtn.disabled = Boolean(settings.cliChecking);
+  const checkBtn = actions.querySelector('button.cli-check-btn') as HTMLButtonElement | null;
+  if (checkBtn) {
+    checkBtn.disabled = Boolean(settings.cliChecking);
+    checkBtn.textContent = settings.cliUpdateAvailable ? 'Update CLI' : 'Check for Updates';
+  }
   let updateBtn = settingsPanel.querySelector('#cli-update-btn') as HTMLButtonElement | null;
   if (!updateBtn) {
-    // Actions present but button missing — force a full section rebuild next open.
     return;
   }
   updateBtn.disabled = Boolean(settings.cliChecking) || !settings.cliUpdateAvailable;
   if (settings.cliUpdateAvailable) {
-    updateBtn.className = 'primary-btn';
+    updateBtn.className = 'settings-outline-btn';
     updateBtn.textContent = `Update CLI${
       settings.cliLatestVersion ? ` to v${settings.cliLatestVersion}` : ''
     }`;
     updateBtn.disabled = Boolean(settings.cliChecking);
     updateBtn.title = '';
+    updateBtn.hidden = false;
   } else if (settings.cliCheckFailed) {
-    updateBtn.className = 'text-btn';
+    updateBtn.className = 'settings-outline-btn';
     updateBtn.textContent = 'Reinstall / Update';
     updateBtn.disabled = Boolean(settings.cliChecking);
     updateBtn.title = 'Run auggie upgrade (or npm install -g) even if the registry check failed';
+    updateBtn.hidden = false;
   } else {
-    updateBtn.className = 'text-btn muted';
+    updateBtn.className = 'settings-outline-btn muted';
     updateBtn.textContent = 'Up to date';
     updateBtn.disabled = true;
     updateBtn.title = 'Auggie CLI is up to date';
+    updateBtn.hidden = true;
   }
 }
 // ── App body ─────────────────────────────────────────────────────────────────
@@ -1933,19 +1954,57 @@ function restoreSettingsScroll(): void {
   });
 }
 
+function makePillToggle(
+  checked: boolean,
+  onChange: (next: boolean) => void,
+  ariaLabel: string,
+): HTMLButtonElement {
+  const btn = el('button', 'settings-switch') as HTMLButtonElement;
+  btn.type = 'button';
+  btn.setAttribute('role', 'switch');
+  btn.setAttribute('aria-checked', checked ? 'true' : 'false');
+  btn.setAttribute('aria-label', ariaLabel);
+  btn.classList.toggle('on', checked);
+  btn.appendChild(el('span', 'settings-switch-knob'));
+  btn.addEventListener('click', () => {
+    const next = btn.getAttribute('aria-checked') !== 'true';
+    btn.setAttribute('aria-checked', next ? 'true' : 'false');
+    btn.classList.toggle('on', next);
+    const anchors = nextSettingsScrollAnchors(modelExclusionUi, {
+      panelScrollTop: modelExclusionUi.panelScrollTop,
+      scrollTop: modelExclusionUi.scrollTop,
+      dropdownOpen: modelExclusionUi.dropdownOpen,
+    });
+    modelExclusionUi.panelScrollTop = anchors.panelScrollTop;
+    modelExclusionUi.scrollTop = anchors.scrollTop;
+    modelExclusionUi.dropdownOpen = anchors.dropdownOpen;
+    onChange(next);
+  });
+  return btn;
+}
+
 function renderSettingsPanel(): void {
   captureSettingsScroll();
   settingsPanel.innerHTML = '';
   if (!state.settingsOpen) return;
 
-  const head = el('div', 'panel-head');
-  head.appendChild(el('span', '', 'Settings'));
-  const close = iconBtn('Close', '✕');
-  close.addEventListener('click', () => {
+  settingsPanel.classList.add('settings-drawer');
+
+  const head = el('div', 'panel-head settings-drawer-head');
+  const headLeft = el('div', 'settings-drawer-head-left');
+  const back = el('button', 'settings-back-btn', '←') as HTMLButtonElement;
+  back.type = 'button';
+  back.title = 'Back';
+  back.setAttribute('aria-label', 'Back');
+  const closePanel = () => {
     state.settingsOpen = false;
     renderPanels();
-  });
-  head.appendChild(close);
+  };
+  back.addEventListener('click', closePanel);
+  headLeft.append(back, el('span', 'settings-drawer-title', 'Settings'));
+  const close = iconBtn('Close', '✕');
+  close.addEventListener('click', closePanel);
+  head.append(headLeft, close);
   settingsPanel.appendChild(head);
 
   const body = el('div', 'panel-list settings-form');
@@ -1961,9 +2020,51 @@ function renderSettingsPanel(): void {
     body.appendChild(el('div', 'panel-warn muted', projectWarn));
   }
 
-  const modelRow = el('div', 'settings-row');
+  // ── GENERAL ──────────────────────────────────────────────────────────────
+  body.appendChild(el('div', 'settings-section-title', 'General'));
+
+  const fontBlock = el('div', 'settings-block');
+  const fontRow = el('div', 'settings-row settings-row-inline');
+  fontRow.appendChild(el('label', 'settings-label', 'Chat Text Size'));
+  const fontStepper = el('div', 'font-stepper');
+  const fontMinus = el('button', 'step-btn', '−') as HTMLButtonElement;
+  fontMinus.type = 'button';
+  fontMinus.title = 'Decrease chat font size';
+  const fontValue = el('span', 'value', `${clampChatFontSize(state.chatFontSize)}px`);
+  const fontPlus = el('button', 'step-btn', '+') as HTMLButtonElement;
+  fontPlus.type = 'button';
+  fontPlus.title = 'Increase chat font size';
+  const fontReset = el('button', 'reset-btn', 'Reset') as HTMLButtonElement;
+  fontReset.type = 'button';
+  fontReset.title = 'Reset to 12.5px';
+  const commitFont = (next: number) => {
+    const px = applyChatFontSize(next);
+    fontValue.textContent = `${px}px`;
+    if (state.settings) state.settings = { ...state.settings, chatFontSize: px };
+    post({ type: 'settings:action', op: 'setChatFontSize', value: px });
+  };
+  fontMinus.addEventListener('click', () =>
+    commitFont(nudgeChatFontSize(state.chatFontSize, -CHAT_FONT_SIZE_STEP)),
+  );
+  fontPlus.addEventListener('click', () =>
+    commitFont(nudgeChatFontSize(state.chatFontSize, CHAT_FONT_SIZE_STEP)),
+  );
+  fontReset.addEventListener('click', () => commitFont(CHAT_FONT_SIZE_DEFAULT));
+  fontStepper.append(fontMinus, fontValue, fontPlus, fontReset);
+  fontRow.appendChild(fontStepper);
+  fontBlock.appendChild(fontRow);
+  fontBlock.appendChild(
+    el(
+      'div',
+      'settings-note',
+      'Applies to assistant replies, user messages, and the composer (10–18px).',
+    ),
+  );
+  body.appendChild(fontBlock);
+
+  const modelRow = el('div', 'settings-row settings-row-inline');
   modelRow.appendChild(el('label', 'settings-label', 'Default Model'));
-  const modelSel = el('select', 'settings-select') as HTMLSelectElement;
+  const modelSel = el('select', 'settings-select settings-select-compact') as HTMLSelectElement;
   modelSel.setAttribute('aria-label', 'Default Model');
   const settingsCatalog = liveModels();
   if (!settingsCatalog.length) {
@@ -2013,71 +2114,18 @@ function renderSettingsPanel(): void {
   });
   modelRow.appendChild(modelSel);
   body.appendChild(modelRow);
-  if (isAutoProfileId(modelSel.value)) {
-    body.appendChild(
-      el(
-        'div',
-        'settings-note',
-        'Auto defaults stay in VS Code settings only — never written to ~/.augment/settings.json.',
-      ),
-    );
-  }
 
-  const fontRow = el('div', 'settings-row');
-  fontRow.appendChild(el('label', 'settings-label', 'Chat Text Size'));
-  const fontStepper = el('div', 'font-stepper');
-  const fontMinus = el('button', 'step-btn', '−') as HTMLButtonElement;
-  fontMinus.type = 'button';
-  fontMinus.title = 'Decrease chat font size';
-  const fontValue = el('span', 'value', `${clampChatFontSize(state.chatFontSize)}px`);
-  const fontPlus = el('button', 'step-btn', '+') as HTMLButtonElement;
-  fontPlus.type = 'button';
-  fontPlus.title = 'Increase chat font size';
-  const fontReset = el('button', 'reset-btn', 'Reset') as HTMLButtonElement;
-  fontReset.type = 'button';
-  fontReset.title = 'Reset to 12.5px';
-  const commitFont = (next: number) => {
-    const px = applyChatFontSize(next);
-    fontValue.textContent = `${px}px`;
-    if (state.settings) state.settings = { ...state.settings, chatFontSize: px };
-    post({ type: 'settings:action', op: 'setChatFontSize', value: px });
-  };
-  fontMinus.addEventListener('click', () =>
-    commitFont(nudgeChatFontSize(state.chatFontSize, -CHAT_FONT_SIZE_STEP)),
-  );
-  fontPlus.addEventListener('click', () =>
-    commitFont(nudgeChatFontSize(state.chatFontSize, CHAT_FONT_SIZE_STEP)),
-  );
-  fontReset.addEventListener('click', () => commitFont(CHAT_FONT_SIZE_DEFAULT));
-  fontStepper.append(fontMinus, fontValue, fontPlus, fontReset);
-  fontRow.appendChild(fontStepper);
-  body.appendChild(fontRow);
-  body.appendChild(
-    el(
-      'div',
-      'settings-note',
-      'Applies to assistant replies, user messages, and the composer (10–18px).',
-    ),
-  );
-
-  const effortRow = el('div', 'settings-row');
-  effortRow.appendChild(el('label', 'settings-label', 'Default Thinking / Effort'));
-  const effortSel = el('select', 'settings-select') as HTMLSelectElement;
-  effortSel.setAttribute('aria-label', 'Default Thinking Effort');
+  const effortRow = el('div', 'settings-row settings-row-inline');
+  effortRow.appendChild(el('label', 'settings-label', 'Thinking'));
   const defaultIsAuto = isAutoProfileId(modelSel.value);
   if (defaultIsAuto) {
-    effortSel.innerHTML = '';
-    const opt = el('option', '', 'Auto') as HTMLOptionElement;
-    opt.value = (settings.defaultEffort || 'medium').trim() || 'medium';
-    effortSel.appendChild(opt);
-    effortSel.value = opt.value;
-    effortSel.disabled = true;
-    effortSel.classList.add('effort-auto');
-    effortSel.title =
-      'Managed by Auto when Default Model is an Auto profile. Switching back to a manual default re-enables this control and keeps the stored ~/.augment/settings.json thinking level.';
+    const pill = el('span', 'settings-status-pill', 'Auto');
+    pill.title =
+      'Managed by Auto when Default Model is an Auto profile. Switching back to a manual default re-enables effort selection.';
+    effortRow.appendChild(pill);
   } else {
-    effortSel.disabled = false;
-    effortSel.classList.remove('effort-auto');
+    const effortSel = el('select', 'settings-select settings-select-compact') as HTMLSelectElement;
+    effortSel.setAttribute('aria-label', 'Default Thinking Effort');
     effortSel.title = 'Default Thinking Effort';
     const selectedModel =
       state.models.find((m) => m.id === modelSel.value) ||
@@ -2105,68 +2153,121 @@ function renderSettingsPanel(): void {
     effortSel.addEventListener('change', () => {
       post({ type: 'settings:action', op: 'setDefaultEffort', value: effortSel.value });
     });
+    effortRow.appendChild(effortSel);
   }
-  effortRow.appendChild(effortSel);
   body.appendChild(effortRow);
-  body.appendChild(
-    el(
-      'div',
-      'settings-note',
-      defaultIsAuto
-        ? 'Default Thinking Level is managed by Auto for Auto defaults. The stored ~/.augment thinking level is preserved for when you switch back to a manual model.'
-        : 'Applies to manual models and the initial --thinking launch level. Composer effort is managed by Auto when an Auto profile is selected.',
-    ),
-  );
 
-  const permRow = el('div', 'settings-row');
-  permRow.appendChild(el('label', 'settings-label', 'Default Permission Mode'));
-  const permSel = el('select', 'settings-select') as HTMLSelectElement;
-  permSel.setAttribute('aria-label', 'Default Permission Mode');
-  permSel.innerHTML = `<option value="assisted">Assisted</option><option value="strict">Strict</option><option value="autopilot">Autopilot</option>`;
-  permSel.value = settings.permissionPreset || 'assisted';
-  permSel.addEventListener('change', () => {
-    post({
-      type: 'settings:action',
-      op: 'setPermissionPreset',
-      value: permSel.value,
+  const permBlock = el('div', 'settings-block');
+  const permRow = el('div', 'settings-row settings-row-inline');
+  permRow.appendChild(el('label', 'settings-label', 'Permissions'));
+  const seg = el('div', 'settings-segmented');
+  seg.setAttribute('role', 'radiogroup');
+  seg.setAttribute('aria-label', 'Default Permission Mode');
+  const activePreset = (settings.permissionPreset || 'assisted') as PermissionPreset;
+  for (const segment of PERMISSION_SEGMENTS) {
+    const btn = el('button', 'settings-segment', segment.label) as HTMLButtonElement;
+    btn.type = 'button';
+    btn.dataset.preset = segment.id;
+    btn.setAttribute('role', 'radio');
+    btn.setAttribute('aria-checked', segment.id === activePreset ? 'true' : 'false');
+    btn.classList.toggle('active', segment.id === activePreset);
+    btn.addEventListener('click', () => {
+      if (segment.id === activePreset) return;
+      const anchors = nextSettingsScrollAnchors(modelExclusionUi, {
+        panelScrollTop: body.scrollTop,
+      });
+      modelExclusionUi.panelScrollTop = anchors.panelScrollTop;
+      if (state.settings) {
+        state.settings = { ...state.settings, permissionPreset: segment.id };
+      }
+      state.permissionPreset = segment.id;
+      for (const sibling of seg.querySelectorAll('button.settings-segment')) {
+        const elBtn = sibling as HTMLButtonElement;
+        const on = elBtn.dataset.preset === segment.id;
+        elBtn.classList.toggle('active', on);
+        elBtn.setAttribute('aria-checked', on ? 'true' : 'false');
+      }
+      post({
+        type: 'settings:action',
+        op: 'setPermissionPreset',
+        value: segment.id,
+      });
     });
-  });
-  permRow.appendChild(permSel);
-  body.appendChild(permRow);
-  body.appendChild(
+    seg.appendChild(btn);
+  }
+  permRow.appendChild(seg);
+  permBlock.appendChild(permRow);
+  permBlock.appendChild(
     el(
       'div',
       'settings-note',
       'Hard deny rules in Augment settings always apply, even in Autopilot.',
     ),
   );
+  body.appendChild(permBlock);
 
-  const compactRow = el('div', 'settings-row settings-row-toggle');
-  compactRow.appendChild(el('label', 'settings-label', 'Auto-Compact'));
-  const compactToggle = el('input') as HTMLInputElement;
-  compactToggle.type = 'checkbox';
-  compactToggle.checked = Boolean(settings.compactionEnabled);
-  compactToggle.addEventListener('change', () => {
-    post({
-      type: 'settings:action',
-      op: 'setCompaction',
-      value: compactToggle.checked,
-    });
-  });
-  compactRow.appendChild(compactToggle);
+  // ── BEHAVIOR ─────────────────────────────────────────────────────────────
+  body.appendChild(el('div', 'settings-section-title', 'Behavior'));
+
+  const compactRow = el('div', 'settings-row settings-row-inline');
+  compactRow.appendChild(el('label', 'settings-label', 'Auto-compact context'));
+  compactRow.appendChild(
+    makePillToggle(Boolean(settings.compactionEnabled), (next) => {
+      if (state.settings) state.settings = { ...state.settings, compactionEnabled: next };
+      post({ type: 'settings:action', op: 'setCompaction', value: next });
+    }, 'Auto-compact context'),
+  );
   body.appendChild(compactRow);
 
+  const stickyRow = el('div', 'settings-row settings-row-inline');
+  stickyRow.appendChild(el('label', 'settings-label', 'Follow-up cache stickiness'));
+  stickyRow.appendChild(
+    makePillToggle(
+      (settings.routerStickyFollowUps ?? settings.routerStickiness) !== false,
+      (next) => {
+        if (state.settings) {
+          state.settings = {
+            ...state.settings,
+            routerStickyFollowUps: next,
+            routerStickiness: next,
+          };
+        }
+        post({ type: 'settings:action', op: 'setRouterStickyFollowUps', value: next });
+      },
+      'Follow-up cache stickiness',
+    ),
+  );
+  body.appendChild(stickyRow);
+
+  const include500k = Boolean(
+    settings.routerInclude500k ?? settings.routerIncludeLongContext,
+  );
+  const longCtxRow = el('div', 'settings-row settings-row-inline');
+  longCtxRow.appendChild(el('label', 'settings-label', 'Include 500k in Auto'));
+  longCtxRow.appendChild(
+    makePillToggle(include500k, (next) => {
+      if (state.settings) {
+        state.settings = {
+          ...state.settings,
+          routerInclude500k: next,
+          routerIncludeLongContext: next,
+        };
+      }
+      post({ type: 'settings:action', op: 'setRouterInclude500k', value: next });
+    }, 'Include 500k long-context in Auto'),
+  );
+  body.appendChild(longCtxRow);
+
+  // ── ENABLED PROVIDERS & MODELS ───────────────────────────────────────────
   body.appendChild(el('div', 'settings-section-title', 'Enabled Providers & Models'));
   body.appendChild(
     el(
       'div',
       'settings-note',
-      'Auto picks a concrete model per turn from the live ACP catalog. Excluded vendors/models are hidden from the composer picker too (pinned tabs keep an “(excluded)” tag until you switch).',
+      'Auto picks a concrete model per turn from the live ACP catalog.',
     ),
   );
 
-  const vendorRow = el('div', 'settings-row');
-  vendorRow.appendChild(el('label', 'settings-label', 'Excluded vendors'));
   const vendorPills = el('div', 'router-vendor-pills');
   vendorPills.id = 'router-vendor-pills';
   const catalogModels = liveModels();
@@ -2181,9 +2282,6 @@ function renderSettingsPanel(): void {
   const vendorPillsList = ROUTER_VENDOR_PILLS.filter(
     (v) => v.id !== 'prism' || showPrism,
   );
-  const include500k = Boolean(
-    settings.routerInclude500k ?? settings.routerIncludeLongContext,
-  );
 
   const syncLocalSets = (vendors: string[], models: string[]): void => {
     excludedVendors.clear();
@@ -2192,52 +2290,68 @@ function renderSettingsPanel(): void {
     for (const k of models) excludedModelKeys.add(k);
   };
 
+  const paintVendorChip = (pill: HTMLButtonElement): void => {
+    const id = pill.dataset.vendorId || '';
+    const progress = vendorExclusionProgress(
+      id,
+      [...excludedVendors],
+      [...excludedModelKeys],
+      catalogModels,
+    );
+    const isExcluded = progress.vendorExcluded;
+    const isPrism = id === 'prism';
+    pill.classList.toggle('excluded', isExcluded);
+    pill.classList.toggle('enabled', !isExcluded && !isPrism);
+    pill.classList.toggle('partial', progress.partial);
+    pill.classList.toggle('prism', isPrism);
+    pill.setAttribute('aria-pressed', isExcluded ? 'true' : 'false');
+    const base = vendorPillsList.find((v) => v.id === id)?.label || id;
+    const label =
+      progress.partial && progress.total > 0
+        ? `${base} (${progress.excludedCount}/${progress.total})`
+        : base;
+    pill.textContent = !isExcluded && !isPrism ? `✓ ${label}` : label;
+    if (isPrism) {
+      pill.title = 'Manual picker only';
+    } else if (isExcluded) {
+      pill.title = `${base} is excluded — click to enable all`;
+    } else if (progress.partial) {
+      pill.title = `${base} partially excluded — click to exclude all`;
+    } else {
+      pill.title = `${base} is enabled — click to exclude`;
+    }
+  };
+
   const paintVendorPills = (): void => {
     for (const pill of vendorPills.querySelectorAll(
       'button.router-vendor-pill',
     ) as NodeListOf<HTMLButtonElement>) {
-      const id = pill.dataset.vendorId || '';
-      const progress = vendorExclusionProgress(
-        id,
-        [...excludedVendors],
-        [...excludedModelKeys],
-        catalogModels,
-      );
-      const isExcluded = progress.vendorExcluded;
-      pill.classList.toggle('excluded', isExcluded);
-      pill.classList.toggle('enabled', !isExcluded);
-      pill.classList.toggle('partial', progress.partial);
-      pill.setAttribute('aria-pressed', isExcluded ? 'true' : 'false');
-      const nameEl = pill.querySelector('.router-vendor-pill-name');
-      const base = vendorPillsList.find((v) => v.id === id)?.label || id;
-      if (nameEl) {
-        nameEl.textContent =
-          progress.partial && progress.total > 0
-            ? `${base} (${progress.excludedCount}/${progress.total})`
-            : base;
-      }
-      pill.title = isExcluded
-        ? `${base} is Excluded — click to enable all`
-        : progress.partial
-          ? `${base} partially excluded — click to exclude all`
-          : `${base} is Enabled — click to exclude`;
-      const badge = pill.querySelector('.router-excl-badge, .router-enabled-badge');
-      if (badge) {
-        badge.className = isExcluded ? 'router-excl-badge' : 'router-enabled-badge';
-        badge.textContent = isExcluded ? 'Excluded' : progress.partial ? 'Partial' : 'Enabled';
-      }
+      paintVendorChip(pill);
     }
   };
 
   const updateExcludeSummary = (): void => {
+    const label = settingsPanel.querySelector(
+      'details.router-model-exclude > summary .settings-exclude-label',
+    );
     const summary = settingsPanel.querySelector(
       'details.router-model-exclude > summary',
-    );
-    if (!summary) return;
-    summary.textContent =
-      excludedModelKeys.size > 0
-        ? `Per-model exclusions (${excludedModelKeys.size} listed)`
-        : 'Per-model exclusions';
+    ) as HTMLElement | null;
+    const text = formatExcludedModelsSummary(excludedModelKeys.size);
+    if (label) {
+      label.textContent = text;
+    } else if (summary) {
+      // Never leave <summary> blank — restore full labeled title.
+      summary.textContent = text;
+    }
+    const reset = settingsPanel.querySelector(
+      '#router-exclude-reset',
+    ) as HTMLButtonElement | null;
+    if (reset) {
+      const hasExclusions = excludedVendors.size > 0 || excludedModelKeys.size > 0;
+      reset.disabled = !hasExclusions;
+      reset.classList.toggle('disabled', !hasExclusions);
+    }
   };
 
   const paintCountNote = (): void => {
@@ -2255,6 +2369,8 @@ function renderSettingsPanel(): void {
           'Auto has no eligible models with the current exclusions.';
   };
 
+  const excludeList = el('div', 'router-exclude-list');
+
   const applyExclusionLocally = (next: {
     excludedVendors: string[];
     excludedModels: string[];
@@ -2267,9 +2383,14 @@ function renderSettingsPanel(): void {
     syncLocalSets(normalized.excludedVendors, normalized.excludedModels);
     modelExclusionUi.pendingVendors = normalized.excludedVendors;
     modelExclusionUi.pendingModels = normalized.excludedModels;
-    modelExclusionUi.dropdownOpen = true;
-    modelExclusionUi.scrollTop = excludeList.scrollTop;
-    modelExclusionUi.panelScrollTop = body.scrollTop;
+    const anchors = nextSettingsScrollAnchors(modelExclusionUi, {
+      panelScrollTop: body.scrollTop,
+      scrollTop: excludeList.scrollTop,
+      dropdownOpen: true,
+    });
+    modelExclusionUi.dropdownOpen = anchors.dropdownOpen;
+    modelExclusionUi.scrollTop = anchors.scrollTop;
+    modelExclusionUi.panelScrollTop = anchors.panelScrollTop;
     if (state.settings) {
       state.settings = {
         ...state.settings,
@@ -2285,31 +2406,10 @@ function renderSettingsPanel(): void {
   };
 
   for (const vendor of vendorPillsList) {
-    const progress = vendorExclusionProgress(
-      vendor.id,
-      [...excludedVendors],
-      [...excludedModelKeys],
-      catalogModels,
-    );
-    const isExcluded = progress.vendorExcluded;
     const pill = el('button', 'router-vendor-pill') as HTMLButtonElement;
     pill.type = 'button';
     pill.dataset.vendorId = vendor.id;
-    pill.classList.toggle('excluded', isExcluded);
-    pill.classList.toggle('enabled', !isExcluded);
-    pill.classList.toggle('partial', progress.partial);
-    pill.setAttribute('aria-pressed', isExcluded ? 'true' : 'false');
-    const name = document.createElement('span');
-    name.className = 'router-vendor-pill-name';
-    name.textContent =
-      progress.partial && progress.total > 0
-        ? `${vendor.label} (${progress.excludedCount}/${progress.total})`
-        : vendor.label;
-    pill.appendChild(name);
-    const badge = document.createElement('span');
-    badge.className = isExcluded ? 'router-excl-badge' : 'router-enabled-badge';
-    badge.textContent = isExcluded ? 'Excluded' : progress.partial ? 'Partial' : 'Enabled';
-    pill.appendChild(badge);
+    paintVendorChip(pill);
     pill.addEventListener('click', () => {
       const excluding = !excludedVendors.has(vendor.id);
       const next = toggleVendorExclusion(
@@ -2329,14 +2429,37 @@ function renderSettingsPanel(): void {
     });
     vendorPills.appendChild(pill);
   }
-  vendorRow.appendChild(vendorPills);
-  body.appendChild(vendorRow);
+  body.appendChild(vendorPills);
 
-  const resetRow = el('div', 'settings-row');
-  const resetBtn = el('button', 'text-btn', 'Reset Exclusions') as HTMLButtonElement;
+  const excludeBlock = el('div', 'settings-exclude-block');
+  const excludeBar = el('div', 'settings-exclude-bar');
+  const excludeDetails = document.createElement('details');
+  excludeDetails.className = 'router-model-exclude';
+  excludeDetails.open = modelExclusionUi.dropdownOpen;
+  const excludeSummary = document.createElement('summary');
+  const chev = el('span', 'settings-exclude-chev', modelExclusionUi.dropdownOpen ? '▾' : '▸');
+  const excludeLabel = el(
+    'span',
+    'settings-exclude-label',
+    formatExcludedModelsSummary(excludedModelKeys.size),
+  );
+  excludeSummary.append(chev, excludeLabel);
+  excludeDetails.appendChild(excludeSummary);
+  excludeDetails.addEventListener('toggle', () => {
+    modelExclusionUi.dropdownOpen = excludeDetails.open;
+    chev.textContent = excludeDetails.open ? '▾' : '▸';
+  });
+
+  const resetBtn = el('button', 'settings-link-btn', 'Reset') as HTMLButtonElement;
   resetBtn.type = 'button';
+  resetBtn.id = 'router-exclude-reset';
   resetBtn.title = 'Clear all vendor and model exclusions';
-  resetBtn.addEventListener('click', () => {
+  const hasExclusions = excludedVendors.size > 0 || excludedModelKeys.size > 0;
+  resetBtn.disabled = !hasExclusions;
+  resetBtn.classList.toggle('disabled', !hasExclusions);
+  resetBtn.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
     applyExclusionLocally({ excludedVendors: [], excludedModels: [] });
     if (state.settings) {
       state.settings = {
@@ -2347,64 +2470,14 @@ function renderSettingsPanel(): void {
     }
     post({ type: 'settings:action', op: 'resetRouterExclusions' });
   });
-  resetRow.appendChild(resetBtn);
-  const countNote = el('div', 'settings-note');
-  countNote.id = 'router-auto-count-note';
-  if (typeof settings.allowedAutoCandidateCount === 'number') {
-    countNote.textContent =
-      settings.allowedAutoCandidateCount > 0
-        ? `Auto can use ${settings.allowedAutoCandidateCount} model${settings.allowedAutoCandidateCount === 1 ? '' : 's'}.`
-        : settings.routerBlockedReason ||
-          'Auto has no eligible models with the current exclusions.';
-  }
-  resetRow.appendChild(countNote);
-  body.appendChild(resetRow);
-
-  const longCtxRow = el('div', 'settings-row settings-row-toggle');
-  longCtxRow.appendChild(el('label', 'settings-label', 'Include 500k long-context in Auto'));
-  const longCtxToggle = document.createElement('input');
-  longCtxToggle.type = 'checkbox';
-  longCtxToggle.checked = include500k;
-  longCtxToggle.addEventListener('change', () => {
-    post({
-      type: 'settings:action',
-      op: 'setRouterInclude500k',
-      value: longCtxToggle.checked,
-    });
-  });
-  longCtxRow.appendChild(longCtxToggle);
-  body.appendChild(longCtxRow);
-
-  const stickyRow = el('div', 'settings-row settings-row-toggle');
-  stickyRow.appendChild(el('label', 'settings-label', 'Follow-up cache stickiness'));
-  const stickyToggle = document.createElement('input');
-  stickyToggle.type = 'checkbox';
-  stickyToggle.checked =
-    (settings.routerStickyFollowUps ?? settings.routerStickiness) !== false;
-  stickyToggle.addEventListener('change', () => {
-    post({
-      type: 'settings:action',
-      op: 'setRouterStickyFollowUps',
-      value: stickyToggle.checked,
-    });
-  });
-  stickyRow.appendChild(stickyToggle);
-  body.appendChild(stickyRow);
-
-  const excludeDetails = document.createElement('details');
-  excludeDetails.className = 'router-model-exclude';
-  excludeDetails.open = modelExclusionUi.dropdownOpen;
-  const excludeSummary = document.createElement('summary');
-  excludeDetails.appendChild(excludeSummary);
-  excludeDetails.addEventListener('toggle', () => {
-    modelExclusionUi.dropdownOpen = excludeDetails.open;
-  });
+  excludeBar.append(excludeDetails, resetBtn);
+  // Place summary+reset on one row: wrap details summary area with flex bar.
+  excludeBlock.appendChild(excludeBar);
 
   const excludeSearch = el('input', 'settings-select') as HTMLInputElement;
   excludeSearch.type = 'search';
   excludeSearch.placeholder = 'Filter models…';
   excludeDetails.appendChild(excludeSearch);
-  const excludeList = el('div', 'router-exclude-list');
 
   const renderExcludeList = (): void => {
     const keepScroll = excludeList.scrollTop || modelExclusionUi.scrollTop;
@@ -2469,11 +2542,6 @@ function renderSettingsPanel(): void {
         meta.textContent = 'Requires "Include 500k" toggle';
       }
       if (meta.textContent) row.appendChild(meta);
-
-      const badge = document.createElement('span');
-      badge.className = effectivelyExcluded ? 'router-excl-badge' : 'router-enabled-badge';
-      badge.textContent = effectivelyExcluded ? 'Excluded' : 'Enabled';
-      row.appendChild(badge);
       excludeList.appendChild(row);
     }
     excludeList.scrollTop = keepScroll;
@@ -2487,37 +2555,64 @@ function renderSettingsPanel(): void {
     if (ev.key === 'Escape') {
       excludeDetails.open = false;
       modelExclusionUi.dropdownOpen = false;
+      chev.textContent = '▸';
     }
   });
-  body.appendChild(excludeDetails);
+  body.appendChild(excludeBlock);
 
+  const countNote = el('div', 'settings-note');
+  countNote.id = 'router-auto-count-note';
+  if (typeof settings.allowedAutoCandidateCount === 'number') {
+    countNote.textContent =
+      settings.allowedAutoCandidateCount > 0
+        ? `Auto can use ${settings.allowedAutoCandidateCount} model${settings.allowedAutoCandidateCount === 1 ? '' : 's'}.`
+        : settings.routerBlockedReason ||
+          'Auto has no eligible models with the current exclusions.';
+  }
+  body.appendChild(countNote);
+
+  // ── AUGGIE CLI ───────────────────────────────────────────────────────────
   body.appendChild(el('div', 'settings-section-title', 'Auggie CLI'));
-  const cliRow = el('div', 'settings-row');
-  cliRow.id = 'cli-version-row';
-  const installedLabel = settings.cliInstalledVersion
-    ? `Installed: v${settings.cliInstalledVersion}`
-    : 'Installed: unknown';
-  const latestLabel = settings.cliLatestLabel || '—';
-  cliRow.appendChild(
-    el(
-      'div',
-      'settings-note',
-      `${installedLabel}  ·  Latest: ${latestLabel}`,
-    ),
+  const cliCard = el('div', 'settings-cli-card');
+  cliCard.id = 'cli-version-row';
+  const cliLeft = el('div', 'cli-status');
+  const cliDot = el('span', 'cli-status-dot');
+  cliDot.classList.toggle('update', Boolean(settings.cliUpdateAvailable));
+  cliDot.classList.toggle('warn', Boolean(settings.cliCheckFailed));
+  cliDot.classList.toggle(
+    'ok',
+    !settings.cliUpdateAvailable && !settings.cliCheckFailed,
   );
-  body.appendChild(cliRow);
-
-  const cliActions = el('div', 'settings-actions');
+  const cliText = el(
+    'span',
+    'cli-status-text',
+    formatCliStatusLine({
+      installedVersion: settings.cliInstalledVersion,
+      updateAvailable: settings.cliUpdateAvailable,
+      latestVersion: settings.cliLatestVersion,
+      checkFailed: settings.cliCheckFailed,
+    }),
+  );
+  cliLeft.append(cliDot, cliText);
+  const cliActions = el('div', 'settings-cli-actions');
   cliActions.id = 'cli-version-actions';
-  const checkBtn = el('button', 'text-btn', 'Check for Updates') as HTMLButtonElement;
+  const checkBtn = el(
+    'button',
+    'settings-outline-btn cli-check-btn',
+    settings.cliUpdateAvailable ? 'Update CLI' : 'Check for Updates',
+  ) as HTMLButtonElement;
   checkBtn.type = 'button';
   checkBtn.disabled = Boolean(settings.cliChecking);
   checkBtn.addEventListener('click', () => {
-    post({ type: 'settings:action', op: 'checkCliUpdate' });
+    if (settings.cliUpdateAvailable) {
+      post({ type: 'settings:action', op: 'updateCli' });
+    } else {
+      post({ type: 'settings:action', op: 'checkCliUpdate' });
+    }
   });
   const updateBtn = el(
     'button',
-    settings.cliUpdateAvailable ? 'primary-btn' : 'text-btn muted',
+    'settings-outline-btn',
     settings.cliUpdateAvailable
       ? `Update CLI${settings.cliLatestVersion ? ` to v${settings.cliLatestVersion}` : ''}`
       : settings.cliCheckFailed
@@ -2526,21 +2621,20 @@ function renderSettingsPanel(): void {
   ) as HTMLButtonElement;
   updateBtn.type = 'button';
   updateBtn.id = 'cli-update-btn';
+  updateBtn.hidden = !settings.cliUpdateAvailable && !settings.cliCheckFailed;
   updateBtn.disabled = Boolean(settings.cliChecking) || !settings.cliUpdateAvailable;
-  if (!settings.cliUpdateAvailable && !settings.cliCheckFailed) {
-    updateBtn.title = 'Auggie CLI is up to date';
-  } else if (settings.cliCheckFailed) {
+  if (settings.cliCheckFailed && !settings.cliUpdateAvailable) {
     updateBtn.disabled = Boolean(settings.cliChecking);
-    updateBtn.className = 'text-btn';
-    updateBtn.textContent = 'Reinstall / Update';
     updateBtn.title = 'Run auggie upgrade (or npm install -g) even if the registry check failed';
+  } else if (!settings.cliUpdateAvailable) {
+    updateBtn.title = 'Auggie CLI is up to date';
   }
   updateBtn.addEventListener('click', () => {
     post({ type: 'settings:action', op: 'updateCli' });
   });
   cliActions.append(checkBtn, updateBtn);
   if (settings.cliShowUpdateBadge && settings.cliLatestVersion) {
-    const dismiss = el('button', 'text-btn muted', 'Dismiss notice') as HTMLButtonElement;
+    const dismiss = el('button', 'settings-link-btn muted', 'Dismiss') as HTMLButtonElement;
     dismiss.type = 'button';
     dismiss.title = `Hide the update badge for v${settings.cliLatestVersion} this session`;
     dismiss.addEventListener('click', () => {
@@ -2552,11 +2646,13 @@ function renderSettingsPanel(): void {
     });
     cliActions.appendChild(dismiss);
   }
-  body.appendChild(cliActions);
+  cliCard.append(cliLeft, cliActions);
+  body.appendChild(cliCard);
 
-  body.appendChild(el('div', 'settings-section-title', 'Tool Permissions Overview'));
+  // ── PERMISSIONS & INDEX ──────────────────────────────────────────────────
+  body.appendChild(el('div', 'settings-section-title', 'Permissions & Index'));
   if (!settings.toolPermissions.length) {
-    body.appendChild(el('div', 'panel-empty', 'No tool permissions configured.'));
+    body.appendChild(el('div', 'settings-note', 'No tool permission overrides.'));
   } else {
     for (const rule of settings.toolPermissions) {
       const row = el('div', 'settings-perm-row');
@@ -2567,7 +2663,7 @@ function renderSettingsPanel(): void {
       );
       row.appendChild(info);
       if (rule.removable) {
-        const del = el('button', 'text-btn muted', 'Delete') as HTMLButtonElement;
+        const del = el('button', 'settings-link-btn muted', 'Remove') as HTMLButtonElement;
         del.type = 'button';
         del.addEventListener('click', () => {
           post({
@@ -2582,44 +2678,29 @@ function renderSettingsPanel(): void {
     }
   }
 
-  const fileActions = el('div', 'settings-actions');
-  const openHome = el('button', 'text-btn', 'Open ~/.augment/settings.json') as HTMLButtonElement;
-  openHome.type = 'button';
-  openHome.addEventListener('click', () =>
-    post({ type: 'settings:action', op: 'openHomeSettings' }),
-  );
-  const openLocal = el(
-    'button',
-    'text-btn',
-    'Open .augment/settings.local.json',
-  ) as HTMLButtonElement;
-  openLocal.type = 'button';
-  openLocal.addEventListener('click', () =>
-    post({ type: 'settings:action', op: 'openLocalSettings' }),
-  );
-  fileActions.append(openHome, openLocal);
-  const openMcp = el('button', 'text-btn', 'MCP status') as HTMLButtonElement;
-  openMcp.type = 'button';
-  openMcp.addEventListener('click', () => {
-    state.mcpOpen = true;
-    state.settingsOpen = false;
-    state.historyOpen = false;
-    renderPanels();
-    post({ type: 'mcp:action', op: 'refresh' });
-  });
-  fileActions.appendChild(openMcp);
-  body.appendChild(fileActions);
-
-  body.appendChild(el('div', 'settings-section-title', 'Indexed Directories'));
-  if (!settings.indexingAllowDirs.length) {
-    body.appendChild(el('div', 'panel-empty', 'No indexed directories listed.'));
-  } else {
+  if (settings.indexingAllowDirs.length) {
     const list = el('ul', 'settings-dirs');
     for (const dir of settings.indexingAllowDirs) {
       list.appendChild(el('li', '', dir));
     }
     body.appendChild(list);
   }
+
+  const fileActions = el('div', 'settings-footer-links');
+  const openHome = el('button', 'settings-link-btn', 'settings.json') as HTMLButtonElement;
+  openHome.type = 'button';
+  openHome.title = 'Open ~/.augment/settings.json';
+  openHome.addEventListener('click', () =>
+    post({ type: 'settings:action', op: 'openHomeSettings' }),
+  );
+  const openLocal = el('button', 'settings-link-btn', 'settings.local.json') as HTMLButtonElement;
+  openLocal.type = 'button';
+  openLocal.title = 'Open .augment/settings.local.json';
+  openLocal.addEventListener('click', () =>
+    post({ type: 'settings:action', op: 'openLocalSettings' }),
+  );
+  fileActions.append(openHome, openLocal);
+  body.appendChild(fileActions);
 
   settingsPanel.appendChild(body);
   restoreSettingsScroll();
