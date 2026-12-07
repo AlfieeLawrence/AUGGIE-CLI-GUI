@@ -1,4 +1,5 @@
 import * as path from 'path';
+import { isExactAttachedPath } from './fileMentions';
 
 export type PermissionPreset = 'assisted' | 'strict' | 'autopilot';
 
@@ -127,6 +128,23 @@ export function isWorkspaceFileMutation(kind: string, toolName: string, title: s
   );
 }
 
+/** True for read / view-style file tools (not edit/write/grep shell). */
+export function isReadFileTool(kind: string, toolName: string, title: string): boolean {
+  if (isWorkspaceFileMutation(kind, toolName, title)) {
+    return false;
+  }
+  if (isBashOrShellTool(kind, toolName, title) || isMcpTool(kind, toolName, title)) {
+    return false;
+  }
+  const k = kind.trim().toLowerCase();
+  const n = toolName.trim().toLowerCase();
+  const t = title.trim().toLowerCase();
+  if (k === 'read' || k === 'view') return true;
+  if (/^(read|view|read_file|view_file)$/.test(n)) return true;
+  if (/^read\b/.test(t) || /^view\b/.test(t)) return true;
+  return false;
+}
+
 /**
  * True when `filePath` resolves strictly under `workspaceRoot` and is NOT under `.augment/`.
  * Missing path / root → false (Assisted must prompt).
@@ -178,6 +196,12 @@ export function shouldAutoAllowPermission(input: {
   sessionAllowed: ReadonlySet<string>;
   /** Canonical names allowed in `.augment/settings.local.json` for this workspace. */
   workspaceAllowed?: ReadonlySet<string>;
+  /**
+   * Absolute paths the user explicitly attached via `@` / paperclip for this turn.
+   * Assisted may auto-allow **read** on these exact paths even when outside the workspace.
+   * edit/write and any other external path still prompt.
+   */
+  attachedReadAllowlist?: ReadonlyArray<string> | ReadonlySet<string>;
 }): 'allow_once' | undefined {
   const toolKey = input.toolName.trim();
   if (toolKey && input.sessionAllowed.has(toolKey)) {
@@ -205,8 +229,15 @@ export function shouldAutoAllowPermission(input: {
     // Unrecognized tool → ask-user
     return undefined;
   }
-  // Path omitted by CLI → auto-approve; explicit .augment/ / outside → prompt.
+  // Path omitted by CLI → auto-approve; explicit .augment/ / outside → prompt,
+  // except read on an exact user-attached external file for this turn.
   if (!isAssistedAutoAllowPath(input.filePath, input.workspaceRoot)) {
+    if (
+      isReadFileTool(input.kind, input.toolName, input.title) &&
+      isExactAttachedPath(input.filePath, input.attachedReadAllowlist, input.workspaceRoot)
+    ) {
+      return 'allow_once';
+    }
     return undefined;
   }
   return 'allow_once';

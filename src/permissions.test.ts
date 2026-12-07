@@ -92,6 +92,34 @@ test('Assisted auto-allows only safe in-workspace file ops', () => {
   assert.equal(isAssistedAutoAllowPath(undefined, WS), true);
   assert.equal(isAssistedAutoAllowPath('.augment/settings.json', WS), false);
   assert.equal(isAssistedAutoAllowPath('/tmp/outside.ts', WS), false);
+
+  // Explicit @ / Attach external file: Assisted may auto-allow read only.
+  assert.equal(
+    shouldAutoAllowPermission({
+      preset: 'assisted',
+      kind: 'read',
+      toolName: 'read_file',
+      title: 'Read',
+      filePath: '/tmp/outside.ts',
+      workspaceRoot: WS,
+      sessionAllowed: new Set(),
+      attachedReadAllowlist: ['/tmp/outside.ts'],
+    }),
+    'allow_once',
+  );
+  assert.equal(
+    shouldAutoAllowPermission({
+      preset: 'assisted',
+      kind: 'edit',
+      toolName: 'edit',
+      title: 'Edit',
+      filePath: '/tmp/outside.ts',
+      workspaceRoot: WS,
+      sessionAllowed: new Set(),
+      attachedReadAllowlist: ['/tmp/outside.ts'],
+    }),
+    undefined,
+  );
 });
 
 test('Assisted prompts on explicit .augment/ / outside paths and bash; Strict prompts on edit', () => {

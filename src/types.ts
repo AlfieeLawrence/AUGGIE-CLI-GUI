@@ -25,6 +25,17 @@ export type ReviewOp = 'keep' | 'undo' | 'diff';
 
 export type McpOp = 'refresh' | 'openConfig' | 'reloadSession';
 
+/** `@` mention / Attach file hit (workspace-relative or absolute). */
+export interface FileMentionHit {
+  path: string;
+  label: string;
+  detail?: string;
+  badge?: string;
+  external?: boolean;
+  open?: boolean;
+  active?: boolean;
+}
+
 export type SettingsOp =
   | 'get'
   | 'setDefaultModel'
@@ -321,7 +332,7 @@ export type HostToWebviewMessage =
     }
   | {
       type: 'files:results';
-      files: string[];
+      files: FileMentionHit[];
     }
   | {
       type: 'files:picked';

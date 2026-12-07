@@ -47,6 +47,8 @@ import {
 import { pickPermissionOptionIds } from './permissionOptions';
 import { pickDenyOptionId } from './sdkPermissionBridge';
 import { shouldSkipSessionResume } from './sessionBind';
+import { parseAcpUsageFields } from './usageParse';
+import { resolveAttachmentPath } from './fileMentions';
 
 export { shouldSkipSessionResume } from './sessionBind';
 export { pickPermissionOptionIds } from './permissionOptions';
@@ -148,9 +150,27 @@ export class AcpTransport {
   /** Non-text session/update kinds observed during the current turn (usage probe). */
   private turnUpdateKinds = new Set<string>();
   private usageReportedThisTurn = false;
+  /** Absolute paths the user attached via `@` / paperclip for the in-flight turn. */
+  private attachedReadAllowlist: string[] = [];
 
   get isTurning(): boolean {
     return this.turning;
+  }
+
+  /** Set before `sendTurn` so Assisted can auto-allow read on exact attached externals. */
+  setAttachedReadAllowlist(paths: ReadonlyArray<string> | undefined): void {
+    const root = this.options?.workspaceRoot;
+    this.attachedReadAllowlist = (paths || [])
+      .map((p) => resolveAttachmentPath(String(p || ''), root))
+      .filter(Boolean);
+  }
+
+  clearAttachedReadAllowlist(): void {
+    this.attachedReadAllowlist = [];
+  }
+
+  get didReportUsageThisTurn(): boolean {
+    return this.usageReportedThisTurn;
   }
 
   get nativeSessionId(): string | undefined {
@@ -772,6 +792,7 @@ export class AcpTransport {
       this.currentTurnId = null;
       this.cancelRequested = false;
       this.turnUpdateKinds.clear();
+      this.clearAttachedReadAllowlist();
     }
   }
 
@@ -1103,6 +1124,7 @@ export class AcpTransport {
           workspaceRoot: this.options?.workspaceRoot,
           sessionAllowed: this.sessionAllowedTools,
           workspaceAllowed,
+          attachedReadAllowlist: this.attachedReadAllowlist,
         })
       : undefined;
 
@@ -1541,103 +1563,16 @@ export class AcpTransport {
   }
 
   private ingestUsageUpdate(update: Record<string, unknown>): void {
-    const meta =
-      update._meta && typeof update._meta === 'object'
-        ? (update._meta as Record<string, unknown>)
-        : undefined;
-    const usage =
-      (update.usage && typeof update.usage === 'object'
-        ? (update.usage as Record<string, unknown>)
-        : undefined) ||
-      (update.tokenUsage && typeof update.tokenUsage === 'object'
-        ? (update.tokenUsage as Record<string, unknown>)
-        : undefined);
-    const contextUsage =
-      (update.contextUsage && typeof update.contextUsage === 'object'
-        ? (update.contextUsage as Record<string, unknown>)
-        : undefined) ||
-      (meta?.contextUsage && typeof meta.contextUsage === 'object'
-        ? (meta.contextUsage as Record<string, unknown>)
-        : undefined);
-
-    const used = firstNumber(
-      update.used,
-      update.tokens,
-      update.contextUsed,
-      usage?.used,
-      usage?.tokens,
-      usage?.inputTokens,
-      usage?.promptTokens,
-      usage?.totalTokens,
-      contextUsage?.tokens,
-      contextUsage?.used,
-      contextUsage?.contextUsed,
-      meta?.used,
-      meta?.tokens,
-      meta?.contextUsed,
-    );
-    const size = firstNumber(
-      update.size,
-      update.contextWindow,
-      update.contextSize,
-      usage?.size,
-      usage?.contextWindow,
-      usage?.contextSize,
-      contextUsage?.contextWindow,
-      contextUsage?.size,
-      contextUsage?.contextSize,
-      meta?.contextWindow,
-      meta?.size,
-      meta?.contextSize,
-    );
-    const pctDirect = firstNumber(
-      update.contextPct,
-      update.contextPercent,
-      usage?.contextPct,
-      usage?.contextPercent,
-      contextUsage?.contextPct,
-      contextUsage?.percent,
-      meta?.contextPct,
-      meta?.contextPercent,
-    );
-    const costRaw =
-      update.cost ??
-      usage?.cost ??
-      meta?.cost ??
-      meta?.totalCost ??
-      (update as { costUsd?: unknown }).costUsd ??
-      (usage as { costUsd?: unknown } | undefined)?.costUsd;
-    const cost =
-      typeof costRaw === 'number' && Number.isFinite(costRaw)
-        ? `$${costRaw.toFixed(4)}`
-        : typeof costRaw === 'string' && costRaw.trim()
-          ? costRaw.trim()
-          : undefined;
-
-    const info: { contextPct?: number; cost?: string } = {};
-    if (used != null && size != null && size > 0) {
-      info.contextPct = Math.round((used / size) * 1000) / 10;
-    } else if (pctDirect != null) {
-      info.contextPct = Math.round(pctDirect * 10) / 10;
-    }
-    if (cost) {
-      info.cost = cost;
-    }
+    // Standard ACP: sessionUpdate === "usage_update" with { used, size, cost }.
+    const info = parseAcpUsageFields(update);
     if (info.contextPct != null || info.cost) {
       this.usageReportedThisTurn = true;
-      this.handlers?.onUsage?.(info);
+      this.handlers?.onUsage?.({
+        contextPct: info.contextPct,
+        cost: info.cost,
+      });
     }
   }
-}
-
-function firstNumber(...values: unknown[]): number | undefined {
-  for (const v of values) {
-    const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : NaN;
-    if (Number.isFinite(n) && n >= 0) {
-      return n;
-    }
-  }
-  return undefined;
 }
 
 function flattenSelectValuesForLog(option: SessionConfigOption | undefined): string[] {

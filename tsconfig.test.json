@@ -58,6 +58,11 @@
     "src/threadDrafts.test.ts",
     "src/cliUpdater.ts",
     "src/cliUpdater.test.ts",
+    "src/fileMentions.ts",
+    "src/fileMentions.test.ts",
+    "src/usageParse.ts",
+    "src/usageParse.test.ts",
+    "src/sessionUsageFile.ts",
     "src/types.ts"
   ],
   "exclude": [],

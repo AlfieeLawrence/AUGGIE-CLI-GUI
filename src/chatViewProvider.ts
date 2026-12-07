@@ -74,10 +74,16 @@ import {
   type CliVersionStatus,
 } from './cliUpdater';
 import {
+  buildFileMentionHits,
+  collectOpenTextTabFiles,
+  resolveAttachmentPath,
+} from './fileMentions';
+import {
   clearLastAgentVersion,
   getLastAgentVersion,
   setActivePermissionModeGetter,
 } from './sdkPermissionBridge';
+import { readSessionUsageFromDisk } from './sessionUsageFile';
 import { sanitizeStepSummary, upsertStep, type StepSummary } from './stepSummary';
 import { TaskTerminalService } from './taskTerminal';
 import {
@@ -1002,7 +1008,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           await this.ensureStarted();
           this.post({
             type: 'files:results',
-            files: (await this.review?.searchFiles(msg.query)) ?? [],
+            files: await this.searchMentionFiles(msg.query),
           });
           break;
         case 'files:pick':
@@ -1196,6 +1202,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.postTurnState('running', decision.reason);
 
     // User text + @-file references only — never assemble system prompts.
+    const root = this.workspaceRoot();
+    const attachedAbs = msg.attachedFiles
+      .map((f) => f.trim().replace(/^@/, ''))
+      .filter(Boolean)
+      .map((f) => resolveAttachmentPath(f, root));
+    this.transport.setAttachedReadAllowlist(attachedAbs);
+
     const attachments = msg.attachedFiles
       .map((f) => f.trim())
       .filter(Boolean)
@@ -1226,10 +1239,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
       this.runningThreadId = undefined;
       this.pushThreads();
-      await this.refreshStats();
+      await this.refreshStats({ preferAcpUsage: this.transport.didReportUsageThisTurn });
       this.post({ type: 'composer:hint' });
       this.postTurnState('idle', decision.reason);
     }
+  }
+
+  /** `@` mention picker: open tabs (incl. external) first, then workspace findFiles. */
+  private async searchMentionFiles(query: string) {
+    const root = this.workspaceRoot();
+    const openTabs = collectOpenTextTabFiles(vscode.window.tabGroups.all, (input): input is {
+      uri: { scheme: string; fsPath: string };
+    } => input instanceof vscode.TabInputText);
+    const workspaceRels = (await this.review?.searchFiles(query)) ?? [];
+    return buildFileMentionHits({
+      query,
+      workspaceRoot: root,
+      openTabs,
+      workspaceRels,
+      limit: 40,
+    });
   }
 
   private maybeHintUnsavedActiveEditor(): void {
@@ -3052,19 +3081,46 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async refreshStats(): Promise<void> {
+  private async refreshStats(opts?: { preferAcpUsage?: boolean }): Promise<void> {
+    // ACP usage_update already filled Context/Cost — only fill gaps from native sources.
+    const needPct = this.contextPct == null;
+    const needCost = !this.cost;
+    if (!needPct && !needCost) {
+      return;
+    }
+
+    // Optional read-only session file probe (never estimates tokens locally).
+    if (!opts?.preferAcpUsage || needPct || needCost) {
+      const fromFile = readSessionUsageFromDisk(
+        this.transport.nativeSessionId ?? this.activeSessionId,
+      );
+      if (fromFile) {
+        if (needPct && fromFile.contextPct != null) {
+          this.contextPct = fromFile.contextPct;
+        }
+        if (needCost && fromFile.cost) {
+          this.cost = fromFile.cost;
+        }
+      }
+    }
+
+    if (this.contextPct != null && this.cost) {
+      return;
+    }
     if (!this.sessions) {
       return;
     }
     try {
       const stats = await this.sessions.sessionStats(this.activeSessionId);
-      if (stats?.contextPct != null) {
+      if (this.contextPct == null && stats?.contextPct != null) {
         this.contextPct = stats.contextPct;
       }
-      if (stats?.cost) {
-        this.cost = stats.cost;
-      } else if (stats?.creditsUsed != null) {
-        this.cost = `${stats.creditsUsed} cr`;
+      if (!this.cost) {
+        if (stats?.cost) {
+          this.cost = stats.cost;
+        } else if (stats?.creditsUsed != null) {
+          this.cost = `${stats.creditsUsed} cr`;
+        }
       }
     } catch {
       // stats are best-effort after a turn

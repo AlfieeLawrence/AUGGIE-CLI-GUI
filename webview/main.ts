@@ -2298,7 +2298,9 @@ function insertPickedFiles(files: string[]): void {
   textarea.focus();
 }
 
-function renderSuggest(files: string[]): void {
+function renderSuggest(
+  files: Array<string | { path: string; label?: string; detail?: string; badge?: string; external?: boolean }>,
+): void {
   // @ menu is files-only (typeahead). No Past Chats / Terminals — those violate
   // display-only threadStore / would inject non-visible context.
   suggest.innerHTML = '';
@@ -2309,13 +2311,26 @@ function renderSuggest(files: string[]): void {
   suggest.classList.add('open');
   const recent = el('div', 'suggest-section');
   recent.appendChild(el('div', 'suggest-label', 'Files'));
-  for (const file of files.slice(0, 20)) {
+  for (const raw of files.slice(0, 20)) {
+    const hit =
+      typeof raw === 'string'
+        ? { path: raw, label: raw, detail: undefined as string | undefined, badge: undefined as string | undefined }
+        : raw;
     const item = el('button', 'suggest-item') as HTMLButtonElement;
     item.type = 'button';
-    item.appendChild(el('span', 'suggest-text', file));
+    item.title = hit.path;
+    const meta = el('div', 'suggest-meta');
+    meta.appendChild(el('span', 'suggest-text', hit.label || hit.path));
+    if (hit.detail && hit.detail !== hit.label) {
+      meta.appendChild(el('span', 'suggest-detail', hit.detail));
+    }
+    item.appendChild(meta);
+    if (hit.badge) {
+      item.appendChild(el('span', 'suggest-badge', hit.badge));
+    }
     item.addEventListener('mousedown', (e) => {
       e.preventDefault();
-      insertAtMention(file);
+      insertAtMention(hit.path);
     });
     recent.appendChild(item);
   }
