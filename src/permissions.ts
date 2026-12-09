@@ -1,7 +1,15 @@
 import * as path from 'path';
 import { isExactAttachedPath } from './fileMentions';
+import {
+  evaluateInteractivePlusPermission,
+  type InteractivePlusToolKind,
+} from './permissionPolicy';
 
-export type PermissionPreset = 'assisted' | 'strict' | 'autopilot';
+export type PermissionPreset =
+  | 'assisted'
+  | 'interactive_plus'
+  | 'strict'
+  | 'autopilot';
 
 export type ToolDecision =
   | 'allow'
@@ -211,6 +219,10 @@ export function shouldAutoAllowPermission(input: {
   attachedReadAllowlist?: ReadonlyArray<string> | ReadonlySet<string>;
   /** Optional MCP identity for session pattern matching (`playwright:*`). */
   mcpSessionMatch?: (allowed: ReadonlySet<string>) => boolean;
+  /** Interactive+ explicit attachment allowlist (canonical absolute paths). */
+  explicitlyAllowedPaths?: ReadonlySet<string>;
+  /** Shell command text when kind is bash/terminal. */
+  command?: string;
 }): 'allow_once' | undefined {
   const toolKey = input.toolName.trim();
   if (toolKey && input.sessionAllowed.has(toolKey)) {
@@ -236,6 +248,34 @@ export function shouldAutoAllowPermission(input: {
   if (input.preset === 'strict') {
     return undefined;
   }
+
+  if (input.preset === 'interactive_plus') {
+    const toolKind: InteractivePlusToolKind = isMcpTool(
+      input.kind,
+      input.toolName,
+      input.title,
+    )
+      ? 'mcp'
+      : isBashOrShellTool(input.kind, input.toolName, input.title)
+        ? 'shell'
+        : isAssistedFileOp(input.kind, input.toolName, input.title)
+          ? 'file'
+          : 'other';
+    const allowed = new Set<string>([
+      ...(input.explicitlyAllowedPaths ?? []),
+      ...[...(input.attachedReadAllowlist ?? [])].map((p) => String(p)),
+    ]);
+    const decision = evaluateInteractivePlusPermission({
+      toolKind,
+      workspaceRoot: input.workspaceRoot || '',
+      explicitlyAllowedPaths: allowed,
+      targetPaths: input.filePath ? [input.filePath] : undefined,
+      command: input.command,
+      cwd: input.workspaceRoot,
+    });
+    return decision.decision === 'allow' ? 'allow_once' : undefined;
+  }
+
   // Assisted
   if (isMcpTool(input.kind, input.toolName, input.title)) {
     return undefined;

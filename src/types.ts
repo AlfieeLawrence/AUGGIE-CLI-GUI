@@ -259,6 +259,8 @@ export type WebviewToHostMessage =
       attachedFiles: string[];
       manualModel?: string;
       thinkingEffort?: ThinkingEffort;
+      /** Client submit id for host-side dedupe of rapid Enter races. */
+      submitId?: string;
     }
   | {
       type: 'turn:stop';
@@ -318,6 +320,31 @@ export type WebviewToHostMessage =
       /** Open a dedicated replay Pseudoterminal for an ACP/tool command. */
       type: 'openCommandTerminal';
       terminalId: string;
+    }
+  | {
+      /** Open a dedicated MCP replay Pseudoterminal. */
+      type: 'openMcpLog';
+      toolCallId: string;
+    }
+  | {
+      /** Focus (or recreate) the shared Auggie: Log terminal. */
+      type: 'terminal:showLog';
+    }
+  | {
+      /** Open an attachment in a VS Code preview tab. */
+      type: 'openAttachment';
+      filePath: string;
+    }
+  | {
+      /** Request Current File / Selection / workspace search for +/@ attach. */
+      type: 'attach:quick';
+      op: 'menu' | 'currentFile' | 'currentSelection' | 'search';
+      query?: string;
+    }
+  | {
+      /** Open native vscode.diff for a pending review file. */
+      type: 'review:openDiff';
+      path: string;
     }
   | {
       /** Clipboard image paste → host stages under os.tmpdir()/auggie-attachments. */

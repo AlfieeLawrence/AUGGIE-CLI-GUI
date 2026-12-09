@@ -19,7 +19,7 @@ test('formatExcludedModelsSummary always renders Excluded models (N)', () => {
 test('permission segments map Read-Only to strict preset', () => {
   assert.deepEqual(
     PERMISSION_SEGMENTS.map((s) => s.id),
-    ['strict', 'assisted', 'autopilot'],
+    ['strict', 'assisted', 'interactive_plus', 'autopilot'],
   );
   assert.equal(PERMISSION_SEGMENTS[0]?.label, 'Read-Only');
 });

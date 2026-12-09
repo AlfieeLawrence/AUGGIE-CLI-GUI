@@ -10,6 +10,7 @@ export const PERMISSION_SEGMENTS: ReadonlyArray<{
 }> = [
   { id: 'strict', label: 'Read-Only' },
   { id: 'assisted', label: 'Assisted' },
+  { id: 'interactive_plus', label: 'Interactive+' },
   { id: 'autopilot', label: 'Autopilot' },
 ];
 

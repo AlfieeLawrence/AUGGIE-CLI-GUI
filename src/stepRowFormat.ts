@@ -167,6 +167,12 @@ export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[]
       }
       const primary =
         mcpLabel.replace(/^MCP\s*[·•|\-–—]?\s*/i, '').trim() || step.toolName || 'tool';
+      // Drop generic placeholder rows ("tool" / "execute-tool") — later updates
+      // with the same toolCallId already merge via upsertStep.
+      if (/^(tool|execute-tool)$/i.test(primary) && !step.argsPreview) {
+        i += 1;
+        continue;
+      }
       const pill = String(step.argsPreview || '')
         .split(/\s*[·•|]\s*/)
         .pop()

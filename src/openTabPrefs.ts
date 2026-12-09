@@ -164,6 +164,14 @@ export function normalizePermissionPreset(raw: string | undefined): PermissionPr
   const v = (raw || 'assisted').trim().toLowerCase();
   if (v === 'strict') return 'strict';
   if (v === 'autopilot') return 'autopilot';
+  if (
+    v === 'interactive_plus' ||
+    v === 'interactive+' ||
+    v === 'interactive-plus' ||
+    v === 'workspace'
+  ) {
+    return 'interactive_plus';
+  }
   return 'assisted';
 }
 

@@ -593,7 +593,7 @@ test('fast-lane intent routing across Auto Efficient / Regular / Max', () => {
   });
   assert.equal(docsEff.intentLane, 'docs-prose');
   assert.match(docsEff.reason, /Fast lane \(docs-prose\)/);
-  assert.ok(/haiku|luna/i.test(docsEff.resolvedModelId));
+  assert.ok(/haiku|luna|grok/i.test(docsEff.resolvedModelId));
 
   const docsReg = routeTurn({
     profile: 'auto:regular',
@@ -605,7 +605,7 @@ test('fast-lane intent routing across Auto Efficient / Regular / Max', () => {
     stickinessEnabled: false,
   });
   assert.equal(docsReg.intentLane, 'docs-prose');
-  assert.ok(/haiku|flash|luna/i.test(docsReg.resolvedModelId));
+  assert.ok(/haiku|flash|luna|grok/i.test(docsReg.resolvedModelId));
 
   const docsMax = routeTurn({
     profile: 'auto:max',

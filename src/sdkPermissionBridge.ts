@@ -25,7 +25,12 @@ export function setActivePermissionModeGetter(getter: (() => PermissionPreset) |
 export function getActivePermissionMode(): PermissionPreset {
   try {
     const mode = activePermissionModeGetter?.();
-    if (mode === 'strict' || mode === 'autopilot' || mode === 'assisted') {
+    if (
+      mode === 'strict' ||
+      mode === 'autopilot' ||
+      mode === 'assisted' ||
+      mode === 'interactive_plus'
+    ) {
       return mode;
     }
   } catch {

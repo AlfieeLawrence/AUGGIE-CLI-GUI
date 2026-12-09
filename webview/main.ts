@@ -15,6 +15,13 @@ import type {
   WebviewToHostMessage,
 } from '../src/types';
 import { AUTO_EFFORT_TOOLTIP, resolveComposerEffortControl } from '../src/composerEffort';
+import {
+  clearQueue,
+  pauseQueueOnStop,
+  removeQueueItem,
+  shouldShowQueueTray,
+  type QueueState,
+} from '../src/queueState';
 import { formatModelEffortBadge } from '../src/defaults';
 import {
   CHAT_FONT_SIZE_DEFAULT,
@@ -268,6 +275,7 @@ const state = {
     }>;
   }>,
   queuePaused: false,
+  isSubmitting: false,
   /** After Send Now + stop, send this item on next idle. */
   sendNowItem: undefined as
     | {
@@ -364,8 +372,9 @@ btnSettings.appendChild(settingsUpdateDot);
 actions.append(btnTerminal, btnHistory, btnSettings);
 chromeEl.append(freshPill, actions);
 
+btnTerminal.title = 'Focus Auggie: Log';
 btnTerminal.addEventListener('click', () => {
-  post({ type: 'terminal:handoff', activeTabId: state.activeThreadId });
+  post({ type: 'terminal:showLog' });
 });
 btnHistory.addEventListener('click', () => {
   state.historyOpen = !state.historyOpen;
@@ -531,27 +540,44 @@ dropOverlay.hidden = true;
 dropOverlay.innerHTML =
   '<div class="drop-overlay-box"><span class="codicon">⬆</span><span>Drop files or images to attach</span></div>';
 
-const queueTray = el('div', 'queue-tray hidden') as HTMLDivElement;
+const queueTray = el('div', 'queue-tray') as HTMLDivElement;
 queueTray.id = 'queueTray';
+queueTray.hidden = true;
 const queueTrayHeader = el('div', 'queue-tray-header');
 const queueTrayTitle = el('span', 'queue-tray-title', 'Queued (0)');
-const queuePausedControls = el('div', 'queue-paused-controls hidden') as HTMLDivElement;
-queuePausedControls.id = 'queuePausedControls';
-queuePausedControls.append(
-  el('span', 'queue-paused-badge', 'Paused'),
-  (() => {
-    const btn = el('button', 'queue-text-btn', 'Resume') as HTMLButtonElement;
-    btn.type = 'button';
-    btn.id = 'resumeQueueBtn';
-    btn.addEventListener('click', () => {
-      state.queuePaused = false;
-      renderQueueTray();
-      drainQueueIfIdle();
-    });
-    return btn;
-  })(),
-);
-queueTrayHeader.append(queueTrayTitle, queuePausedControls);
+const queueHeaderActions = el('div', 'queue-header-actions');
+const clearQueueBtn = el('button', 'pill-btn-subtle', 'Clear') as HTMLButtonElement;
+clearQueueBtn.type = 'button';
+clearQueueBtn.id = 'clearQueueBtn';
+clearQueueBtn.addEventListener('click', () => {
+  for (const item of state.pendingQueue) {
+    for (const att of item.attachments) {
+      if (att.ephemeral) {
+        post({
+          type: 'attachment:remove',
+          id: att.id,
+          filePath: att.filePath,
+          ephemeral: true,
+        });
+      }
+    }
+  }
+  const cleared = clearQueue();
+  state.pendingQueue = cleared.items;
+  state.queuePaused = cleared.paused;
+  renderQueueTray();
+});
+const resumeQueueBtn = el('button', 'pill-btn-subtle', 'Resume') as HTMLButtonElement;
+resumeQueueBtn.type = 'button';
+resumeQueueBtn.id = 'resumeQueueBtn';
+resumeQueueBtn.hidden = true;
+resumeQueueBtn.addEventListener('click', () => {
+  state.queuePaused = false;
+  renderQueueTray();
+  drainQueueIfIdle();
+});
+queueHeaderActions.append(clearQueueBtn, resumeQueueBtn);
+queueTrayHeader.append(queueTrayTitle, queueHeaderActions);
 const queueList = el('div', 'queue-list') as HTMLDivElement;
 queueList.id = 'queueList';
 queueTray.append(queueTrayHeader, queueList);
@@ -686,7 +712,8 @@ effortSelect.addEventListener('change', () => {
 });
 const attachBtn = iconBtn('Attach files', ICONS.plus, 'attach-btn');
 attachBtn.classList.add('flat-icon');
-attachBtn.addEventListener('click', () => post({ type: 'files:pick' }));
+attachBtn.title = 'Attach current file, selection, or browse';
+attachBtn.addEventListener('click', () => post({ type: 'attach:quick', op: 'menu' }));
 const toolbarDivider = el('span', 'toolbar-divider', '|');
 modelEffort.append(attachBtn, modelSelect, toolbarDivider, effortSelect);
 
@@ -704,24 +731,29 @@ slashBtn.addEventListener('click', () => {
 });
 
 const spacer = el('span', 'spacer');
-const stopBtn = el('button', 'btn-stop hidden') as HTMLButtonElement;
+const stopBtn = el('button', 'icon-btn-stop hidden') as HTMLButtonElement;
 stopBtn.type = 'button';
 stopBtn.id = 'stopTurnBtn';
-stopBtn.title = 'Stop current generation';
-stopBtn.textContent = '■ Stop';
+stopBtn.title = 'Stop current run (Esc)';
+stopBtn.innerHTML = '<span class="codicon">■</span>';
 stopBtn.addEventListener('click', () => {
   if (!isViewingRunningTab()) return;
-  state.queuePaused = true;
+  const paused = pauseQueueOnStop({
+    items: state.pendingQueue,
+    paused: state.queuePaused,
+  });
+  state.queuePaused = paused.paused;
   state.sendNowItem = undefined;
   renderQueueTray();
   post({ type: 'turn:stop' });
 });
-const sendBtn = el('button', 'send-btn flat-icon') as HTMLButtonElement;
+const sendBtn = el('button', 'icon-btn-submit send-btn flat-icon') as HTMLButtonElement;
 sendBtn.type = 'button';
 sendBtn.id = 'submitPromptBtn';
-sendBtn.title = 'Send';
-sendBtn.innerHTML = ICONS.send;
+sendBtn.title = 'Send (Enter)';
+sendBtn.innerHTML = `${ICONS.send}<span class="queue-mode-dot" id="queueModeDot" hidden></span>`;
 sendBtn.addEventListener('click', onSubmitPrompt);
+const queueModeDot = () => sendBtn.querySelector('#queueModeDot') as HTMLSpanElement | null;
 
 const leftTools = el('div', 'composer-left');
 leftTools.append(modelEffort);
@@ -733,8 +765,8 @@ const statusStrip = el('div', 'status-strip');
 const permSelect = el('select', 'flat-select status-perm') as HTMLSelectElement;
 permSelect.setAttribute('aria-label', 'Permission preset');
 permSelect.title =
-  'Per-tab mode (instant). Assisted: auto-allows workspace file ops; asks on bash & MCP. Strict also asks on edit & write. Autopilot auto-answers ACP asks.';
-permSelect.innerHTML = `<option value="assisted">Assisted</option><option value="strict">Strict</option><option value="autopilot">Autopilot</option>`;
+  'Per-tab mode (instant). Assisted: workspace file ops. Interactive+: workspace files + safe shell; asks on MCP/git/external. Strict asks on edit/write. Autopilot auto-answers ACP asks.';
+permSelect.innerHTML = `<option value="assisted">Assisted</option><option value="interactive_plus">Interactive+</option><option value="strict">Strict</option><option value="autopilot">Autopilot</option>`;
 permSelect.value = state.permissionPreset;
 permSelect.addEventListener('change', () => {
   state.permissionPreset = permSelect.value as PermissionPreset;
@@ -824,20 +856,18 @@ function renderBusyElsewhereBanner(): void {
   busyBanner.classList.toggle('hidden', !isBusyElsewhere());
   const viewingBusy = isViewingRunningTab();
   // Composer stays unlocked on the running tab so users can queue follow-ups.
-  sendBtn.disabled = isBusyElsewhere();
+  sendBtn.disabled = isBusyElsewhere() || state.isSubmitting;
   stopBtn.classList.toggle('hidden', !viewingBusy);
   sendBtn.classList.toggle('stop', false);
   sendBtn.classList.toggle('queue-mode', viewingBusy);
   sendBtn.title = isBusyElsewhere()
     ? 'Another tab is busy'
     : viewingBusy
-      ? 'Queue follow-up'
-      : 'Send';
-  if (viewingBusy) {
-    sendBtn.textContent = 'Queue';
-  } else {
-    sendBtn.innerHTML = ICONS.send;
-  }
+      ? 'Queue message'
+      : 'Send (Enter)';
+  sendBtn.innerHTML = `${ICONS.send}<span class="queue-mode-dot" id="queueModeDot" hidden></span>`;
+  const dot = queueModeDot();
+  if (dot) dot.hidden = !viewingBusy;
   textarea.disabled = isBusyElsewhere();
   attachBtn.disabled = isBusyElsewhere();
   renderQueueTray();
@@ -860,6 +890,8 @@ function clearComposerAttachments(): void {
 }
 
 function dispatchTurnSend(text: string, attachedFiles: string[]): void {
+  if (state.isSubmitting) return;
+  state.isSubmitting = true;
   hideEmptyState();
   appendUserMessage(text);
   autosize();
@@ -875,10 +907,12 @@ function dispatchTurnSend(text: string, attachedFiles: string[]): void {
   state.streamEffort = isAutoProfileId(selectedModel) ? undefined : state.thinkingEffort;
   state.streamRouteReason = undefined;
   state.streamRouteProfile = isAutoProfileId(selectedModel) ? autoLabel(selectedModel) : undefined;
+  const submitId = `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   post({
     type: 'turn:send',
     text,
     attachedFiles,
+    submitId,
     manualModel: selectedModel || undefined,
     ...(isAutoProfileId(selectedModel) ? {} : { thinkingEffort: state.thinkingEffort }),
   });
@@ -886,37 +920,50 @@ function dispatchTurnSend(text: string, attachedFiles: string[]): void {
 }
 
 function onSubmitPrompt(): void {
-  if (isBusyElsewhere()) return;
+  if (isBusyElsewhere() || state.isSubmitting) return;
   const text = textarea.value.trim();
   if (!text && !state.attachments.length && !state.attachedPills.length) return;
+
+  // Clear composer synchronously before any postMessage to avoid double-submit races.
+  const attachedSnapshot = state.attachments.map((a) => ({ ...a }));
+  const attachedFiles = collectAttachedPaths(text);
+  textarea.value = '';
+  clearComposerAttachments();
+  autosize();
 
   if (state.running && isViewingRunningTab()) {
     const item = {
       id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       text,
-      attachments: state.attachments.map((a) => ({ ...a })),
+      attachments: attachedSnapshot,
     };
     state.pendingQueue.push(item);
-    textarea.value = '';
-    clearComposerAttachments();
-    autosize();
     renderQueueTray();
     return;
   }
 
   if (state.running) return;
-
-  const attachedFiles = collectAttachedPaths(text);
-  textarea.value = '';
-  clearComposerAttachments();
   dispatchTurnSend(text, attachedFiles);
 }
 
+function queueControllerState(): QueueState<(typeof state.pendingQueue)[number]> {
+  return { items: state.pendingQueue, paused: state.queuePaused };
+}
+
 function renderQueueTray(): void {
-  const n = state.pendingQueue.length;
-  queueTray.classList.toggle('hidden', n === 0 && !state.queuePaused);
-  queueTrayTitle.textContent = n ? `Queued (${n})` : 'Queued';
-  queuePausedControls.classList.toggle('hidden', !state.queuePaused);
+  const q = queueControllerState();
+  const show = shouldShowQueueTray(q);
+  queueTray.hidden = !show;
+  if (!show) {
+    // Invariant: empty queue never stays paused / visible.
+    state.queuePaused = false;
+    return;
+  }
+  const n = q.items.length;
+  queueTrayTitle.textContent = state.queuePaused
+    ? `Queued (${n}) · Paused`
+    : `Queued (${n})`;
+  resumeQueueBtn.hidden = !state.queuePaused;
   queueList.innerHTML = '';
   state.pendingQueue.forEach((item, index) => {
     const row = el('div', 'queue-item') as HTMLDivElement;
@@ -924,20 +971,28 @@ function renderQueueTray(): void {
     row.appendChild(el('span', 'queue-index', String(index + 1)));
     row.appendChild(el('span', 'queue-preview', item.text || '(attachment only)'));
     if (item.attachments.length) {
-      const badge = el(
-        'span',
-        'queue-attach-badge',
-        `📎 ${item.attachments.length}`,
-      );
-      badge.title = `${item.attachments.length} attachment(s)`;
+      const badge = el('button', 'queue-attach-chip') as HTMLButtonElement;
+      badge.type = 'button';
+      badge.title = 'Open attachment in preview tab';
+      const first = item.attachments[0]!;
+      badge.dataset.filePath = first.filePath;
+      badge.innerHTML = `<span class="codicon">📄</span><span>${item.attachments.length}</span>`;
+      badge.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        post({ type: 'openAttachment', filePath: first.filePath });
+      });
       row.appendChild(badge);
     }
     const actions = el('div', 'queue-actions');
-    const editBtn = el('button', 'queue-icon-btn', '✎') as HTMLButtonElement;
+    const editBtn = el('button', 'icon-btn-muted') as HTMLButtonElement;
     editBtn.type = 'button';
     editBtn.title = 'Edit in composer';
+    editBtn.innerHTML = '<span class="codicon">✎</span>';
     editBtn.addEventListener('click', () => {
-      state.pendingQueue = state.pendingQueue.filter((q) => q.id !== item.id);
+      const next = removeQueueItem(queueControllerState(), item.id);
+      state.pendingQueue = next.items;
+      state.queuePaused = next.paused;
       textarea.value = item.text;
       state.attachments = item.attachments.map((a) => ({ ...a }));
       state.attachedPills = [];
@@ -946,11 +1001,13 @@ function renderQueueTray(): void {
       autosize();
       textarea.focus();
     });
-    const sendNowBtn = el('button', 'queue-icon-btn queue-send-now', '⚡') as HTMLButtonElement;
+    const sendNowBtn = el('button', 'icon-btn-muted') as HTMLButtonElement;
     sendNowBtn.type = 'button';
-    sendNowBtn.title = 'Interrupt current turn and send now';
+    sendNowBtn.title = 'Stop current turn and send now';
+    sendNowBtn.innerHTML = '<span class="codicon">▶</span>';
     sendNowBtn.addEventListener('click', () => {
-      state.pendingQueue = state.pendingQueue.filter((q) => q.id !== item.id);
+      const next = removeQueueItem(queueControllerState(), item.id);
+      state.pendingQueue = next.items;
       state.queuePaused = false;
       state.sendNowItem = item;
       renderQueueTray();
@@ -960,11 +1017,14 @@ function renderQueueTray(): void {
         drainQueueIfIdle();
       }
     });
-    const removeBtn = el('button', 'queue-icon-btn', '×') as HTMLButtonElement;
+    const removeBtn = el('button', 'icon-btn-muted') as HTMLButtonElement;
     removeBtn.type = 'button';
     removeBtn.title = 'Remove from queue';
+    removeBtn.innerHTML = '<span class="codicon">×</span>';
     removeBtn.addEventListener('click', () => {
-      state.pendingQueue = state.pendingQueue.filter((q) => q.id !== item.id);
+      const next = removeQueueItem(queueControllerState(), item.id);
+      state.pendingQueue = next.items;
+      state.queuePaused = next.paused;
       for (const att of item.attachments) {
         if (att.ephemeral) {
           post({
@@ -1204,12 +1264,29 @@ function renderStepRow(row: StepRowView): HTMLElement {
   icon.innerHTML = stepRowIcon(row.kind);
   btn.appendChild(icon);
   btn.appendChild(el('span', 'verb activity-verb', row.verb));
-  if (row.kind === 'command' && (row.pill || row.primary)) {
+  const isMcp = row.verb === 'MCP' || /^MCP\b/i.test(row.primary);
+  if ((row.kind === 'command' || isMcp) && (row.pill || row.primary)) {
+    if (isMcp) {
+      const expand = el('button', 'activity-expand-btn') as HTMLButtonElement;
+      expand.type = 'button';
+      expand.title = 'Toggle inline preview';
+      expand.innerHTML = '<span class="codicon">▸</span>';
+      expand.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        block.classList.toggle('open');
+      });
+      btn.appendChild(expand);
+      btn.appendChild(el('span', 'primary activity-target', row.primary));
+    }
     const terminalId = row.terminalId || row.callIds[0];
     const pillBtn = el('button', 'command-pill') as HTMLButtonElement;
     pillBtn.type = 'button';
     if (terminalId) pillBtn.dataset.terminalId = terminalId;
-    pillBtn.title = 'Open dedicated terminal output for this command';
+    if (isMcp && row.callIds[0]) pillBtn.dataset.toolCallId = row.callIds[0];
+    pillBtn.title = isMcp
+      ? 'Open full MCP log in terminal tab'
+      : 'Open dedicated terminal output for this command';
     const code = el('code', 'command-pill-text', row.pill || row.primary);
     pillBtn.appendChild(code);
     const statusDot = el(
@@ -1232,11 +1309,16 @@ function renderStepRow(row: StepRowView): HTMLElement {
     pillBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (terminalId) {
+      if (isMcp && row.callIds[0]) {
+        post({ type: 'openMcpLog', toolCallId: row.callIds[0] });
+      } else if (terminalId) {
         post({ type: 'openCommandTerminal', terminalId });
       }
     });
     btn.appendChild(pillBtn);
+    if (isMcp) {
+      btn.appendChild(el('span', 'activity-badge', row.status === 'running' ? '…' : 'ok'));
+    }
   } else {
     btn.appendChild(el('span', 'primary', row.primary));
     if (row.pill) {
@@ -1617,9 +1699,17 @@ function renderCtxRing(): void {
   // Only append cost when Auggie reported a real value — never fake `cr`.
   if (cost) bits.push(cost);
   costReadout.textContent = bits.join('  |  ') || '—';
-  costReadout.title = state.contextLabel || costReadout.textContent;
+  const used = state.contextUsed;
+  const surcharge = typeof used === 'number' && used >= 272_000;
+  const compaction = pct != null && pct >= 75;
+  costReadout.classList.toggle('context-meter--warn', surcharge || compaction);
   costReadout.classList.toggle('warn', pct != null && pct >= 55 && pct < 85);
   costReadout.classList.toggle('hot', pct != null && pct >= 85);
+  const tips: string[] = [];
+  if (state.contextLabel) tips.push(state.contextLabel);
+  if (surcharge) tips.push('>272k tokens — long-context surcharge threshold for GPT-6.1 Sol');
+  if (compaction) tips.push('>75% context — approaching auto-compaction');
+  costReadout.title = tips.join(' · ') || costReadout.textContent;
   permSelect.value = state.permissionPreset;
   renderBusyElsewhereBanner();
 }
@@ -2202,7 +2292,7 @@ function renderReview(): void {
     const pathBtn = el('span', 'path', label);
     pathBtn.title = file.absPath || file.path;
     pathBtn.addEventListener('click', () =>
-      post({ type: 'review:action', op: 'diff', paths: [file.path] }),
+      post({ type: 'review:openDiff', path: file.path }),
     );
     if (file.external) {
       pathBtn.appendChild(el('span', 'suggest-badge', 'External'));
@@ -3456,7 +3546,16 @@ function renderAttachStrip(): void {
     pill.dataset.attachId = att.id;
     pill.title = att.filePath;
     pill.appendChild(el('span', 'attachment-chip-icon', att.kind === 'image' ? '🖼️' : '📄'));
-    pill.appendChild(el('span', 'attachment-chip-name', att.name));
+    const nameBtn = el('button', 'attachment-chip-name') as HTMLButtonElement;
+    nameBtn.type = 'button';
+    nameBtn.textContent = att.name;
+    nameBtn.title = `Open ${att.filePath}`;
+    nameBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      post({ type: 'openAttachment', filePath: att.filePath });
+    });
+    pill.appendChild(nameBtn);
     const remove = el('button', 'attachment-chip-remove', '×') as HTMLButtonElement;
     remove.type = 'button';
     remove.setAttribute('aria-label', 'Remove attachment');
@@ -3683,6 +3782,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       }
       if (msg.status === 'idle') {
         state.turnStartedAt = 0;
+        state.isSubmitting = false;
       }
       state.activeModel = msg.activeModel;
       // Keep composer on Auto when the tab selection is an Auto profile.

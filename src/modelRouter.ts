@@ -595,14 +595,14 @@ export function laneRoutingPrefs(
   > = {
     'docs-prose': {
       'auto:efficient': {
-        tiers: [1],
-        prefer: [/gpt-6-luna/i, /claude-haiku-5-5/i, /haiku/i, /luna/i],
+        tiers: [1, 2],
+        prefer: [/grok-4-7/i, /gpt-6-luna/i, /claude-haiku-5-5/i, /haiku/i, /luna/i],
         complexity: 'simple',
         effort: 'low',
       },
       'auto:regular': {
-        tiers: [1, 2],
-        prefer: [/claude-haiku-5-5/i, /gemini-4-flash/i, /haiku/i, /flash/i],
+        tiers: [2, 1],
+        prefer: [/grok-4-7/i, /claude-haiku-5-5/i, /gemini-4-flash/i, /haiku/i],
         complexity: 'simple',
         effort: 'low',
       },
@@ -635,14 +635,15 @@ export function laneRoutingPrefs(
     },
     'routine-code': {
       'auto:efficient': {
-        tiers: [1],
-        prefer: [/claude-haiku-5-5/i, /gpt-6-luna/i, /haiku/i, /luna/i],
+        tiers: [1, 2],
+        prefer: [/gpt-6-luna/i, /claude-haiku-5-5/i, /gpt-6-1-sol/i, /haiku/i, /luna/i],
         complexity: 'standard',
         effort: 'low',
       },
       'auto:regular': {
-        tiers: [2, 3, 1],
-        prefer: [/gpt-6-1-sol/i, /gemini-4-flash/i, /grok-4-7/i, /flash/i, /grok/i],
+        // Prefer Sol prompt-cache pricing for coding; keep Grok off this lane.
+        tiers: [2, 3],
+        prefer: [/gpt-6-1-sol/i, /gpt-6-sol/i, /gemini-4-flash/i, /flash/i],
         complexity: 'standard',
         effort: 'medium',
       },
@@ -796,14 +797,16 @@ function targetForProfile(
     AutoProfileId,
     Record<Complexity, { tier: ModelTier; effort: RouterEffort }>
   > = {
+    // Efficient: Luna for routine work; escalate to Sol only on complex multi-file.
+    // Regular: mid-tier Sol for standard coding; Luna only for trivial read-only.
     'auto:efficient': {
       simple: { tier: 1, effort: 'low' },
       standard: { tier: 1, effort: 'low' },
       complex: { tier: 2, effort: 'medium' },
-      heavy: { tier: 3, effort: 'medium' },
+      heavy: { tier: 2, effort: 'medium' },
     },
     'auto:regular': {
-      simple: { tier: 1, effort: 'low' },
+      simple: { tier: 2, effort: 'low' },
       standard: { tier: 2, effort: 'medium' },
       complex: { tier: 3, effort: 'medium' },
       heavy: { tier: 3, effort: 'high' },
@@ -1017,6 +1020,11 @@ function isStickyEligible(input: {
     input.previous.tier < input.targetTier
   ) {
     return false;
+  }
+  // Warm prompt-cache hysteresis: >50k context prefers staying put on trivial follow-ups.
+  const usedTokens = input.telemetry?.totalTokens ?? 0;
+  if (usedTokens > 50_000 && input.complexity !== 'complex' && input.complexity !== 'heavy') {
+    return true;
   }
   const delta = Math.abs(input.previous.tier - input.targetTier);
   return delta <= 1;

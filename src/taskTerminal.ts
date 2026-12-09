@@ -1,9 +1,20 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import * as vscode from 'vscode';
-import { formatCommandHeader, formatExitFooter } from './commandLogFormat';
+import {
+  formatCommandHeader,
+  formatExitFooter,
+  formatMcpFooter,
+  formatMcpHeader,
+  formatMcpPayload,
+} from './commandLogFormat';
 import { normalizePtyText } from './ptyText';
 
-export { formatCommandHeader, formatExitFooter } from './commandLogFormat';
+export {
+  formatCommandHeader,
+  formatExitFooter,
+  formatMcpFooter,
+  formatMcpHeader,
+} from './commandLogFormat';
 
 export type CommandStatus = 'running' | 'exited' | 'killed';
 
@@ -32,6 +43,21 @@ export interface TaskTerminalMeta {
   cwd?: string;
 }
 
+export interface McpActivityRecord {
+  kind: 'mcp';
+  toolCallId: string;
+  server: string;
+  toolName: string;
+  rawInput?: unknown;
+  rawOutput?: unknown;
+  startedAt: number;
+  endedAt?: number;
+  status: CommandStatus;
+  chunks: string[];
+  subscribers: Set<(chunk: string) => void>;
+  logStarted?: boolean;
+}
+
 interface OpenReplay {
   terminal: vscode.Terminal;
   writeEmitter: vscode.EventEmitter<string>;
@@ -47,6 +73,7 @@ interface OpenReplay {
  */
 export class TaskTerminalService {
   private readonly records = new Map<string, CommandRecord>();
+  private readonly mcpRecords = new Map<string, McpActivityRecord>();
   private readonly openById = new Map<string, OpenReplay>();
   private onStopTurn: (() => void) | undefined;
 
@@ -355,6 +382,143 @@ export class TaskTerminalService {
     return this.records.get(terminalId);
   }
 
+  getMcpRecord(toolCallId: string): McpActivityRecord | undefined {
+    return this.mcpRecords.get(toolCallId);
+  }
+
+  /** Focus (or lazily create) the shared Auggie: Log terminal. */
+  showLogTerminal(preserveFocus = false): void {
+    this.ensureLogTerminal();
+    this.logTerminal?.show(preserveFocus);
+  }
+
+  /** Start / update an MCP activity in the shared Log + replay ledger. */
+  beginMcpActivity(input: {
+    toolCallId: string;
+    server: string;
+    toolName: string;
+    rawInput?: unknown;
+  }): void {
+    const id = input.toolCallId.trim();
+    if (!id) return;
+    let rec = this.mcpRecords.get(id);
+    if (!rec) {
+      rec = {
+        kind: 'mcp',
+        toolCallId: id,
+        server: input.server || 'mcp',
+        toolName: input.toolName || 'tool',
+        rawInput: input.rawInput,
+        startedAt: Date.now(),
+        status: 'running',
+        chunks: [],
+        subscribers: new Set(),
+      };
+      this.mcpRecords.set(id, rec);
+    } else {
+      if (input.server) rec.server = input.server;
+      if (input.toolName) rec.toolName = input.toolName;
+      if (input.rawInput != null) rec.rawInput = input.rawInput;
+    }
+    if (!rec.logStarted) {
+      rec.logStarted = true;
+      const header = formatMcpHeader(rec.server, rec.toolName, rec.startedAt);
+      rec.chunks.push(header);
+      this.writeLog(header);
+      const args = formatMcpPayload(rec.rawInput);
+      if (args) {
+        rec.chunks.push(args);
+        this.writeLog(args);
+        for (const sub of rec.subscribers) sub(args);
+      }
+    }
+  }
+
+  completeMcpActivity(input: {
+    toolCallId: string;
+    ok: boolean;
+    rawOutput?: unknown;
+    server?: string;
+    toolName?: string;
+    rawInput?: unknown;
+  }): void {
+    const id = input.toolCallId.trim();
+    if (!id) return;
+    this.beginMcpActivity({
+      toolCallId: id,
+      server: input.server || this.mcpRecords.get(id)?.server || 'mcp',
+      toolName: input.toolName || this.mcpRecords.get(id)?.toolName || 'tool',
+      rawInput: input.rawInput ?? this.mcpRecords.get(id)?.rawInput,
+    });
+    const rec = this.mcpRecords.get(id)!;
+    if (rec.endedAt != null) return;
+    if (input.rawOutput != null) {
+      rec.rawOutput = input.rawOutput;
+      const out = formatMcpPayload(input.rawOutput);
+      if (out) {
+        rec.chunks.push(out);
+        this.writeLog(out);
+        for (const sub of rec.subscribers) sub(out);
+      }
+    }
+    rec.endedAt = Date.now();
+    rec.status = input.ok ? 'exited' : 'exited';
+    const footer = formatMcpFooter(input.ok, rec.startedAt, rec.endedAt);
+    rec.chunks.push(footer);
+    this.writeLog(footer);
+    for (const sub of rec.subscribers) sub(footer);
+  }
+
+  openMcpLog(toolCallId: string): void {
+    const id = toolCallId.trim();
+    if (!id) return;
+    const existing = this.openById.get(`mcp:${id}`);
+    if (existing) {
+      existing.terminal.show(false);
+      return;
+    }
+    let rec = this.mcpRecords.get(id);
+    if (!rec) {
+      this.beginMcpActivity({
+        toolCallId: id,
+        server: 'mcp',
+        toolName: 'tool',
+      });
+      rec = this.mcpRecords.get(id)!;
+    }
+    const writeEmitter = new vscode.EventEmitter<string>();
+    const closeEmitter = new vscode.EventEmitter<void | number>();
+    const name = `Auggie: MCP ${rec.server}/${rec.toolName}`.slice(0, 60);
+    let unsub: (() => void) | undefined;
+    const key = `mcp:${id}`;
+    const pty: vscode.Pseudoterminal = {
+      onDidWrite: writeEmitter.event,
+      onDidClose: closeEmitter.event,
+      open: () => {
+        for (const chunk of rec!.chunks) writeEmitter.fire(chunk);
+        if (rec!.status === 'running') {
+          const live = (chunk: string) => writeEmitter.fire(chunk);
+          rec!.subscribers.add(live);
+          unsub = () => rec!.subscribers.delete(live);
+          const open = this.openById.get(key);
+          if (open) open.unsubscribe = unsub;
+        }
+      },
+      close: () => {
+        unsub?.();
+        this.openById.delete(key);
+        writeEmitter.dispose();
+        closeEmitter.dispose();
+      },
+      handleInput: () => {
+        // read-only replay
+      },
+    };
+    const terminal = vscode.window.createTerminal({ name, pty });
+    this.openById.set(key, { terminal, writeEmitter, closeEmitter, unsubscribe: unsub });
+    terminal.show(false);
+  }
+
   clearTurn(): void {
     // Keep finished buffers for click-after-the-fact.
   }
@@ -370,6 +534,10 @@ export class TaskTerminalService {
       rec.subscribers.clear();
     }
     this.records.clear();
+    for (const rec of this.mcpRecords.values()) {
+      rec.subscribers.clear();
+    }
+    this.mcpRecords.clear();
     for (const open of this.openById.values()) {
       try {
         open.terminal.dispose();

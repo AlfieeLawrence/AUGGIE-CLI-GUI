@@ -188,6 +188,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readonly terminals = new TaskTerminalService();
   /** Ephemeral pasted/dropped attachments staged under os.tmpdir() (never base64 in session files). */
   private readonly stagedAttachments = new Map<string, StagedAttachment>();
+  /** Interactive+ explicit attachment paths per tab. */
+  private readonly explicitlyAllowedByTab = new Map<string, Set<string>>();
+  /** Recent client submitIds to dedupe Enter races. */
+  private readonly recentSubmitIds = new Set<string>();
   private sessions?: SessionService;
   private review?: WorkspaceReview;
   /**
@@ -967,6 +971,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       body: display.body,
     };
     this.approvalsByThread.upsert(threadId, stamped);
+    if (threadId !== this.activeThreadId || !this.viewVisible) {
+      this.maybeNotifyBackground('permission');
+    }
     return stamped;
   }
 
@@ -1252,6 +1259,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             this.terminals.openCommandTerminal(msg.terminalId.trim());
           }
           break;
+        case 'openMcpLog':
+          if (msg.toolCallId?.trim()) {
+            this.terminals.openMcpLog(msg.toolCallId.trim());
+          }
+          break;
+        case 'terminal:showLog':
+          this.terminals.showLogTerminal(false);
+          break;
+        case 'openAttachment':
+          await this.handleOpenAttachment(msg.filePath);
+          break;
+        case 'attach:quick':
+          await this.handleAttachQuick(msg);
+          break;
+        case 'review:openDiff':
+          await this.handleReviewOpenDiff(msg.path);
+          break;
         case 'stagePastedImage':
           this.handleStagePastedImage(msg);
           break;
@@ -1299,6 +1323,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const action = leading.name as 'new' | 'clear' | 'fork' | 'terminal' | 'export';
       await this.handleSlashAction(action, this.activeThreadId);
       return;
+    }
+
+    const submitId = String(msg.submitId || '').trim();
+    if (submitId) {
+      if (this.recentSubmitIds.has(submitId)) {
+        return;
+      }
+      this.recentSubmitIds.add(submitId);
+      if (this.recentSubmitIds.size > 64) {
+        const first = this.recentSubmitIds.values().next().value;
+        if (first) this.recentSubmitIds.delete(first);
+      }
     }
 
     // Sending in a tab clears that tab's Terminal handoff banner.
@@ -1523,6 +1559,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     // User text + @-file references only — never assemble system prompts.
     this.transport.setAttachedReadAllowlist(attachedAbs);
+    for (const p of attachedAbs) this.rememberExplicitPath(threadId, p);
+    this.syncExplicitPathsToTransport(threadId);
 
     const attachments = msg.attachedFiles
       .map((f) => f.trim())
@@ -4268,6 +4306,153 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.post({ type: 'files:picked', files: rels });
   }
 
+  private rememberExplicitPath(tabId: string | undefined, filePath: string): void {
+    const id = tabId || this.activeThreadId || 'tab';
+    const p = String(filePath || '').trim();
+    if (!p) return;
+    let set = this.explicitlyAllowedByTab.get(id);
+    if (!set) {
+      set = new Set();
+      this.explicitlyAllowedByTab.set(id, set);
+    }
+    set.add(p);
+    this.transport.addExplicitlyAllowedPath(p);
+  }
+
+  private syncExplicitPathsToTransport(tabId: string | undefined): void {
+    const id = tabId || this.activeThreadId || 'tab';
+    const set = this.explicitlyAllowedByTab.get(id);
+    this.transport.setExplicitlyAllowedPaths(set);
+  }
+
+  private async handleOpenAttachment(filePath: string): Promise<void> {
+    const p = String(filePath || '').trim();
+    if (!p || !fs.existsSync(p)) {
+      void vscode.window.showWarningMessage('Attachment file is no longer available on disk.');
+      return;
+    }
+    await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(p), {
+      preview: true,
+    });
+  }
+
+  private async handleReviewOpenDiff(relOrAbs: string): Promise<void> {
+    const root = this.workspaceRoot();
+    const rel =
+      (root ? toWorkspaceRel(root, relOrAbs) : undefined) ||
+      relOrAbs.replace(/\\/g, '/');
+    const change = this.review?.getChange(rel);
+    const before = change?.before;
+    const afterUri = root
+      ? vscode.Uri.file(path.isAbsolute(relOrAbs) ? relOrAbs : path.join(root, rel))
+      : vscode.Uri.file(relOrAbs);
+    if (before != null) {
+      const beforeUri = vscode.Uri.from({
+        scheme: 'auggie-before',
+        path: `/${rel.replace(/\\/g, '/')}`,
+        query: `t=${encodeURIComponent(this.activeThreadId || '')}`,
+      });
+      await vscode.commands.executeCommand(
+        'vscode.diff',
+        beforeUri,
+        afterUri,
+        `${path.basename(rel)} (Auggie)`,
+      );
+      return;
+    }
+    await vscode.commands.executeCommand('vscode.open', afterUri, { preview: true });
+  }
+
+  private async handleAttachQuick(
+    msg: Extract<WebviewToHostMessage, { type: 'attach:quick' }>,
+  ): Promise<void> {
+    if (msg.op === 'currentFile' || msg.op === 'menu') {
+      const editor = vscode.window.activeTextEditor;
+      if (msg.op === 'currentFile' || (msg.op === 'menu' && editor)) {
+        if (!editor) {
+          void vscode.window.showInformationMessage('No active editor file to attach.');
+          return;
+        }
+        const fsPath = editor.document.uri.fsPath;
+        this.rememberExplicitPath(this.activeThreadId, fsPath);
+        this.post({
+          type: 'attachments:staged',
+          attachments: [
+            {
+              id: `cur-${Date.now().toString(36)}`,
+              name: path.basename(fsPath),
+              filePath: fsPath,
+              kind: /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(fsPath) ? 'image' : 'file',
+              ephemeral: false,
+            },
+          ],
+        });
+        if (msg.op === 'currentFile') return;
+      }
+    }
+    if (msg.op === 'currentSelection' || msg.op === 'menu') {
+      const editor = vscode.window.activeTextEditor;
+      if (editor && !editor.selection.isEmpty) {
+        const startLine = editor.selection.start.line + 1;
+        const endLine = editor.selection.end.line + 1;
+        const att = buildSelectionAttachment({
+          filePath: editor.document.uri.fsPath,
+          startLine,
+          endLine,
+          selectedText: editor.document.getText(editor.selection),
+        });
+        this.pendingSelectionAttachments.push(att);
+        this.rememberExplicitPath(this.activeThreadId, editor.document.uri.fsPath);
+        this.post({
+          type: 'composer:attachSelection',
+          chip: att.chip,
+          selectedText: att.selectedText,
+          lineCount: att.lineCount,
+        });
+        if (msg.op === 'currentSelection') return;
+      }
+    }
+    if (msg.op === 'menu') {
+      const pick = await vscode.window.showQuickPick(
+        [
+          { label: 'Current File', description: 'Attach the active editor file', id: 'currentFile' },
+          {
+            label: 'Current Selection',
+            description: 'Attach the selected lines',
+            id: 'currentSelection',
+          },
+          { label: 'Workspace File…', description: 'Fuzzy find a workspace file', id: 'search' },
+        ],
+        { title: 'Attach' },
+      );
+      if (!pick) return;
+      if (pick.id === 'search') {
+        await this.handleFilesPick();
+        return;
+      }
+      await this.handleAttachQuick({
+        type: 'attach:quick',
+        op: pick.id as 'currentFile' | 'currentSelection',
+      });
+      return;
+    }
+    if (msg.op === 'search') {
+      await this.handleFilesPick();
+    }
+  }
+
+  private maybeNotifyBackground(event: 'permission' | 'queueDrained'): void {
+    const enabled = vscode.workspace
+      .getConfiguration('auggieChat')
+      .get<boolean>('notifyOnBackgroundEvent', true);
+    if (!enabled || this.viewVisible) return;
+    const msg =
+      event === 'permission'
+        ? 'Auggie is waiting for a tool approval in an unfocused chat tab.'
+        : 'Auggie finished a queued message in a background chat tab.';
+    void vscode.window.showInformationMessage(msg);
+  }
+
   private handleStagePastedImage(
     msg: Extract<WebviewToHostMessage, { type: 'stagePastedImage' }>,
   ): void {
@@ -4280,6 +4465,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         filename: msg.filename,
       });
       this.stagedAttachments.set(staged.id, staged);
+      this.rememberExplicitPath(tabId, staged.filePath);
       this.post({ type: 'attachment:staged', attachment: staged });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -4314,6 +4500,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           base64: file.base64,
         });
         this.stagedAttachments.set(staged.id, staged);
+        this.rememberExplicitPath(tabId, staged.filePath);
         stagedList.push(staged);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

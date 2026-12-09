@@ -192,6 +192,8 @@ export class AcpTransport {
   private usageReportedThisTurn = false;
   /** Absolute paths the user attached via `@` / paperclip for the in-flight turn. */
   private attachedReadAllowlist: string[] = [];
+  /** Interactive+ explicit attachment allowlist (per-tab, absolute paths). */
+  private explicitlyAllowedPaths = new Set<string>();
   private reviewFsBridge: AcpFsBridge | undefined;
   /** Live subagent runs for the current ACP session/turn. */
   private readonly subagents = new SubagentTracker();
@@ -214,6 +216,17 @@ export class AcpTransport {
 
   clearAttachedReadAllowlist(): void {
     this.attachedReadAllowlist = [];
+  }
+
+  setExplicitlyAllowedPaths(paths: ReadonlyArray<string> | ReadonlySet<string> | undefined): void {
+    this.explicitlyAllowedPaths = new Set(
+      [...(paths ?? [])].map((p) => String(p || '').trim()).filter(Boolean),
+    );
+  }
+
+  addExplicitlyAllowedPath(filePath: string): void {
+    const p = String(filePath || '').trim();
+    if (p) this.explicitlyAllowedPaths.add(p);
   }
 
   get didReportUsageThisTurn(): boolean {
@@ -1225,13 +1238,18 @@ export class AcpTransport {
     // Prefer the active open-tab permissionMode from sdkPermissionBridge.
     const liveMode = getActivePermissionMode();
     const preset: PermissionPreset =
-      liveMode === 'strict' || liveMode === 'autopilot' || liveMode === 'assisted'
+      liveMode === 'strict' ||
+      liveMode === 'autopilot' ||
+      liveMode === 'assisted' ||
+      liveMode === 'interactive_plus'
         ? liveMode
         : this.options?.permissionPreset === 'strict'
           ? 'strict'
           : this.options?.permissionPreset === 'autopilot'
             ? 'autopilot'
-            : 'assisted';
+            : this.options?.permissionPreset === 'interactive_plus'
+              ? 'interactive_plus'
+              : 'assisted';
 
     const workspaceAllowed = this.options?.workspaceRoot
       ? workspaceAllowedToolSet(listLocalToolPermissions(this.options.workspaceRoot))
@@ -1245,7 +1263,7 @@ export class AcpTransport {
       mcpServers,
     });
 
-    // Path-gated Assisted policy — evaluate AFTER merge so kind/path/toolName are real.
+    // Path-gated Assisted / Interactive+ policy — evaluate AFTER merge.
     const auto = allow
       ? shouldAutoAllowPermission({
           preset,
@@ -1258,6 +1276,8 @@ export class AcpTransport {
           workspaceAllowed,
           homeAllowed,
           attachedReadAllowlist: this.attachedReadAllowlist,
+          explicitlyAllowedPaths: this.explicitlyAllowedPaths,
+          command: command || undefined,
           mcpSessionMatch: mcpIdentity
             ? (set) => matchesMcpSessionAllow(set, mcpIdentity)
             : undefined,
@@ -1763,6 +1783,26 @@ export class AcpTransport {
         // Prefer human MCP labels over generic "Run MCP tool: execute-tool" titles.
         const stepLabel = mcpIdentity ? formatMcpStepLabel(mcpIdentity) : label;
         const stepPill = mcpIdentity ? formatMcpStepPill(mcpIdentity) : undefined;
+
+        if (mcpIdentity) {
+          if (status === 'running') {
+            this.terminals?.beginMcpActivity({
+              toolCallId: callId,
+              server: mcpIdentity.server || 'mcp',
+              toolName: mcpIdentity.tool,
+              rawInput: rawInput,
+            });
+          } else {
+            this.terminals?.completeMcpActivity({
+              toolCallId: callId,
+              ok: status !== 'error',
+              server: mcpIdentity.server || 'mcp',
+              toolName: mcpIdentity.tool,
+              rawInput,
+              rawOutput: update.rawOutput ?? extractToolOutput(update),
+            });
+          }
+        }
 
         this.handlers?.onStep({
           callId,

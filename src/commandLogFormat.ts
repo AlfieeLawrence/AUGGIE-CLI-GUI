@@ -1,12 +1,21 @@
 import { normalizePtyText } from './ptyText';
 
-export function formatCommandHeader(command: string, startedAt: number): string {
+function hhmmss(startedAt: number): string {
   const d = new Date(startedAt);
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
   const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+function formatDuration(startedAt: number, endedAt: number): string {
+  const secs = Math.max(0, (endedAt - startedAt) / 1000);
+  return secs < 10 ? `${secs.toFixed(2)}s` : `${secs.toFixed(1)}s`;
+}
+
+export function formatCommandHeader(command: string, startedAt: number): string {
   const cmd = (command || '(shell)').replace(/\s+/g, ' ').trim();
-  return normalizePtyText(`\n─── [${hh}:${mm}:${ss}] $ ${cmd} ───\n`);
+  return normalizePtyText(`\n─── [${hhmmss(startedAt)}] $ ${cmd} ───\n`);
 }
 
 export function formatExitFooter(
@@ -14,10 +23,47 @@ export function formatExitFooter(
   startedAt: number,
   endedAt: number,
 ): string {
-  const secs = Math.max(0, (endedAt - startedAt) / 1000);
-  const dur = secs < 10 ? `${secs.toFixed(2)}s` : `${secs.toFixed(1)}s`;
+  const dur = formatDuration(startedAt, endedAt);
   if (exitCode === 0) {
     return normalizePtyText(`\n✓ exit 0 · ${dur}\n`);
   }
   return normalizePtyText(`\n✗ exit ${exitCode} · ${dur}\n`);
+}
+
+export function formatMcpHeader(
+  server: string,
+  tool: string,
+  startedAt: number,
+): string {
+  const s = (server || 'mcp').trim();
+  const t = (tool || 'tool').trim();
+  return normalizePtyText(`\n─── [${hhmmss(startedAt)}] ⚙ MCP ${s} / ${t} ───\n`);
+}
+
+export function formatMcpFooter(
+  ok: boolean,
+  startedAt: number,
+  endedAt: number,
+): string {
+  const dur = formatDuration(startedAt, endedAt);
+  return normalizePtyText(ok ? `\n✓ ok · ${dur}\n` : `\n✗ error · ${dur}\n`);
+}
+
+/** Compact pretty-print for MCP args/results (never secrets). */
+export function formatMcpPayload(value: unknown, maxChars = 4000): string {
+  if (value == null) return '';
+  let text: string;
+  if (typeof value === 'string') {
+    text = value;
+  } else {
+    try {
+      text = JSON.stringify(value, null, 2);
+    } catch {
+      text = String(value);
+    }
+  }
+  text = text.trim();
+  if (!text) return '';
+  if (text.length > maxChars) text = `${text.slice(0, maxChars - 1)}…`;
+  return normalizePtyText(`${text}\n`);
 }

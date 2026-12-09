@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Fast, credit-efficient Cursor/Copilot-style GUI wrapper for the Auggie CLI 1.x. The extension owns UI + warm ACP transport; Auggie owns sessions, history, indexing, rules, and MCP.",
-  "version": "2.5.4",
+  "version": "2.5.5",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -255,13 +255,19 @@
         "auggieChat.permissionPreset": {
           "type": "string",
           "default": "assisted",
-          "enum": ["assisted", "strict", "autopilot"],
+          "enum": ["assisted", "interactive_plus", "strict", "autopilot"],
           "enumDescriptions": [
             "Native Auggie allows for workspace file ops; ask on bash and MCP (clear prompt if Auggie still asks)",
+            "Workspace file ops + safe shell auto-allow; always ask on MCP, git mutations, and unattached external paths",
             "Ask on edit, write, bash, and MCP tools",
             "Auto-allow ACP permission prompts (native deny rules still apply); steps still stream live"
           ],
-          "description": "CLI-native Auggie --permission preset plus in-process Assisted/Autopilot handling. Does not inject prompt modes."
+          "description": "CLI-native Auggie --permission preset plus in-process Assisted/Interactive+/Autopilot handling. Does not inject prompt modes."
+        },
+        "auggieChat.notifyOnBackgroundEvent": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a VS Code notification when an unfocused Auggie tab hits a permission prompt or finishes a queued message."
         },
         "auggieChat.enableToolSearch": {
           "type": "boolean",
