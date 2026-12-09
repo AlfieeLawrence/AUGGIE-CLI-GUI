@@ -158,6 +158,15 @@ export interface ThreadSummary {
   workspacePath?: string;
   /** Last known context % for History metadata (`52 messages · 6.6% ctx`). */
   lastContextPct?: number;
+  /** Read-only task tab (auggie --tools read,grep,find,ls). */
+  isReadOnly?: boolean;
+}
+
+/** Per-tab attention flags for inactive tab pills. */
+export interface TabAttentionFlags {
+  streaming: boolean;
+  approval: boolean;
+  readOnly: boolean;
 }
 
 export interface ToolPermissionView {
@@ -266,6 +275,14 @@ export type WebviewToHostMessage =
       type: 'turn:stop';
     }
   | {
+      /** Restart the active tab's auggie --acp process + MCP servers (session retained). */
+      type: 'agent:restart';
+    }
+  | {
+      /** Open a new read-only task tab. */
+      type: 'thread:newReadOnly';
+    }
+  | {
       type: 'tool:approve';
       callId: string;
       decision: ToolDecision;
@@ -319,6 +336,11 @@ export type WebviewToHostMessage =
   | {
       /** Open a dedicated replay Pseudoterminal for an ACP/tool command. */
       type: 'openCommandTerminal';
+      terminalId: string;
+    }
+  | {
+      /** Kill stalled child and open interactive VS Code terminal. */
+      type: 'openStallTerminal';
       terminalId: string;
     }
   | {
@@ -410,10 +432,14 @@ export type HostToWebviewMessage =
       type: 'stream:chunk';
       turnId: string;
       delta: string;
+      /** Owning UI thread (live chunks are only posted for the visible tab). */
+      threadId?: string;
     }
   | {
       type: 'step:update';
       turnId?: string;
+      /** Owning UI thread (live updates are only posted for the visible tab). */
+      threadId?: string;
       callId: string;
       status: StepStatus;
       label: string;
@@ -426,6 +452,8 @@ export type HostToWebviewMessage =
       argsPreview?: string;
       /** ACP/tool terminal id for click-to-inspect replay (same as callId when local). */
       terminalId?: string;
+      /** True when the shell appears stalled waiting for interactive stdin. */
+      stalledOnInput?: boolean;
       subagent?: StepSummary['subagent'];
     }
   | {
@@ -452,6 +480,7 @@ export type HostToWebviewMessage =
       /** Full subagent run for the click-to-inspect drawer (live + historical). */
       type: 'subagent:update';
       turnId?: string;
+      threadId?: string;
       run: SubagentRunView;
     }
   | {
@@ -473,6 +502,11 @@ export type HostToWebviewMessage =
     }
   | {
       type: 'approval:clear';
+    }
+  | {
+      /** Streaming / approval / read-only flags per tab (inactive-tab pills). */
+      type: 'tabs:attention';
+      attention: Record<string, TabAttentionFlags>;
     }
   | {
       /** Full replace of the active thread's pending approval cards. */

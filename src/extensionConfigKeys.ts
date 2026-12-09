@@ -20,6 +20,11 @@ export const EXT_CONFIG_KEYS = [
   'thinkingEffort',
   'permissionPreset',
   'enableToolSearch',
+  'idleHibernateMinutes',
+  'discoverWorkspaces',
+  'extraRules',
+  'extraSkills',
+  'pluginDirs',
   'chatFontSize',
 ] as const;
 

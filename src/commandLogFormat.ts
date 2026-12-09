@@ -13,9 +13,15 @@ function formatDuration(startedAt: number, endedAt: number): string {
   return secs < 10 ? `${secs.toFixed(2)}s` : `${secs.toFixed(1)}s`;
 }
 
-export function formatCommandHeader(command: string, startedAt: number): string {
+export function formatCommandHeader(
+  command: string,
+  startedAt: number,
+  tabLabel?: string,
+): string {
   const cmd = (command || '(shell)').replace(/\s+/g, ' ').trim();
-  return normalizePtyText(`\n─── [${hhmmss(startedAt)}] $ ${cmd} ───\n`);
+  const tab = (tabLabel || '').replace(/\s+/g, ' ').trim();
+  const tabPart = tab ? ` [${tab}]` : '';
+  return normalizePtyText(`\n─── [${hhmmss(startedAt)}]${tabPart} $ ${cmd} ───\n`);
 }
 
 export function formatExitFooter(
@@ -34,10 +40,21 @@ export function formatMcpHeader(
   server: string,
   tool: string,
   startedAt: number,
+  tabLabel?: string,
 ): string {
   const s = (server || 'mcp').trim();
   const t = (tool || 'tool').trim();
-  return normalizePtyText(`\n─── [${hhmmss(startedAt)}] ⚙ MCP ${s} / ${t} ───\n`);
+  const tab = (tabLabel || '').replace(/\s+/g, ' ').trim();
+  const tabPart = tab ? ` [${tab}]` : '';
+  return normalizePtyText(`\n─── [${hhmmss(startedAt)}]${tabPart} ⚙ MCP ${s} / ${t} ───\n`);
+}
+
+/**
+ * Atomic Log block: header + body chunks + footer joined so concurrent tabs
+ * cannot interleave mid-line in the shared Auggie: Log feed.
+ */
+export function formatAtomicLogBlock(parts: string[]): string {
+  return normalizePtyText(parts.filter(Boolean).join(''));
 }
 
 export function formatMcpFooter(

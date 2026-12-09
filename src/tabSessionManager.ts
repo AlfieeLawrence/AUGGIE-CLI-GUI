@@ -1,0 +1,223 @@
+/**
+ * Host-side map of per-tab AcpTransport instances + TabSessionState.
+ */
+
+import { AcpTransport, type AcpTransportHandlers, type AcpTransportOptions } from './acpTransport';
+import {
+  createTabSessionState,
+  hibernateTab,
+  markSpawned,
+  shouldHibernateTab,
+  touchActivity,
+  type TabSessionState,
+} from './tabSession';
+
+export class TabSessionManager {
+  private readonly states = new Map<string, TabSessionState>();
+  private readonly transports = new Map<string, AcpTransport>();
+  private hibernateTimer: ReturnType<typeof setInterval> | undefined;
+
+  getState(tabId: string): TabSessionState | undefined {
+    return this.states.get(tabId);
+  }
+
+  ensureState(input: {
+    tabId: string;
+    title?: string;
+    workspaceRoot: string;
+    isReadOnly?: boolean;
+    sessionId?: string;
+  }): TabSessionState {
+    let s = this.states.get(input.tabId);
+    if (!s) {
+      s = createTabSessionState(input);
+      this.states.set(input.tabId, s);
+    } else {
+      if (input.title) s.title = input.title;
+      if (input.sessionId) s.sessionId = input.sessionId;
+      if (input.isReadOnly != null) s.isReadOnly = input.isReadOnly;
+      if (input.workspaceRoot) s.workspaceRoot = input.workspaceRoot;
+    }
+    return s;
+  }
+
+  listStates(): TabSessionState[] {
+    return [...this.states.values()];
+  }
+
+  getTransport(tabId: string): AcpTransport | undefined {
+    return this.transports.get(tabId);
+  }
+
+  private onTransportCreated?: (tabId: string, transport: AcpTransport) => void;
+
+  /**
+   * Host hook run for every newly created transport shell (initial, soft restart,
+   * post-hibernation) so per-tab handlers/terminal/fs bridges are never lost.
+   */
+  setOnTransportCreated(cb: ((tabId: string, transport: AcpTransport) => void) | undefined): void {
+    this.onTransportCreated = cb;
+  }
+
+  /** Lazy: create transport shell (not yet started). */
+  getOrCreateTransport(tabId: string): AcpTransport {
+    let t = this.transports.get(tabId);
+    if (!t) {
+      t = new AcpTransport();
+      this.transports.set(tabId, t);
+      this.onTransportCreated?.(tabId, t);
+    }
+    return t;
+  }
+
+  setHandlers(tabId: string, handlers: AcpTransportHandlers): void {
+    this.getOrCreateTransport(tabId).setHandlers(handlers);
+  }
+
+  async startTab(tabId: string, options: AcpTransportOptions): Promise<AcpTransport> {
+    const transport = this.getOrCreateTransport(tabId);
+    const state = this.ensureState({
+      tabId,
+      workspaceRoot: options.workspaceRoot,
+      sessionId: options.sessionId,
+      title: options.tabTitle,
+      isReadOnly: Boolean(options.tools?.length),
+    });
+    await transport.start({
+      ...options,
+      tabId,
+      tabTitle: state.title,
+      sessionId: state.sessionId || options.sessionId,
+    });
+    this.states.set(
+      tabId,
+      markSpawned(state, transport.nativeSessionId || state.sessionId),
+    );
+    return transport;
+  }
+
+  async softRestart(tabId: string, options: AcpTransportOptions): Promise<AcpTransport> {
+    const state = this.states.get(tabId);
+    const sessionId = state?.sessionId || options.sessionId;
+    const existing = this.transports.get(tabId);
+    if (existing) {
+      await existing.dispose();
+      this.transports.delete(tabId);
+    }
+    return this.startTab(tabId, { ...options, sessionId });
+  }
+
+  async hibernate(tabId: string): Promise<void> {
+    const state = this.states.get(tabId);
+    const transport = this.transports.get(tabId);
+    if (!state || !transport) return;
+    await transport.dispose();
+    this.transports.delete(tabId);
+    this.states.set(tabId, hibernateTab(state));
+  }
+
+  touch(tabId: string): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, touchActivity(s));
+  }
+
+  setTurning(tabId: string, isTurning: boolean): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, { ...s, isTurning, lastActivityAt: Date.now() });
+  }
+
+  setPendingApproval(tabId: string, hasPendingApproval: boolean): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, { ...s, hasPendingApproval });
+  }
+
+  setTitle(tabId: string, title: string): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, { ...s, title: title.trim() || s.title });
+  }
+
+  setSessionId(tabId: string, sessionId: string | undefined): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, { ...s, sessionId });
+  }
+
+  setReadOnly(tabId: string, isReadOnly: boolean): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, { ...s, isReadOnly });
+  }
+
+  getExplicitPaths(tabId: string): Set<string> {
+    return this.ensureState({
+      tabId,
+      workspaceRoot: '',
+    }).explicitlyAllowedPaths;
+  }
+
+  /** Attention flags for inactive tab pills. */
+  attentionByTab(activeTabId: string | undefined): Record<
+    string,
+    { streaming: boolean; approval: boolean; readOnly: boolean }
+  > {
+    const out: Record<string, { streaming: boolean; approval: boolean; readOnly: boolean }> = {};
+    for (const s of this.states.values()) {
+      out[s.tabId] = {
+        streaming: s.isTurning && s.tabId !== activeTabId,
+        approval: s.hasPendingApproval && s.tabId !== activeTabId,
+        readOnly: s.isReadOnly,
+      };
+    }
+    return out;
+  }
+
+  startHibernateWatcher(input: {
+    idleHibernateMinutes: () => number;
+    activeTabId: () => string | undefined;
+  }): void {
+    this.stopHibernateWatcher();
+    this.hibernateTimer = setInterval(() => {
+      const minutes = input.idleHibernateMinutes();
+      const active = input.activeTabId();
+      for (const s of [...this.states.values()]) {
+        if (
+          shouldHibernateTab({
+            state: s,
+            isActive: s.tabId === active,
+            idleHibernateMinutes: minutes,
+          })
+        ) {
+          void this.hibernate(s.tabId);
+        }
+      }
+    }, 60_000);
+  }
+
+  stopHibernateWatcher(): void {
+    if (this.hibernateTimer) {
+      clearInterval(this.hibernateTimer);
+      this.hibernateTimer = undefined;
+    }
+  }
+
+  async disposeTab(tabId: string): Promise<void> {
+    const t = this.transports.get(tabId);
+    if (t) {
+      await t.dispose();
+      this.transports.delete(tabId);
+    }
+    this.states.delete(tabId);
+  }
+
+  async disposeAll(): Promise<void> {
+    this.stopHibernateWatcher();
+    for (const id of [...this.transports.keys()]) {
+      await this.disposeTab(id);
+    }
+    this.states.clear();
+  }
+}

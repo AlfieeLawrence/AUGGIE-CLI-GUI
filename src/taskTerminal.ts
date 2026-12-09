@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import * as vscode from 'vscode';
 import {
+  formatAtomicLogBlock,
   formatCommandHeader,
   formatExitFooter,
   formatMcpFooter,
@@ -8,6 +9,13 @@ import {
   formatMcpPayload,
 } from './commandLogFormat';
 import { normalizePtyText } from './ptyText';
+import {
+  clearStall,
+  createStallTracker,
+  noteStallOutput,
+  tickStallSilence,
+  type StallTrackerState,
+} from './stallDetect';
 
 export {
   formatCommandHeader,
@@ -33,6 +41,11 @@ export interface CommandRecord {
   child?: ChildProcessWithoutNullStreams;
   /** True after the shared Log header was written for this command. */
   logStarted?: boolean;
+  /** Tab title for shared Log prefixes. */
+  tabLabel?: string;
+  /** Body buffered for atomic shared-Log flush on exit. */
+  logBody: string[];
+  stall?: StallTrackerState;
 }
 
 export interface TaskTerminalMeta {
@@ -41,6 +54,7 @@ export interface TaskTerminalMeta {
   status?: string;
   exitCode?: number | null;
   cwd?: string;
+  tabLabel?: string;
 }
 
 export interface McpActivityRecord {
@@ -56,6 +70,8 @@ export interface McpActivityRecord {
   chunks: string[];
   subscribers: Set<(chunk: string) => void>;
   logStarted?: boolean;
+  tabLabel?: string;
+  logBody: string[];
 }
 
 interface OpenReplay {
@@ -76,6 +92,11 @@ export class TaskTerminalService {
   private readonly mcpRecords = new Map<string, McpActivityRecord>();
   private readonly openById = new Map<string, OpenReplay>();
   private onStopTurn: (() => void) | undefined;
+  private onStallChange:
+    | ((info: { terminalId: string; stalledOnInput: boolean; command: string }) => void)
+    | undefined;
+  private defaultTabLabel = '';
+  private stallTimers = new Map<string, ReturnType<typeof setInterval>>();
 
   private logTerminal: vscode.Terminal | undefined;
   private logWrite = new vscode.EventEmitter<string>();
@@ -87,6 +108,16 @@ export class TaskTerminalService {
     this.onStopTurn = handler;
   }
 
+  setStallHandler(
+    handler: ((info: { terminalId: string; stalledOnInput: boolean; command: string }) => void) | undefined,
+  ): void {
+    this.onStallChange = handler;
+  }
+
+  setDefaultTabLabel(label: string): void {
+    this.defaultTabLabel = (label || '').trim();
+  }
+
   /** Feed buffered output from ACP tool_call_update (Auggie-internal bash). */
   ensureTask(meta: TaskTerminalMeta): void {
     const id = meta.callId;
@@ -94,21 +125,26 @@ export class TaskTerminalService {
     if (existing) {
       if (meta.command?.trim()) existing.command = meta.command.trim();
       if (meta.cwd) existing.cwd = meta.cwd;
+      if (meta.tabLabel) existing.tabLabel = meta.tabLabel;
       if (meta.status) {
         existing.status = mapStatus(meta.status, meta.exitCode);
       }
       if (meta.exitCode !== undefined) existing.exitCode = meta.exitCode;
       return;
     }
+    const command = meta.command?.trim() || '';
     this.records.set(id, {
       terminalId: id,
-      command: meta.command?.trim() || '',
+      command,
       cwd: meta.cwd,
       startedAt: Date.now(),
       status: mapStatus(meta.status || 'running', meta.exitCode),
       exitCode: meta.exitCode,
       chunks: [],
       subscribers: new Set(),
+      tabLabel: meta.tabLabel || this.defaultTabLabel || undefined,
+      logBody: [],
+      stall: command ? createStallTracker(command) : undefined,
     });
   }
 
@@ -121,7 +157,23 @@ export class TaskTerminalService {
     }
     const normalized = normalizePtyText(text);
     rec.chunks.push(normalized);
-    this.emitChunk(rec, normalized);
+    if (!rec.logBody) rec.logBody = [];
+    rec.logBody.push(normalized);
+    if (rec.stall) {
+      const prev = rec.stall.stalledOnInput;
+      rec.stall = noteStallOutput(rec.stall, text);
+      if (rec.stall.stalledOnInput !== prev) {
+        this.emitStall(rec);
+      }
+    }
+    // Live replay subscribers get realtime; shared Log waits for atomic flush.
+    for (const sub of rec.subscribers) {
+      try {
+        sub(normalized);
+      } catch {
+        // ignore
+      }
+    }
   }
 
   markStatus(callId: string, status: string, exitCode?: number | null): void {
@@ -131,6 +183,7 @@ export class TaskTerminalService {
     rec.status = mapped;
     if (exitCode !== undefined) rec.exitCode = exitCode;
     if (mapped === 'exited' || mapped === 'killed') {
+      this.clearStallTimer(callId);
       if (rec.endedAt != null && rec.chunks.some((c) => c.includes('exit '))) {
         return;
       }
@@ -138,21 +191,62 @@ export class TaskTerminalService {
       const code = exitCode ?? (mapped === 'killed' ? 1 : 0);
       const footer = formatExitFooter(code, rec.startedAt, rec.endedAt);
       rec.chunks.push(footer);
-      this.emitChunk(rec, footer);
+      rec.logBody.push(footer);
+      if (rec.stall?.stalledOnInput) {
+        rec.stall = clearStall(rec.stall);
+        this.emitStall(rec);
+      }
+      this.flushAtomicCommandLog(rec);
+      for (const sub of rec.subscribers) {
+        try {
+          sub(footer);
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 
-  private emitChunk(rec: CommandRecord, chunk: string): void {
-    if (rec.logStarted) {
-      this.writeLog(chunk);
+  private emitStall(rec: CommandRecord): void {
+    this.onStallChange?.({
+      terminalId: rec.terminalId,
+      stalledOnInput: Boolean(rec.stall?.stalledOnInput),
+      command: rec.command,
+    });
+  }
+
+  private clearStallTimer(id: string): void {
+    const t = this.stallTimers.get(id);
+    if (t) {
+      clearInterval(t);
+      this.stallTimers.delete(id);
     }
-    for (const sub of rec.subscribers) {
-      try {
-        sub(chunk);
-      } catch {
-        // ignore subscriber errors
-      }
-    }
+  }
+
+  private armStallTimer(rec: CommandRecord): void {
+    this.clearStallTimer(rec.terminalId);
+    if (!rec.stall?.silenceArmed) return;
+    const id = rec.terminalId;
+    this.stallTimers.set(
+      id,
+      setInterval(() => {
+        const live = this.records.get(id);
+        if (!live?.child || live.status !== 'running' || !live.stall) {
+          this.clearStallTimer(id);
+          return;
+        }
+        const prev = live.stall.stalledOnInput;
+        live.stall = tickStallSilence(live.stall);
+        if (live.stall.stalledOnInput !== prev) this.emitStall(live);
+      }, 2000),
+    );
+  }
+
+  private flushAtomicCommandLog(rec: CommandRecord): void {
+    if (!rec.logStarted) return;
+    const header = formatCommandHeader(rec.command, rec.startedAt, rec.tabLabel);
+    const block = formatAtomicLogBlock([header, ...rec.logBody]);
+    this.writeLog(block);
   }
 
   /** Open or focus a dedicated replay Pseudoterminal for this command. */
@@ -270,7 +364,7 @@ export class TaskTerminalService {
   private beginLogCommand(rec: CommandRecord): void {
     if (rec.logStarted) return;
     rec.logStarted = true;
-    this.writeLog(formatCommandHeader(rec.command, rec.startedAt));
+    // Header is written atomically with body on exit (prevents mid-line interleave).
   }
 
   // ── ACP client terminal/* delegation ─────────────────────────────────────
@@ -280,6 +374,7 @@ export class TaskTerminalService {
     args?: string[];
     cwd?: string;
     env?: Array<{ name: string; value: string }>;
+    tabLabel?: string;
   }): Promise<{ terminalId: string }> {
     const terminalId = `acp-term-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const commandLine = [params.command, ...(params.args ?? [])].join(' ');
@@ -291,9 +386,13 @@ export class TaskTerminalService {
       status: 'running',
       chunks: [],
       subscribers: new Set(),
+      tabLabel: params.tabLabel || this.defaultTabLabel || undefined,
+      logBody: [],
+      stall: createStallTracker(commandLine),
     };
     this.records.set(terminalId, rec);
     this.beginLogCommand(rec);
+    this.armStallTimer(rec);
 
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const entry of params.env ?? []) {
@@ -322,6 +421,36 @@ export class TaskTerminalService {
 
     // Never auto-show — shared Log receives the stream without stealing focus.
     return { terminalId };
+  }
+
+  /**
+   * Kill stalled child and open an interactive VS Code terminal prefilled with the command.
+   * Allowed createTerminal use: user-click recovery only.
+   */
+  openInteractiveForStall(terminalId: string): boolean {
+    const rec = this.records.get(terminalId);
+    if (!rec) return false;
+    void this.killAcpTerminal(terminalId);
+    rec.status = 'killed';
+    rec.endedAt = Date.now();
+    if (rec.stall) {
+      rec.stall = clearStall(rec.stall);
+      this.emitStall(rec);
+    }
+    this.flushAtomicCommandLog(rec);
+    const terminal = vscode.window.createTerminal({
+      name: `Auggie: ${rec.command}`.slice(0, 60),
+      cwd: rec.cwd,
+    });
+    terminal.show(true);
+    if (rec.command) {
+      terminal.sendText(rec.command, false);
+    }
+    return true;
+  }
+
+  isStalled(terminalId: string): boolean {
+    return Boolean(this.records.get(terminalId)?.stall?.stalledOnInput);
   }
 
   async acpTerminalOutput(terminalId: string): Promise<{
@@ -374,10 +503,17 @@ export class TaskTerminalService {
   }
 
   /** Announce a tool bash command into the shared Log (no focus). */
-  announceCommand(callId: string, command: string): void {
-    this.ensureTask({ callId, command, status: 'running' });
+  announceCommand(callId: string, command: string, tabLabel?: string): void {
+    this.ensureTask({
+      callId,
+      command,
+      status: 'running',
+      tabLabel: tabLabel || this.defaultTabLabel || undefined,
+    });
     const rec = this.records.get(callId)!;
+    if (!rec.stall && command) rec.stall = createStallTracker(command);
     this.beginLogCommand(rec);
+    this.armStallTimer(rec);
   }
 
   getRecord(terminalId: string): CommandRecord | undefined {
@@ -400,6 +536,7 @@ export class TaskTerminalService {
     server: string;
     toolName: string;
     rawInput?: unknown;
+    tabLabel?: string;
   }): void {
     const id = input.toolCallId.trim();
     if (!id) return;
@@ -415,22 +552,23 @@ export class TaskTerminalService {
         status: 'running',
         chunks: [],
         subscribers: new Set(),
+        tabLabel: input.tabLabel || this.defaultTabLabel || undefined,
+        logBody: [],
       };
       this.mcpRecords.set(id, rec);
     } else {
       if (input.server) rec.server = input.server;
       if (input.toolName) rec.toolName = input.toolName;
       if (input.rawInput != null) rec.rawInput = input.rawInput;
+      if (input.tabLabel) rec.tabLabel = input.tabLabel;
     }
     if (!rec.logStarted) {
       rec.logStarted = true;
-      const header = formatMcpHeader(rec.server, rec.toolName, rec.startedAt);
-      rec.chunks.push(header);
-      this.writeLog(header);
+      // Defer shared Log write until complete for atomic blocks.
       const args = formatMcpPayload(rec.rawInput);
       if (args) {
         rec.chunks.push(args);
-        this.writeLog(args);
+        rec.logBody.push(args);
         for (const sub of rec.subscribers) sub(args);
       }
     }
@@ -459,7 +597,7 @@ export class TaskTerminalService {
       const out = formatMcpPayload(input.rawOutput);
       if (out) {
         rec.chunks.push(out);
-        this.writeLog(out);
+        rec.logBody.push(out);
         for (const sub of rec.subscribers) sub(out);
       }
     }
@@ -467,7 +605,9 @@ export class TaskTerminalService {
     rec.status = input.ok ? 'exited' : 'exited';
     const footer = formatMcpFooter(input.ok, rec.startedAt, rec.endedAt);
     rec.chunks.push(footer);
-    this.writeLog(footer);
+    rec.logBody.push(footer);
+    const header = formatMcpHeader(rec.server, rec.toolName, rec.startedAt, rec.tabLabel);
+    this.writeLog(formatAtomicLogBlock([header, ...rec.logBody]));
     for (const sub of rec.subscribers) sub(footer);
   }
 

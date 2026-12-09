@@ -1,5 +1,6 @@
 import type { Auggie } from '@augmentcode/auggie-sdk';
 import { acpLog } from './acpLog';
+import { buildAuggieAcpArgs } from './auggieArgs';
 import { resolveAuggiePath } from './auggiePath';
 import { escalateKillProcessTree, killProcessTree } from './cli';
 import {
@@ -84,6 +85,18 @@ export interface AcpTransportOptions {
   forkFrom?: string;
   /** CLI-native --permission preset. */
   permissionPreset?: PermissionPreset;
+  /** `"off" | "auto"` → `--discover-workspaces` when auto. */
+  discoverWorkspaces?: 'off' | 'auto';
+  extraRules?: string[];
+  extraSkills?: string[];
+  pluginDirs?: string[];
+  /** Secondary workspace folders → `--add-workspace`. */
+  additionalWorkspaces?: string[];
+  /** Restrict built-in tools (e.g. read-only tab). */
+  tools?: string[];
+  /** Owning tab id for Log prefixes / multi-session. */
+  tabId?: string;
+  tabTitle?: string;
 }
 
 export interface AcpStepEvent {
@@ -696,10 +709,6 @@ export class AcpTransport {
     const generation = ++this.startGeneration;
     await this.closeClient();
 
-    const cliArgs: string[] = ['--no-cloud'];
-    if (options.enableToolSearch !== false) {
-      cliArgs.push('--enable-tool-search');
-    }
     // Native Auggie --permission flags only (no prompt-stuffed modes).
     const preset: PermissionPreset =
       options.permissionPreset === 'strict'
@@ -708,7 +717,6 @@ export class AcpTransport {
           ? 'autopilot'
           : 'assisted';
     const permissionArgs = permissionCliArgs(preset);
-    cliArgs.push(...permissionArgs);
     acpLog.info('acp --permission flags', {
       preset,
       flags: permissionArgs.filter((_, i, arr) => arr[i - 1] === '--permission' || _ === '--permission'),
@@ -721,18 +729,29 @@ export class AcpTransport {
     // For UUID resumes we prefer ACP session/resume (see bootstrap below) over CLI --session,
     // which paired with session/new was starting blank conversations.
     const resumeUuid = !forkFrom && sessionId && isSessionUuid(sessionId) ? sessionId : undefined;
-    if (forkFrom) {
-      cliArgs.push('--fork', forkFrom);
-      if (sessionId && sessionId !== forkFrom && isSessionFilePath(sessionId)) {
-        cliArgs.push('--session', sessionId);
-      }
-    } else if (sessionId && isSessionFilePath(sessionId) && sessionFileHasContent(sessionId)) {
-      cliArgs.push('--session', sessionId);
-    }
+    const sessionPathForCli =
+      forkFrom && sessionId && sessionId !== forkFrom && isSessionFilePath(sessionId)
+        ? sessionId
+        : !forkFrom && sessionId && isSessionFilePath(sessionId) && sessionFileHasContent(sessionId)
+          ? sessionId
+          : undefined;
 
-    if (options.thinking?.trim()) {
-      cliArgs.push('--thinking', options.thinking.trim());
-    }
+    const cliArgs = buildAuggieAcpArgs({
+      acp: false,
+      noCloud: true,
+      // Default false per v2.6.0 setting; callers pass explicit true when enabled.
+      enableToolSearch: options.enableToolSearch === true,
+      discoverWorkspaces: options.discoverWorkspaces === 'auto' ? 'auto' : 'off',
+      extraRules: options.extraRules,
+      extraSkills: options.extraSkills,
+      pluginDirs: options.pluginDirs,
+      additionalWorkspaces: options.additionalWorkspaces,
+      tools: options.tools,
+      permissionArgs,
+      forkFrom: forkFrom || undefined,
+      sessionPath: sessionPathForCli,
+      thinking: options.thinking?.trim() || undefined,
+    });
 
     const startupModel = concreteModel(options.model) ?? '';
 
@@ -1281,13 +1300,16 @@ export class AcpTransport {
           mcpSessionMatch: mcpIdentity
             ? (set) => matchesMcpSessionAllow(set, mcpIdentity)
             : undefined,
+          mcpToolName: mcpIdentity?.tool || toolName,
+          mcpServer: mcpIdentity?.server,
+          mcpRawInput: merged.rawInput,
         })
       : undefined;
 
     if (auto && allow) {
       // Still render a live step card (running) — Autopilot/Assisted file ops skip the Allow UI.
       if (command) {
-        this.terminals?.announceCommand(callId, command);
+        this.terminals?.announceCommand(callId, command, this.options?.tabTitle);
       }
       this.handlers?.onStep({
         callId,
@@ -1304,8 +1326,13 @@ export class AcpTransport {
     }
 
     if (command) {
-      this.terminals?.announceCommand(callId, command);
-      this.terminals?.ensureTask({ callId, command, status: 'pending_approval' });
+      this.terminals?.announceCommand(callId, command, this.options?.tabTitle);
+      this.terminals?.ensureTask({
+        callId,
+        command,
+        status: 'pending_approval',
+        tabLabel: this.options?.tabTitle,
+      });
     }
 
     const stepLabel = mcpIdentity ? formatMcpStepLabel(mcpIdentity) : display.headline;
@@ -1696,7 +1723,7 @@ export class AcpTransport {
 
         if (command || output) {
           if (command) {
-            this.terminals?.announceCommand(callId, command);
+            this.terminals?.announceCommand(callId, command, this.options?.tabTitle);
           }
           this.terminals?.ensureTask({
             callId,
@@ -1791,6 +1818,7 @@ export class AcpTransport {
               server: mcpIdentity.server || 'mcp',
               toolName: mcpIdentity.tool,
               rawInput: rawInput,
+              tabLabel: this.options?.tabTitle,
             });
           } else {
             this.terminals?.completeMcpActivity({

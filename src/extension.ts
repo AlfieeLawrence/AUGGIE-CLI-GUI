@@ -69,6 +69,23 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   context.subscriptions.push(
+    vscode.commands.registerCommand('auggieChat.newReadOnlyTask', async () => {
+      if (!provider) {
+        void vscode.window.showErrorMessage('Auggie is not active yet.');
+        return;
+      }
+      await provider.newReadOnlyTask();
+    }),
+    vscode.commands.registerCommand('auggieChat.restartAgent', async () => {
+      if (!provider) {
+        void vscode.window.showErrorMessage('Auggie is not active yet.');
+        return;
+      }
+      await provider.restartActiveAgentAndMcps();
+    }),
+  );
+
+  context.subscriptions.push(
     vscode.commands.registerCommand('auggie.sendSelectionToChat', async () => {
       if (!provider) {
         void vscode.window.showErrorMessage('Auggie is not active yet.');

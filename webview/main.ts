@@ -231,6 +231,13 @@ const state = {
   pendingApprovals: new PendingApprovalsStore(),
   /** Thread ids with unanswered approvals (amber tab dots). */
   pendingApprovalThreadIds: [] as string[],
+  /** Inactive-tab attention from host (streaming / approval / RO). */
+  tabAttention: {} as Record<
+    string,
+    { streaming: boolean; approval: boolean; readOnly: boolean }
+  >,
+  /** terminalId → stalled waiting for interactive stdin. */
+  stalledTerminalIds: {} as Record<string, boolean>,
   review: [] as ReviewFile[],
   /** Copilot-style Change Review dock collapse (persists across re-renders). */
   isChangesDockCollapsed: false,
@@ -364,6 +371,9 @@ freshPill.id = 'fresh-pill';
 freshPill.title = 'UI history is shown; the agent session started fresh';
 const actions = el('div', 'chrome-actions');
 const btnTerminal = iconBtn('Open in Terminal', ICONS.terminal, 'chrome-terminal');
+const btnRestart = iconBtn('Restart Agent & MCPs', ICONS.reload, 'chrome-restart');
+btnRestart.classList.add('flat-icon');
+btnRestart.addEventListener('click', () => post({ type: 'agent:restart' }));
 const btnHistory = iconBtn('Session History', ICONS.history, 'chrome-history');
 const btnSettings = iconBtn('Settings', ICONS.gear, 'chrome-settings');
 btnSettings.classList.add('icon-fill');
@@ -371,7 +381,7 @@ const settingsUpdateDot = el('span', 'update-dot');
 settingsUpdateDot.hidden = true;
 settingsUpdateDot.setAttribute('aria-hidden', 'true');
 btnSettings.appendChild(settingsUpdateDot);
-actions.append(btnTerminal, btnHistory, btnSettings);
+actions.append(btnTerminal, btnRestart, btnHistory, btnSettings);
 chromeEl.append(freshPill, actions);
 
 btnTerminal.title = 'Focus Auggie: Log';
@@ -1339,11 +1349,24 @@ function renderStepRow(row: StepRowView): HTMLElement {
       e.stopPropagation();
       if (isMcp && row.callIds[0]) {
         post({ type: 'openMcpLog', toolCallId: row.callIds[0] });
+      } else if (terminalId && state.stalledTerminalIds[terminalId]) {
+        post({ type: 'openStallTerminal', terminalId });
       } else if (terminalId) {
         post({ type: 'openCommandTerminal', terminalId });
       }
     });
     btn.appendChild(pillBtn);
+    if (terminalId && state.stalledTerminalIds[terminalId] && !isMcp) {
+      const stall = el('button', 'stall-open-link', 'Waiting for input · Open in Terminal') as HTMLButtonElement;
+      stall.type = 'button';
+      stall.title = 'Kill hung process and open an interactive terminal';
+      stall.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        post({ type: 'openStallTerminal', terminalId });
+      });
+      btn.appendChild(stall);
+    }
     if (isMcp) {
       btn.appendChild(el('span', 'activity-badge', row.status === 'running' ? '…' : 'ok'));
     }
@@ -2385,10 +2408,25 @@ function renderTabs(): void {
     });
     tab.appendChild(label);
 
-    if (state.pendingApprovalThreadIds.includes(threadId)) {
+    const attention = state.tabAttention[threadId];
+    const isRo = Boolean(thread?.isReadOnly || attention?.readOnly);
+    if (isRo) {
+      const ro = el('span', 'tab-ro-badge', 'RO');
+      ro.title = 'Read-only tab';
+      tab.appendChild(ro);
+    }
+
+    const needsApproval =
+      state.pendingApprovalThreadIds.includes(threadId) ||
+      Boolean(!isActive && attention?.approval);
+    if (needsApproval) {
       const dot = el('span', 'tab-approval-dot');
       dot.title = 'Approval required';
       dot.setAttribute('aria-label', 'Approval required');
+      tab.appendChild(dot);
+    } else if (!isActive && attention?.streaming) {
+      const dot = el('span', 'tab-attention-dot');
+      dot.title = 'Streaming in background';
       tab.appendChild(dot);
     }
 
@@ -2421,6 +2459,11 @@ function renderTabs(): void {
     autosize();
     post({ type: 'session:action', op: 'new' });
   });
+  addTab.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    post({ type: 'thread:newReadOnly' });
+  });
+  addTab.title = 'New chat (right-click: read-only)';
 
   tabBar.append(tabsRow, addTab);
   renderBusyElsewhereBanner();
@@ -3741,8 +3784,17 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         const terminalId = msg.terminalId ?? prev?.terminalId;
         if (terminalId) updated.terminalId = terminalId;
         if (msg.subagent) updated.subagent = msg.subagent;
+        if (typeof msg.stalledOnInput === 'boolean' && terminalId) {
+          if (msg.stalledOnInput) state.stalledTerminalIds[terminalId] = true;
+          else delete state.stalledTerminalIds[terminalId];
+        }
       }
       renderLiveSteps();
+      break;
+    }
+    case 'tabs:attention': {
+      state.tabAttention = msg.attention || {};
+      renderTabs();
       break;
     }
     case 'subagent:update': {

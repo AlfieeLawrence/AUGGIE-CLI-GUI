@@ -1,11 +1,117 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { isReadOnlySql } from './sqlReadOnly';
 
 export type InteractivePlusToolKind = 'file' | 'shell' | 'mcp' | 'other';
 
 export interface PermissionDecision {
   decision: 'allow' | 'ask';
   reason: string;
+}
+
+/** Local schema/metadata tools that are always read-only when `_local`. */
+const LOCAL_READONLY_TOOL_RE =
+  /^(?:search_objects_local|list_\w+_local|describe_\w+_local|get_\w+_local|show_\w+_local)$/i;
+
+const LOCAL_SQL_TOOLS = /^(?:execute_sql_local|run_sql_local|query_local)$/i;
+
+/** Non-local / remote environments that must always ask. */
+const REMOTE_SOURCE_RE =
+  /(?:^|_)(?:dev|prod|staging|remote|cloud)(?:_|$)|playwright|browser_|http|sse/i;
+
+export function isLocalMcpTool(toolName: string, server?: string): boolean {
+  const tool = (toolName || '').trim();
+  const srv = (server || '').trim();
+  if (/_local$/i.test(tool)) return true;
+  if (/_local$/i.test(srv) || /^local$/i.test(srv)) return true;
+  return false;
+}
+
+export function isRemoteOrUntrustedMcp(toolName: string, server?: string): boolean {
+  const blob = `${server || ''} ${toolName || ''}`.trim();
+  if (!blob) return true;
+  if (REMOTE_SOURCE_RE.test(blob)) return true;
+  if (/playwright/i.test(blob)) return true;
+  return false;
+}
+
+function extractSqlFromRawInput(rawInput: unknown): string | undefined {
+  if (rawInput == null) return undefined;
+  if (typeof rawInput === 'string') {
+    const t = rawInput.trim();
+    return t || undefined;
+  }
+  if (typeof rawInput === 'object') {
+    const obj = rawInput as Record<string, unknown>;
+    for (const key of ['sql', 'query', 'statement', 'text']) {
+      const v = obj[key];
+      if (typeof v === 'string' && v.trim()) return v;
+    }
+    const nested = obj.input ?? obj.arguments ?? obj.args;
+    if (nested && nested !== rawInput) return extractSqlFromRawInput(nested);
+  }
+  return undefined;
+}
+
+/**
+ * Interactive+ MCP auto-allow: local read-only schema tools + local SELECT/EXPLAIN/SHOW only.
+ * Never trusts remote `readOnlyHint`.
+ */
+export function evaluateInteractivePlusMcp(input: {
+  toolName?: string;
+  server?: string;
+  rawInput?: unknown;
+  readOnlyHint?: boolean;
+}): PermissionDecision {
+  const toolName = (input.toolName || '').trim();
+  const server = (input.server || '').trim();
+
+  if (!toolName && !server) {
+    return { decision: 'ask', reason: 'Unknown MCP tool requires approval' };
+  }
+  if (isRemoteOrUntrustedMcp(toolName, server)) {
+    return {
+      decision: 'ask',
+      reason: 'Non-local or remote MCP requires approval',
+    };
+  }
+  if (!isLocalMcpTool(toolName, server)) {
+    return {
+      decision: 'ask',
+      reason: 'Non-local MCP source requires approval',
+    };
+  }
+
+  if (LOCAL_READONLY_TOOL_RE.test(toolName)) {
+    return {
+      decision: 'allow',
+      reason: 'Local read-only schema/metadata MCP tool',
+    };
+  }
+
+  if (LOCAL_SQL_TOOLS.test(toolName)) {
+    const sql = extractSqlFromRawInput(input.rawInput);
+    if (!sql) {
+      return { decision: 'ask', reason: 'Local SQL tool missing query text' };
+    }
+    if (isReadOnlySql(sql)) {
+      return {
+        decision: 'allow',
+        reason: 'Local single-statement read-only SQL',
+      };
+    }
+    return {
+      decision: 'ask',
+      reason: 'Local SQL is multi-statement, write, or unrecognized',
+    };
+  }
+
+  // Do not treat readOnlyHint as blanket approve — unknown local tools still ask.
+  void input.readOnlyHint;
+  return {
+    decision: 'ask',
+    reason: 'Unrecognized local MCP tool requires approval',
+  };
 }
 
 const GATED_GIT_PATTERNS: RegExp[] = [
@@ -51,9 +157,19 @@ export function evaluateInteractivePlusPermission(input: {
   targetPaths?: string[];
   command?: string;
   cwd?: string;
+  /** MCP identity for Interactive+ local read split. */
+  mcpToolName?: string;
+  mcpServer?: string;
+  mcpRawInput?: unknown;
+  mcpReadOnlyHint?: boolean;
 }): PermissionDecision {
   if (input.toolKind === 'mcp') {
-    return { decision: 'ask', reason: 'MCP tool calls require approval in Interactive+' };
+    return evaluateInteractivePlusMcp({
+      toolName: input.mcpToolName,
+      server: input.mcpServer,
+      rawInput: input.mcpRawInput,
+      readOnlyHint: input.mcpReadOnlyHint,
+    });
   }
 
   if (input.toolKind === 'file') {

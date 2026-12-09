@@ -223,6 +223,11 @@ export function shouldAutoAllowPermission(input: {
   explicitlyAllowedPaths?: ReadonlySet<string>;
   /** Shell command text when kind is bash/terminal. */
   command?: string;
+  /** MCP identity for Interactive+ local read/write split. */
+  mcpToolName?: string;
+  mcpServer?: string;
+  mcpRawInput?: unknown;
+  mcpReadOnlyHint?: boolean;
 }): 'allow_once' | undefined {
   const toolKey = input.toolName.trim();
   if (toolKey && input.sessionAllowed.has(toolKey)) {
@@ -272,6 +277,10 @@ export function shouldAutoAllowPermission(input: {
       targetPaths: input.filePath ? [input.filePath] : undefined,
       command: input.command,
       cwd: input.workspaceRoot,
+      mcpToolName: input.mcpToolName,
+      mcpServer: input.mcpServer,
+      mcpRawInput: input.mcpRawInput,
+      mcpReadOnlyHint: input.mcpReadOnlyHint,
     });
     return decision.decision === 'allow' ? 'allow_once' : undefined;
   }

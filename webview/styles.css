@@ -484,6 +484,40 @@ button, select, textarea, input {
   background: #d19a66;
   box-shadow: 0 0 0 1px color-mix(in srgb, #d19a66 35%, transparent);
 }
+.tab-attention-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-secondary);
+  opacity: 0.85;
+}
+.tab-ro-badge {
+  flex-shrink: 0;
+  font-size: 9px;
+  line-height: 1;
+  letter-spacing: 0.04em;
+  padding: 2px 3px;
+  border-radius: 3px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid var(--vscode-widget-border, rgba(255, 255, 255, 0.12));
+  opacity: 0.9;
+}
+.stall-open-link {
+  margin-left: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.stall-open-link:hover {
+  color: var(--text-primary);
+}
 .tab-spinner {
   width: 10px;
   height: 10px;

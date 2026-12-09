@@ -44,6 +44,15 @@ test('formatCommandHeader includes timestamp and command', () => {
   assert.match(header, /\r\n/);
 });
 
+test('formatCommandHeader prefixes tab title for concurrent Log isolation', () => {
+  const header = formatCommandHeader(
+    'ls',
+    Date.UTC(2026, 0, 1, 17, 43, 27),
+    'Tab Title',
+  );
+  assert.match(header, /\[Tab Title\] \$ ls/);
+});
+
 test('formatExitFooter marks success and failure', () => {
   const ok = formatExitFooter(0, 1000, 1340);
   assert.match(ok, /✓ exit 0 · 0\.34s/);

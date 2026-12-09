@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Fast, credit-efficient Cursor/Copilot-style GUI wrapper for the Auggie CLI 1.x. The extension owns UI + warm ACP transport; Auggie owns sessions, history, indexing, rules, and MCP.",
-  "version": "2.5.6",
+  "version": "2.6.0",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -49,6 +49,16 @@
         "command": "auggieChat.newTask",
         "title": "Auggie Chat: New Chat",
         "icon": "$(add)"
+      },
+      {
+        "command": "auggieChat.newReadOnlyTask",
+        "title": "Auggie Chat: New Read-Only Task",
+        "icon": "$(lock)"
+      },
+      {
+        "command": "auggieChat.restartAgent",
+        "title": "Auggie Chat: Restart Agent & MCPs",
+        "icon": "$(debug-restart)"
       },
       {
         "command": "auggieChat.reloadSession",
@@ -271,8 +281,42 @@
         },
         "auggieChat.enableToolSearch": {
           "type": "boolean",
-          "default": true,
-          "description": "Pass --enable-tool-search so MCP tools are discovered on demand (saves context/credits). Keep on unless debugging tool schemas."
+          "default": false,
+          "description": "Pass --enable-tool-search so MCP tools are discovered on demand (saves context/credits). Off by default; enable if you have many MCP tools."
+        },
+        "auggieChat.idleHibernateMinutes": {
+          "type": "number",
+          "default": 15,
+          "minimum": 0,
+          "description": "Shut down the per-tab auggie --acp process for inactive tabs after this many idle minutes (0 disables). The tab resumes transparently on the next message."
+        },
+        "auggieChat.discoverWorkspaces": {
+          "type": "string",
+          "default": "off",
+          "enum": ["off", "auto"],
+          "enumDescriptions": [
+            "Only the open VS Code workspace folders are passed to Auggie",
+            "Pass --discover-workspaces so Auggie can discover nearby workspaces"
+          ],
+          "description": "Controls Auggie --discover-workspaces for each tab's ACP process."
+        },
+        "auggieChat.extraRules": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Additional rule files passed to each tab's Auggie process (--rule)."
+        },
+        "auggieChat.extraSkills": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Additional skill paths passed to each tab's Auggie process (--skill)."
+        },
+        "auggieChat.pluginDirs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Plugin directories passed to each tab's Auggie process (--plugin-dir)."
         },
         "auggieChat.chatFontSize": {
           "type": "number",
