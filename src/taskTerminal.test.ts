@@ -2,10 +2,40 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { formatCommandHeader, formatExitFooter } from './commandLogFormat';
 import { normalizePtyText } from './ptyText';
+import {
+  expectedCreatesForAcpEvents,
+  isAllowedCreateTerminalReason,
+} from './terminalCreateInvariant';
 
 test('normalizePtyText converts LF to CRLF for xterm', () => {
   assert.equal(normalizePtyText('a\nb\n'), 'a\r\nb\r\n');
   assert.equal(normalizePtyText('a\r\nb'), 'a\r\nb');
+});
+
+test('multiple ACP terminal/create events create at most one Auggie: Log tab', () => {
+  const tenCreates = Array.from({ length: 10 }, () => 'terminal/create' as const);
+  const result = expectedCreatesForAcpEvents([
+    ...tenCreates,
+    'tool_call',
+    'tool_call_update',
+    'tool_call_update',
+  ]);
+  assert.equal(result.sharedLogCreates, 1);
+  assert.equal(result.replayCreates, 0);
+
+  const withClicks = expectedCreatesForAcpEvents([
+    'terminal/create',
+    'terminal/create',
+    'openCommandTerminal',
+    'openMcpLog',
+  ]);
+  assert.equal(withClicks.sharedLogCreates, 1);
+  assert.equal(withClicks.replayCreates, 2);
+
+  assert.equal(isAllowedCreateTerminalReason('shared-log'), true);
+  assert.equal(isAllowedCreateTerminalReason('command-replay-click'), true);
+  assert.equal(isAllowedCreateTerminalReason('mcp-replay-click'), true);
+  assert.equal(isAllowedCreateTerminalReason('acp-eager'), false);
 });
 
 test('formatCommandHeader includes timestamp and command', () => {

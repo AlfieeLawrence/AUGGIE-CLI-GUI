@@ -205,6 +205,7 @@ export class TaskTerminalService {
       },
     };
 
+    // Allowed createTerminal reason: command-replay-click (explicit pill only).
     const terminal = vscode.window.createTerminal({ name, pty });
     this.openById.set(terminalId, {
       terminal,
@@ -246,6 +247,7 @@ export class TaskTerminalService {
       },
     };
 
+    // Allowed createTerminal reason: shared-log (lazy; at most one).
     this.logTerminal = vscode.window.createTerminal({ name: 'Auggie: Log', pty });
     // Do not steal focus — user opens Log from the terminal panel if desired.
   }
@@ -514,6 +516,7 @@ export class TaskTerminalService {
         // read-only replay
       },
     };
+    // Allowed createTerminal reason: mcp-replay-click (explicit MCP pill only).
     const terminal = vscode.window.createTerminal({ name, pty });
     this.openById.set(key, { terminal, writeEmitter, closeEmitter, unsubscribe: unsub });
     terminal.show(false);

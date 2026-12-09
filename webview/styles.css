@@ -2587,23 +2587,12 @@ button, select, textarea, input {
 }
 .attachment-chip-remove:hover { opacity: 1; }
 
-.btn-stop {
-  padding: 3px 8px;
-  border-radius: 4px;
-  border: 1px solid var(--vscode-inputValidation-errorBorder, #f85149);
-  background: var(--vscode-inputValidation-errorBackground, rgba(248, 81, 73, 0.15));
-  color: var(--vscode-foreground);
-  font-size: 11.5px;
-  cursor: pointer;
-}
-.btn-stop.hidden { display: none; }
-.btn-stop:hover { filter: brightness(1.1); }
 .send-btn.queue-mode {
-  min-width: 52px;
-  padding: 0 10px;
-  font-size: 11.5px;
-  font-weight: 600;
+  /* Same geometry as send — queue mode only changes title, not chrome. */
+  opacity: 0.95;
 }
+.stop-btn.hidden { display: none !important; }
+.stop-btn:hover { color: var(--text-primary); }
 
 /* v2.5.5 monochrome queue / activity / context cues */
 .pill-btn-subtle {
@@ -2639,7 +2628,7 @@ button, select, textarea, input {
   padding: 0 4px;
 }
 .queue-attach-chip:hover { background: var(--vscode-toolbar-hoverBackground); color: var(--vscode-foreground); }
-.icon-btn-muted, .icon-btn-stop, .icon-btn-submit {
+.icon-btn-muted {
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -2648,35 +2637,15 @@ button, select, textarea, input {
   height: 24px;
   padding: 0;
   border-radius: 4px;
-  border: 1px solid transparent;
+  border: none;
   background: transparent;
   color: var(--vscode-descriptionForeground);
   cursor: pointer;
 }
-.icon-btn-muted:hover, .icon-btn-submit:hover {
+.icon-btn-muted:hover {
   background: var(--vscode-toolbar-hoverBackground);
   color: var(--vscode-foreground);
 }
-.icon-btn-stop {
-  border-color: var(--vscode-widget-border, rgba(255, 255, 255, 0.14));
-  color: var(--vscode-foreground);
-}
-.icon-btn-stop.hidden { display: none; }
-.icon-btn-stop:hover {
-  border-color: var(--vscode-inputValidation-errorBorder);
-  background: rgba(244, 67, 54, 0.14);
-  color: var(--vscode-errorForeground);
-}
-.queue-mode-dot {
-  position: absolute;
-  top: 3px;
-  right: 3px;
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: var(--vscode-focusBorder);
-}
-.queue-mode-dot[hidden] { display: none; }
 .activity-badge {
   margin-left: auto;
   flex-shrink: 0;

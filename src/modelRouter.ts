@@ -595,8 +595,9 @@ export function laneRoutingPrefs(
   > = {
     'docs-prose': {
       'auto:efficient': {
-        tiers: [1, 2],
-        prefer: [/grok-4-7/i, /gpt-6-luna/i, /claude-haiku-5-5/i, /haiku/i, /luna/i],
+        // Dirt-cheap default only — never Grok on Efficient.
+        tiers: [1],
+        prefer: [/gpt-6-luna/i, /claude-haiku-5-5/i, /haiku/i, /luna/i],
         complexity: 'simple',
         effort: 'low',
       },
@@ -635,9 +636,10 @@ export function laneRoutingPrefs(
     },
     'routine-code': {
       'auto:efficient': {
-        tiers: [1, 2],
-        prefer: [/gpt-6-luna/i, /claude-haiku-5-5/i, /gpt-6-1-sol/i, /haiku/i, /luna/i],
-        complexity: 'standard',
+        // Default cheap Luna/Haiku; Sol only if tier-1 missing or escalated below.
+        tiers: [1],
+        prefer: [/gpt-6-luna/i, /claude-haiku-5-5/i, /haiku/i, /luna/i],
+        complexity: 'simple',
         effort: 'low',
       },
       'auto:regular': {
@@ -656,8 +658,9 @@ export function laneRoutingPrefs(
     },
     'deep-debug-architecture': {
       'auto:efficient': {
+        // Only heavy multi-file / debug escalates Efficient above dirt-cheap default.
         tiers: [1, 2],
-        prefer: [/claude-haiku-5-5/i, /gpt-6-1-sol/i, /haiku/i],
+        prefer: [/claude-haiku-5-5/i, /gpt-6-luna/i, /gpt-6-1-sol/i, /haiku/i, /luna/i],
         complexity: 'standard',
         effort: 'medium',
       },
@@ -1021,6 +1024,10 @@ function isStickyEligible(input: {
   ) {
     return false;
   }
+  // Never sticky-reuse Grok under Auto Efficient (Grok is excluded from that profile).
+  if (input.profile === 'auto:efficient' && /grok-4-7/i.test(input.previous.shortId)) {
+    return false;
+  }
   // Warm prompt-cache hysteresis: >50k context prefers staying put on trivial follow-ups.
   const usedTokens = input.telemetry?.totalTokens ?? 0;
   if (usedTokens > 50_000 && input.complexity !== 'complex' && input.complexity !== 'heavy') {
@@ -1198,6 +1205,11 @@ export function routeTurn(input: RouteTurnInput): RouteTurnResult {
 
   let eligible = filterCatalogForAuto(input.catalog, exclusions);
   const fallback = (input.fallbackModelId || '').trim();
+
+  // Auto Efficient never routes to Grok 4.7 (keep it for Regular/Max prose lanes only).
+  if (profile === 'auto:efficient') {
+    eligible = eligible.filter((m) => !/grok-4-7/i.test(m.shortId));
+  }
 
   // Vision-only filter when images are attached.
   if (hasImages) {

@@ -1,12 +1,46 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  canEnqueueWhileStreaming,
   clearQueue,
+  enqueueWhileStreaming,
   pauseQueueOnStop,
   removeQueueItem,
   shiftQueueItem,
   shouldShowQueueTray,
 } from './queueState';
+
+test('can enqueue 2+ messages back-to-back while streaming', () => {
+  assert.equal(
+    canEnqueueWhileStreaming({ isStreaming: true, hasComposerPayload: true }),
+    true,
+  );
+  assert.equal(
+    canEnqueueWhileStreaming({ isStreaming: true, hasComposerPayload: false }),
+    false,
+  );
+  assert.equal(
+    canEnqueueWhileStreaming({
+      isStreaming: true,
+      hasComposerPayload: true,
+      busyElsewhere: true,
+    }),
+    false,
+  );
+
+  let q = { items: [] as Array<{ id: string; text: string }>, paused: false };
+  q = enqueueWhileStreaming(q, { id: 'q1', text: 'first' });
+  q = enqueueWhileStreaming(q, { id: 'q2', text: 'second' });
+  assert.equal(q.items.length, 2);
+  assert.equal(shouldShowQueueTray(q), true);
+  assert.equal(q.paused, false);
+
+  // Empty queue after stop still auto-hides cleanly.
+  const stoppedEmpty = pauseQueueOnStop({ items: [], paused: false });
+  assert.equal(stoppedEmpty.paused, false);
+  assert.equal(shouldShowQueueTray(stoppedEmpty), false);
+  assert.equal(shouldShowQueueTray(clearQueue()), false);
+});
 
 test('Stop pauses only when queue has items; empty queue never shows tray', () => {
   const empty = pauseQueueOnStop({ items: [], paused: false });

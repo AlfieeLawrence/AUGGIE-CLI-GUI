@@ -45,6 +45,7 @@
     "src/permissionPolicy.test.ts",
     "src/queueState.ts",
     "src/queueState.test.ts",
+    "src/terminalCreateInvariant.ts",
     "src/tomlSources.ts",
     "src/tomlSources.test.ts",
     "src/defaults.ts",

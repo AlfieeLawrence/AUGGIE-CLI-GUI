@@ -1248,10 +1248,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           await this.handleFilesPick();
           break;
         case 'terminal:focus':
-          if (msg.callId) {
-            this.terminals.openCommandTerminal(msg.callId);
+          // Never auto-spawn per-command tabs. With a callId, open that replay
+          // only for an explicit focus request; otherwise focus the shared Log.
+          if (msg.callId?.trim()) {
+            this.terminals.openCommandTerminal(msg.callId.trim());
           } else {
-            focusAuggieTerminal();
+            this.terminals.showLogTerminal(false);
           }
           break;
         case 'openCommandTerminal':
@@ -4588,12 +4590,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 /** Cryptographic-quality nonce for each webview HTML render. */
 function getNonce(): string {
   return crypto.randomBytes(16).toString('base64url');
-}
-
-async function focusAuggieTerminal(): Promise<void> {
-  const existing = vscode.window.terminals.find((t) => t.name === 'Auggie');
-  const terminal = existing ?? vscode.window.createTerminal({ name: 'Auggie' });
-  terminal.show(true);
 }
 
 function isLikelyNativeSession(value: string | undefined): boolean {

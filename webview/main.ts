@@ -16,7 +16,9 @@ import type {
 } from '../src/types';
 import { AUTO_EFFORT_TOOLTIP, resolveComposerEffortControl } from '../src/composerEffort';
 import {
+  canEnqueueWhileStreaming,
   clearQueue,
+  enqueueWhileStreaming,
   pauseQueueOnStop,
   removeQueueItem,
   shouldShowQueueTray,
@@ -731,11 +733,9 @@ slashBtn.addEventListener('click', () => {
 });
 
 const spacer = el('span', 'spacer');
-const stopBtn = el('button', 'icon-btn-stop hidden') as HTMLButtonElement;
-stopBtn.type = 'button';
-stopBtn.id = 'stopTurnBtn';
-stopBtn.title = 'Stop current run (Esc)';
-stopBtn.innerHTML = '<span class="codicon">■</span>';
+const stopBtn = iconBtn('Stop current run (Esc)', ICONS.stop, 'stopTurnBtn');
+stopBtn.classList.add('flat-icon', 'stop-btn');
+stopBtn.classList.add('hidden');
 stopBtn.addEventListener('click', () => {
   if (!isViewingRunningTab()) return;
   const paused = pauseQueueOnStop({
@@ -747,13 +747,9 @@ stopBtn.addEventListener('click', () => {
   renderQueueTray();
   post({ type: 'turn:stop' });
 });
-const sendBtn = el('button', 'icon-btn-submit send-btn flat-icon') as HTMLButtonElement;
-sendBtn.type = 'button';
-sendBtn.id = 'submitPromptBtn';
-sendBtn.title = 'Send (Enter)';
-sendBtn.innerHTML = `${ICONS.send}<span class="queue-mode-dot" id="queueModeDot" hidden></span>`;
+const sendBtn = iconBtn('Send (Enter)', ICONS.send, 'submitPromptBtn');
+sendBtn.classList.add('flat-icon', 'send-btn');
 sendBtn.addEventListener('click', onSubmitPrompt);
-const queueModeDot = () => sendBtn.querySelector('#queueModeDot') as HTMLSpanElement | null;
 
 const leftTools = el('div', 'composer-left');
 leftTools.append(modelEffort);
@@ -856,7 +852,8 @@ function renderBusyElsewhereBanner(): void {
   busyBanner.classList.toggle('hidden', !isBusyElsewhere());
   const viewingBusy = isViewingRunningTab();
   // Composer stays unlocked on the running tab so users can queue follow-ups.
-  sendBtn.disabled = isBusyElsewhere() || state.isSubmitting;
+  // Never hold send disabled for the whole turn — isSubmitting is a brief double-fire guard only.
+  sendBtn.disabled = isBusyElsewhere();
   stopBtn.classList.toggle('hidden', !viewingBusy);
   sendBtn.classList.toggle('stop', false);
   sendBtn.classList.toggle('queue-mode', viewingBusy);
@@ -865,9 +862,7 @@ function renderBusyElsewhereBanner(): void {
     : viewingBusy
       ? 'Queue message'
       : 'Send (Enter)';
-  sendBtn.innerHTML = `${ICONS.send}<span class="queue-mode-dot" id="queueModeDot" hidden></span>`;
-  const dot = queueModeDot();
-  if (dot) dot.hidden = !viewingBusy;
+  sendBtn.innerHTML = ICONS.send;
   textarea.disabled = isBusyElsewhere();
   attachBtn.disabled = isBusyElsewhere();
   renderQueueTray();
@@ -889,9 +884,26 @@ function clearComposerAttachments(): void {
   renderAttachStrip();
 }
 
+/** Accidental double-fire guard — same fingerprint within a short window only. */
+let lastSubmitFingerprint = '';
+let lastSubmitAtMs = 0;
+
+function submitFingerprint(text: string, attachedFiles: string[]): string {
+  return `${text}\0${attachedFiles.join('\0')}`;
+}
+
+function isDuplicateSubmit(text: string, attachedFiles: string[]): boolean {
+  const fp = submitFingerprint(text, attachedFiles);
+  const now = Date.now();
+  if (fp === lastSubmitFingerprint && now - lastSubmitAtMs < 400) {
+    return true;
+  }
+  lastSubmitFingerprint = fp;
+  lastSubmitAtMs = now;
+  return false;
+}
+
 function dispatchTurnSend(text: string, attachedFiles: string[]): void {
-  if (state.isSubmitting) return;
-  state.isSubmitting = true;
   hideEmptyState();
   appendUserMessage(text);
   autosize();
@@ -908,6 +920,8 @@ function dispatchTurnSend(text: string, attachedFiles: string[]): void {
   state.streamRouteReason = undefined;
   state.streamRouteProfile = isAutoProfileId(selectedModel) ? autoLabel(selectedModel) : undefined;
   const submitId = `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  // Brief flag for legacy idle handlers — never held across the turn.
+  state.isSubmitting = true;
   post({
     type: 'turn:send',
     text,
@@ -916,28 +930,42 @@ function dispatchTurnSend(text: string, attachedFiles: string[]): void {
     manualModel: selectedModel || undefined,
     ...(isAutoProfileId(selectedModel) ? {} : { thinkingEffort: state.thinkingEffort }),
   });
+  state.isSubmitting = false;
   renderBusyElsewhereBanner();
 }
 
 function onSubmitPrompt(): void {
-  if (isBusyElsewhere() || state.isSubmitting) return;
+  if (isBusyElsewhere()) return;
   const text = textarea.value.trim();
   if (!text && !state.attachments.length && !state.attachedPills.length) return;
 
   // Clear composer synchronously before any postMessage to avoid double-submit races.
   const attachedSnapshot = state.attachments.map((a) => ({ ...a }));
   const attachedFiles = collectAttachedPaths(text);
+  if (isDuplicateSubmit(text, attachedFiles)) return;
   textarea.value = '';
   clearComposerAttachments();
   autosize();
 
-  if (state.running && isViewingRunningTab()) {
+  if (
+    state.running &&
+    isViewingRunningTab() &&
+    canEnqueueWhileStreaming({
+      isStreaming: true,
+      hasComposerPayload: true,
+    })
+  ) {
     const item = {
       id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       text,
       attachments: attachedSnapshot,
     };
-    state.pendingQueue.push(item);
+    const next = enqueueWhileStreaming(
+      { items: state.pendingQueue, paused: state.queuePaused },
+      item,
+    );
+    state.pendingQueue = next.items;
+    state.queuePaused = next.paused;
     renderQueueTray();
     return;
   }
@@ -1873,9 +1901,6 @@ function renderApprovalCard(approval: PendingApproval): HTMLElement {
         ...(approval.mcpSessionKey ? { mcpSessionKey: approval.mcpSessionKey } : {}),
         ...(approval.mcpRuleName ? { mcpRuleName: approval.mcpRuleName } : {}),
       });
-      if (approval.command) {
-        post({ type: 'terminal:focus', callId: approval.callId });
-      }
     });
     actions.appendChild(btn);
   }
@@ -2162,9 +2187,7 @@ function renderToolCard(step: StepState): HTMLElement {
   summary.addEventListener('click', () => {
     step.open = !step.open;
     card.classList.toggle('open', !!step.open);
-    if (step.command) {
-      post({ type: 'terminal:focus', callId: step.callId });
-    }
+    // Do not spawn replay terminals on expand — only command/MCP pills open terminals.
   });
   const previewBits = [
     step.toolName ? `tool: ${step.toolName}` : '',

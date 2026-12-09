@@ -3,6 +3,27 @@ export interface QueueState<T> {
   paused: boolean;
 }
 
+/**
+ * Composer may enqueue while a turn is streaming. Duplicate-submit guards must
+ * never hold a lock across the turn — only dedupe accidental double-fires.
+ */
+export function canEnqueueWhileStreaming(input: {
+  isStreaming: boolean;
+  hasComposerPayload: boolean;
+  busyElsewhere?: boolean;
+}): boolean {
+  if (input.busyElsewhere) return false;
+  return input.isStreaming && input.hasComposerPayload;
+}
+
+/** Append a queued item; tray becomes visible. Does not pause the queue. */
+export function enqueueWhileStreaming<T>(state: QueueState<T>, item: T): QueueState<T> {
+  return {
+    items: [...state.items, item],
+    paused: state.paused,
+  };
+}
+
 /** Stop pauses the queue only when there are still pending items. */
 export function pauseQueueOnStop<T>(state: QueueState<T>): QueueState<T> {
   return {

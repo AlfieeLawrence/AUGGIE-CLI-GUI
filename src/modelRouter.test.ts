@@ -529,8 +529,9 @@ test('all vendors excluded never selects butler_a / Prism and blocks send', () =
 
 test('re-enabling a single vendor unblocks Auto and stays in that pool', () => {
   const catalog = classified();
+  // Grok is Regular/Max-only — Efficient filters grok-4-7 out completely.
   const onlyXai = routeTurn({
-    profile: 'auto:efficient',
+    profile: 'auto:regular',
     promptText: 'Implement a medium coding change with unit tests',
     attachedFileCount: 1,
     hasImages: false,
@@ -542,6 +543,17 @@ test('re-enabling a single vendor unblocks Auto and stays in that pool', () => {
   assert.ok(onlyXai.resolvedModelId);
   assert.equal(classifyOneModel(onlyXai.resolvedModelId).vendor, 'xai');
   assert.ok(!/butler_|prism/i.test(onlyXai.resolvedModelId));
+
+  const efficientRejectsGrokOnly = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'Implement a medium coding change with unit tests',
+    attachedFileCount: 1,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    exclusions: { excludedVendors: ['anthropic', 'openai', 'google', 'prism'] },
+  });
+  assert.equal(efficientRejectsGrokOnly.blocked, true);
 
   const onlyLuna = routeTurn({
     profile: 'auto:efficient',
@@ -593,7 +605,8 @@ test('fast-lane intent routing across Auto Efficient / Regular / Max', () => {
   });
   assert.equal(docsEff.intentLane, 'docs-prose');
   assert.match(docsEff.reason, /Fast lane \(docs-prose\)/);
-  assert.ok(/haiku|luna|grok/i.test(docsEff.resolvedModelId));
+  assert.ok(/haiku|luna/i.test(docsEff.resolvedModelId));
+  assert.ok(!/grok/i.test(docsEff.resolvedModelId), docsEff.resolvedModelId);
 
   const docsReg = routeTurn({
     profile: 'auto:regular',
@@ -809,7 +822,8 @@ test('Haiku 100k cliff and ratio-based context-window guard', () => {
     telemetry: { totalTokens: 96_000 },
   });
   assert.ok(!/haiku/i.test(cliff.resolvedModelId), cliff.resolvedModelId);
-  assert.ok(/flash|sol/i.test(cliff.resolvedModelId), cliff.resolvedModelId);
+  // Efficient stays on cheap Luna when Haiku is cliff-filtered; Flash/Sol only if Luna missing.
+  assert.ok(/luna|flash|sol/i.test(cliff.resolvedModelId), cliff.resolvedModelId);
 
   const overflow = routeTurn({
     profile: 'auto:regular',
@@ -921,4 +935,39 @@ test('safe Auto failover gate requires zero assistant text and zero mutations', 
     }),
     false,
   );
+});
+
+test('Auto Efficient routes short follow-ups to cheap Luna/Haiku, never Grok 4.7', () => {
+  const catalog = classified();
+  for (const prompt of ['again', 'and again', 'ok check that', 'thanks', 'yes']) {
+    const routed = routeTurn({
+      profile: 'auto:efficient',
+      promptText: prompt,
+      attachedFileCount: 0,
+      hasImages: false,
+      turnIndex: 1,
+      catalog,
+      stickinessEnabled: false,
+      previousRoutedModelId: 'augment/grok-4-7',
+      previousRoutedProfile: 'auto:efficient',
+    });
+    assert.ok(
+      /luna|haiku/i.test(routed.resolvedModelId),
+      `${prompt} → ${routed.resolvedModelId}`,
+    );
+    assert.ok(!/grok/i.test(routed.resolvedModelId), `${prompt} must not use Grok`);
+    assert.equal(routed.tier, 1, `${prompt} tier=${routed.tier}`);
+  }
+
+  const routine = routeTurn({
+    profile: 'auto:efficient',
+    promptText: 'rename this variable to camelCase',
+    attachedFileCount: 0,
+    hasImages: false,
+    turnIndex: 0,
+    catalog,
+    stickinessEnabled: false,
+  });
+  assert.ok(/luna|haiku/i.test(routine.resolvedModelId), routine.resolvedModelId);
+  assert.ok(!/grok/i.test(routine.resolvedModelId));
 });
