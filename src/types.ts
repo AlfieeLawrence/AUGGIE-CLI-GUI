@@ -315,6 +315,37 @@ export type WebviewToHostMessage =
       callId?: string;
     }
   | {
+      /** Open a dedicated replay Pseudoterminal for an ACP/tool command. */
+      type: 'openCommandTerminal';
+      terminalId: string;
+    }
+  | {
+      /** Clipboard image paste → host stages under os.tmpdir()/auggie-attachments. */
+      type: 'stagePastedImage';
+      mimeType: string;
+      base64: string;
+      filename?: string;
+      tabId?: string;
+    }
+  | {
+      /** Drag/drop file paths (Explorer uri-list or Finder). */
+      type: 'stageDroppedFiles';
+      files: Array<{
+        filePath?: string;
+        name?: string;
+        mimeType?: string;
+        base64?: string;
+      }>;
+      tabId?: string;
+    }
+  | {
+      /** Unlink an ephemeral staged attachment (queue Remove / chip dismiss). */
+      type: 'attachment:remove';
+      id: string;
+      filePath?: string;
+      ephemeral?: boolean;
+    }
+  | {
       /** Open active session in integrated terminal (TUI handoff). */
       type: 'terminal:handoff';
       /** Currently visible webview tab — never trust a stale host global. */
@@ -366,7 +397,29 @@ export type HostToWebviewMessage =
       toolName?: string;
       /** Live approval UI only — redacted JSON args; never persisted to threadStore. */
       argsPreview?: string;
+      /** ACP/tool terminal id for click-to-inspect replay (same as callId when local). */
+      terminalId?: string;
       subagent?: StepSummary['subagent'];
+    }
+  | {
+      type: 'attachment:staged';
+      attachment: {
+        id: string;
+        name: string;
+        filePath: string;
+        kind: 'image' | 'file';
+        ephemeral: boolean;
+      };
+    }
+  | {
+      type: 'attachments:staged';
+      attachments: Array<{
+        id: string;
+        name: string;
+        filePath: string;
+        kind: 'image' | 'file';
+        ephemeral: boolean;
+      }>;
     }
   | {
       /** Full subagent run for the click-to-inspect drawer (live + historical). */

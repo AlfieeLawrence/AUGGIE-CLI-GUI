@@ -247,6 +247,41 @@ const state = {
   slashQuery: '',
   slashIndex: 0,
   attachedPills: [] as string[],
+  /** Rich composer attachments (paths only — never base64). */
+  attachments: [] as Array<{
+    id: string;
+    name: string;
+    filePath: string;
+    kind: 'image' | 'file';
+    ephemeral: boolean;
+  }>,
+  /** Per-tab FIFO follow-ups while a turn is streaming. */
+  pendingQueue: [] as Array<{
+    id: string;
+    text: string;
+    attachments: Array<{
+      id: string;
+      name: string;
+      filePath: string;
+      kind: 'image' | 'file';
+      ephemeral: boolean;
+    }>;
+  }>,
+  queuePaused: false,
+  /** After Send Now + stop, send this item on next idle. */
+  sendNowItem: undefined as
+    | {
+        id: string;
+        text: string;
+        attachments: Array<{
+          id: string;
+          name: string;
+          filePath: string;
+          kind: 'image' | 'file';
+          ephemeral: boolean;
+        }>;
+      }
+    | undefined,
   handedOffTabIds: [] as string[],
   streamPlain: '',
   streamTurnId: '',
@@ -490,12 +525,43 @@ terminalRefreshBtn.type = 'button';
 terminalRefreshBtn.addEventListener('click', () => post({ type: 'terminal:refresh' }));
 terminalBanner.append(terminalBannerText, terminalRefreshBtn);
 
+const dropOverlay = el('div', 'drop-overlay') as HTMLDivElement;
+dropOverlay.id = 'dropOverlay';
+dropOverlay.hidden = true;
+dropOverlay.innerHTML =
+  '<div class="drop-overlay-box"><span class="codicon">⬆</span><span>Drop files or images to attach</span></div>';
+
+const queueTray = el('div', 'queue-tray hidden') as HTMLDivElement;
+queueTray.id = 'queueTray';
+const queueTrayHeader = el('div', 'queue-tray-header');
+const queueTrayTitle = el('span', 'queue-tray-title', 'Queued (0)');
+const queuePausedControls = el('div', 'queue-paused-controls hidden') as HTMLDivElement;
+queuePausedControls.id = 'queuePausedControls';
+queuePausedControls.append(
+  el('span', 'queue-paused-badge', 'Paused'),
+  (() => {
+    const btn = el('button', 'queue-text-btn', 'Resume') as HTMLButtonElement;
+    btn.type = 'button';
+    btn.id = 'resumeQueueBtn';
+    btn.addEventListener('click', () => {
+      state.queuePaused = false;
+      renderQueueTray();
+      drainQueueIfIdle();
+    });
+    return btn;
+  })(),
+);
+queueTrayHeader.append(queueTrayTitle, queuePausedControls);
+const queueList = el('div', 'queue-list') as HTMLDivElement;
+queueList.id = 'queueList';
+queueTray.append(queueTrayHeader, queueList);
+
 const composerCard = el('div', 'composer-card');
 const attachStrip = el('div', 'attach-strip hidden');
 const attachChips = el('div', 'attach-chips');
 attachStrip.appendChild(attachChips);
 const textarea = el('textarea') as HTMLTextAreaElement;
-textarea.placeholder = 'Ask Auggie, @ for context, / for commands';
+textarea.placeholder = 'Ask Auggie, paste screenshots, or drop files… (Enter to send or queue)';
 textarea.rows = 2;
 textarea.addEventListener('input', () => {
   autosize();
@@ -554,8 +620,36 @@ textarea.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault();
     if (isBusyElsewhere()) return;
-    if (!state.running || isViewingRunningTab()) onSendOrStop();
+    onSubmitPrompt();
   }
+});
+
+textarea.addEventListener('paste', (event) => {
+  const items = event.clipboardData?.items;
+  if (!items?.length) return;
+  let handled = false;
+  for (const item of items) {
+    if (!item.type.startsWith('image/')) continue;
+    event.preventDefault();
+    handled = true;
+    const file = item.getAsFile();
+    if (!file) continue;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const base64 = result.includes(',') ? result.slice(result.indexOf(',') + 1) : result;
+      if (!base64) return;
+      post({
+        type: 'stagePastedImage',
+        mimeType: item.type || file.type || 'image/png',
+        base64,
+        filename: file.name || `paste-${Date.now()}.png`,
+        tabId: state.activeThreadId,
+      });
+    };
+    reader.readAsDataURL(file);
+  }
+  if (handled) event.preventDefault();
 });
 
 const footer = el('div', 'composer-footer');
@@ -610,16 +704,29 @@ slashBtn.addEventListener('click', () => {
 });
 
 const spacer = el('span', 'spacer');
+const stopBtn = el('button', 'btn-stop hidden') as HTMLButtonElement;
+stopBtn.type = 'button';
+stopBtn.id = 'stopTurnBtn';
+stopBtn.title = 'Stop current generation';
+stopBtn.textContent = '■ Stop';
+stopBtn.addEventListener('click', () => {
+  if (!isViewingRunningTab()) return;
+  state.queuePaused = true;
+  state.sendNowItem = undefined;
+  renderQueueTray();
+  post({ type: 'turn:stop' });
+});
 const sendBtn = el('button', 'send-btn flat-icon') as HTMLButtonElement;
 sendBtn.type = 'button';
+sendBtn.id = 'submitPromptBtn';
 sendBtn.title = 'Send';
 sendBtn.innerHTML = ICONS.send;
-sendBtn.addEventListener('click', onSendOrStop);
+sendBtn.addEventListener('click', onSubmitPrompt);
 
 const leftTools = el('div', 'composer-left');
 leftTools.append(modelEffort);
 const actionCluster = el('div', 'composer-actions');
-actionCluster.append(slashBtn, sendBtn);
+actionCluster.append(slashBtn, stopBtn, sendBtn);
 footer.append(leftTools, spacer, actionCluster);
 
 const statusStrip = el('div', 'status-strip');
@@ -652,7 +759,8 @@ const slashMenu = el('div', 'slash-menu');
 slashMenu.id = 'slash-menu';
 
 composerCard.append(attachStrip, textarea, footer, ctxPopover, suggest, slashMenu);
-composerWrap.append(composerHint, terminalBanner, composerCard, statusStrip);
+composerWrap.append(composerHint, terminalBanner, queueTray, composerCard, statusStrip);
+app.appendChild(dropOverlay);
 
 const subagentDrawer = el('div', 'subagent-drawer hidden') as HTMLDivElement;
 subagentDrawer.id = 'subagent-drawer';
@@ -715,34 +823,45 @@ function isBusyElsewhere(): boolean {
 function renderBusyElsewhereBanner(): void {
   busyBanner.classList.toggle('hidden', !isBusyElsewhere());
   const viewingBusy = isViewingRunningTab();
+  // Composer stays unlocked on the running tab so users can queue follow-ups.
   sendBtn.disabled = isBusyElsewhere();
-  sendBtn.classList.toggle('stop', viewingBusy);
-  sendBtn.title = viewingBusy ? 'Stop' : isBusyElsewhere() ? 'Another tab is busy' : 'Send';
-  sendBtn.innerHTML = viewingBusy ? ICONS.stop : ICONS.send;
+  stopBtn.classList.toggle('hidden', !viewingBusy);
+  sendBtn.classList.toggle('stop', false);
+  sendBtn.classList.toggle('queue-mode', viewingBusy);
+  sendBtn.title = isBusyElsewhere()
+    ? 'Another tab is busy'
+    : viewingBusy
+      ? 'Queue follow-up'
+      : 'Send';
+  if (viewingBusy) {
+    sendBtn.textContent = 'Queue';
+  } else {
+    sendBtn.innerHTML = ICONS.send;
+  }
   textarea.disabled = isBusyElsewhere();
+  attachBtn.disabled = isBusyElsewhere();
+  renderQueueTray();
 }
 
-function onSendOrStop(): void {
-  if (isBusyElsewhere()) {
-    return;
-  }
-  if (state.running && isViewingRunningTab()) {
-    post({ type: 'turn:stop' });
-    return;
-  }
-  if (state.running) {
-    return;
-  }
-  const text = textarea.value.trim();
-  if (!text) return;
-  hideEmptyState();
-  const attachedFiles = [
-    ...new Set([...extractAtFiles(text), ...state.attachedPills]),
+function collectAttachedPaths(text: string): string[] {
+  return [
+    ...new Set([
+      ...extractAtFiles(text),
+      ...state.attachedPills,
+      ...state.attachments.map((a) => a.filePath),
+    ]),
   ];
-  appendUserMessage(text);
-  textarea.value = '';
+}
+
+function clearComposerAttachments(): void {
   state.attachedPills = [];
+  state.attachments = [];
   renderAttachStrip();
+}
+
+function dispatchTurnSend(text: string, attachedFiles: string[]): void {
+  hideEmptyState();
+  appendUserMessage(text);
   autosize();
   closeSuggest();
   state.slashOpen = false;
@@ -753,7 +872,6 @@ function onSendOrStop(): void {
   beginLiveTurn();
   const selectedModel = modelSelect.value || state.manualModel || state.activeModel;
   state.streamModel = isAutoProfileId(selectedModel) ? undefined : selectedModel;
-  // Effort on the stream badge only arrives via turn:state.badgeEffort when applied.
   state.streamEffort = isAutoProfileId(selectedModel) ? undefined : state.thinkingEffort;
   state.streamRouteReason = undefined;
   state.streamRouteProfile = isAutoProfileId(selectedModel) ? autoLabel(selectedModel) : undefined;
@@ -764,6 +882,141 @@ function onSendOrStop(): void {
     manualModel: selectedModel || undefined,
     ...(isAutoProfileId(selectedModel) ? {} : { thinkingEffort: state.thinkingEffort }),
   });
+  renderBusyElsewhereBanner();
+}
+
+function onSubmitPrompt(): void {
+  if (isBusyElsewhere()) return;
+  const text = textarea.value.trim();
+  if (!text && !state.attachments.length && !state.attachedPills.length) return;
+
+  if (state.running && isViewingRunningTab()) {
+    const item = {
+      id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      text,
+      attachments: state.attachments.map((a) => ({ ...a })),
+    };
+    state.pendingQueue.push(item);
+    textarea.value = '';
+    clearComposerAttachments();
+    autosize();
+    renderQueueTray();
+    return;
+  }
+
+  if (state.running) return;
+
+  const attachedFiles = collectAttachedPaths(text);
+  textarea.value = '';
+  clearComposerAttachments();
+  dispatchTurnSend(text, attachedFiles);
+}
+
+function renderQueueTray(): void {
+  const n = state.pendingQueue.length;
+  queueTray.classList.toggle('hidden', n === 0 && !state.queuePaused);
+  queueTrayTitle.textContent = n ? `Queued (${n})` : 'Queued';
+  queuePausedControls.classList.toggle('hidden', !state.queuePaused);
+  queueList.innerHTML = '';
+  state.pendingQueue.forEach((item, index) => {
+    const row = el('div', 'queue-item') as HTMLDivElement;
+    row.dataset.queueId = item.id;
+    row.appendChild(el('span', 'queue-index', String(index + 1)));
+    row.appendChild(el('span', 'queue-preview', item.text || '(attachment only)'));
+    if (item.attachments.length) {
+      const badge = el(
+        'span',
+        'queue-attach-badge',
+        `📎 ${item.attachments.length}`,
+      );
+      badge.title = `${item.attachments.length} attachment(s)`;
+      row.appendChild(badge);
+    }
+    const actions = el('div', 'queue-actions');
+    const editBtn = el('button', 'queue-icon-btn', '✎') as HTMLButtonElement;
+    editBtn.type = 'button';
+    editBtn.title = 'Edit in composer';
+    editBtn.addEventListener('click', () => {
+      state.pendingQueue = state.pendingQueue.filter((q) => q.id !== item.id);
+      textarea.value = item.text;
+      state.attachments = item.attachments.map((a) => ({ ...a }));
+      state.attachedPills = [];
+      renderAttachStrip();
+      renderQueueTray();
+      autosize();
+      textarea.focus();
+    });
+    const sendNowBtn = el('button', 'queue-icon-btn queue-send-now', '⚡') as HTMLButtonElement;
+    sendNowBtn.type = 'button';
+    sendNowBtn.title = 'Interrupt current turn and send now';
+    sendNowBtn.addEventListener('click', () => {
+      state.pendingQueue = state.pendingQueue.filter((q) => q.id !== item.id);
+      state.queuePaused = false;
+      state.sendNowItem = item;
+      renderQueueTray();
+      if (state.running && isViewingRunningTab()) {
+        post({ type: 'turn:stop' });
+      } else {
+        drainQueueIfIdle();
+      }
+    });
+    const removeBtn = el('button', 'queue-icon-btn', '×') as HTMLButtonElement;
+    removeBtn.type = 'button';
+    removeBtn.title = 'Remove from queue';
+    removeBtn.addEventListener('click', () => {
+      state.pendingQueue = state.pendingQueue.filter((q) => q.id !== item.id);
+      for (const att of item.attachments) {
+        if (att.ephemeral) {
+          post({
+            type: 'attachment:remove',
+            id: att.id,
+            filePath: att.filePath,
+            ephemeral: true,
+          });
+        }
+      }
+      renderQueueTray();
+    });
+    actions.append(editBtn, sendNowBtn, removeBtn);
+    row.appendChild(actions);
+    queueList.appendChild(row);
+  });
+}
+
+function drainQueueIfIdle(): void {
+  if (state.running || isBusyElsewhere()) return;
+  if (state.sendNowItem) {
+    const item = state.sendNowItem;
+    state.sendNowItem = undefined;
+    const attachedFiles = [
+      ...new Set([
+        ...extractAtFiles(item.text),
+        ...item.attachments.map((a) => a.filePath),
+      ]),
+    ];
+    dispatchTurnSend(item.text, attachedFiles);
+    return;
+  }
+  if (state.queuePaused) return;
+  const next = state.pendingQueue.shift();
+  if (!next) {
+    renderQueueTray();
+    return;
+  }
+  renderQueueTray();
+  const attachedFiles = [
+    ...new Set([...extractAtFiles(next.text), ...next.attachments.map((a) => a.filePath)]),
+  ];
+  dispatchTurnSend(next.text, attachedFiles);
+}
+
+/** @deprecated dual-purpose handler — prefer onSubmitPrompt / stopBtn */
+function onSendOrStop(): void {
+  if (state.running && isViewingRunningTab()) {
+    stopBtn.click();
+    return;
+  }
+  onSubmitPrompt();
 }
 
 function extractAtFiles(text: string): string[] {
@@ -943,16 +1196,52 @@ function stepRowIcon(kind: StepRowView['kind']): string {
 }
 
 function renderStepRow(row: StepRowView): HTMLElement {
-  const block = el('div', 'step-row-block');
+  const block = el('div', 'step-row-block activity-row');
+  if (row.callIds[0]) block.dataset.toolCallId = row.callIds[0];
   const btn = el('button', `step-row ${row.status}`) as HTMLButtonElement;
   btn.type = 'button';
   const icon = el('span', `codicon${row.kind === 'thinking' || row.status === 'running' ? ' pulse' : ''}`);
   icon.innerHTML = stepRowIcon(row.kind);
   btn.appendChild(icon);
-  btn.appendChild(el('span', 'verb', row.verb));
-  btn.appendChild(el('span', 'primary', row.primary));
-  if (row.pill) {
-    btn.appendChild(el('span', 'pill', row.pill));
+  btn.appendChild(el('span', 'verb activity-verb', row.verb));
+  if (row.kind === 'command' && (row.pill || row.primary)) {
+    const terminalId = row.terminalId || row.callIds[0];
+    const pillBtn = el('button', 'command-pill') as HTMLButtonElement;
+    pillBtn.type = 'button';
+    if (terminalId) pillBtn.dataset.terminalId = terminalId;
+    pillBtn.title = 'Open dedicated terminal output for this command';
+    const code = el('code', 'command-pill-text', row.pill || row.primary);
+    pillBtn.appendChild(code);
+    const statusDot = el(
+      'span',
+      `command-pill-status ${
+        row.status === 'running'
+          ? 'status-running'
+          : row.status === 'error'
+            ? 'status-err'
+            : 'status-ok'
+      }`,
+      '●',
+    );
+    statusDot.setAttribute(
+      'aria-label',
+      row.status === 'running' ? 'Running' : row.status === 'error' ? 'Failed' : 'Done',
+    );
+    pillBtn.appendChild(statusDot);
+    pillBtn.appendChild(el('span', 'command-pill-open', '↗'));
+    pillBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (terminalId) {
+        post({ type: 'openCommandTerminal', terminalId });
+      }
+    });
+    btn.appendChild(pillBtn);
+  } else {
+    btn.appendChild(el('span', 'primary', row.primary));
+    if (row.pill) {
+      btn.appendChild(el('span', 'pill', row.pill));
+    }
   }
   if (row.statsAdd != null || row.statsDel != null) {
     const stats = el('span', 'stats');
@@ -975,8 +1264,12 @@ function renderStepRow(row: StepRowView): HTMLElement {
       if (id) openSubagentDrawer(id);
       return;
     }
-    if (row.kind === 'command' && row.callIds[0]) {
-      post({ type: 'terminal:focus', callId: row.callIds[0] });
+    if (row.kind === 'command') {
+      const terminalId = row.terminalId || row.callIds[0];
+      if (terminalId) {
+        post({ type: 'openCommandTerminal', terminalId });
+        return;
+      }
     }
     block.classList.toggle('open');
   });
@@ -3143,20 +3436,62 @@ function selectSlashCommand(cmd: import('../src/types').SlashCommandView): void 
 
 function renderAttachStrip(): void {
   attachChips.innerHTML = '';
-  const has = state.attachedPills.length > 0;
+  const legacy = state.attachedPills.map((filePath) => ({
+    id: `legacy-${filePath}`,
+    name: basename(filePath),
+    filePath,
+    kind: 'file' as const,
+    ephemeral: false,
+  }));
+  const seen = new Set(state.attachments.map((a) => a.filePath));
+  const all = [
+    ...state.attachments,
+    ...legacy.filter((l) => !seen.has(l.filePath)),
+  ];
+  const has = all.length > 0;
   attachStrip.classList.toggle('hidden', !has);
   if (!has) return;
-  for (const file of state.attachedPills) {
-    const pill = el('button', 'attach-chip') as HTMLButtonElement;
-    pill.type = 'button';
-    pill.title = file;
-    pill.textContent = basename(file);
-    pill.addEventListener('click', () => {
-      state.attachedPills = state.attachedPills.filter((f) => f !== file);
+  for (const att of all) {
+    const pill = el('div', 'attachment-chip attach-chip') as HTMLDivElement;
+    pill.dataset.attachId = att.id;
+    pill.title = att.filePath;
+    pill.appendChild(el('span', 'attachment-chip-icon', att.kind === 'image' ? '🖼️' : '📄'));
+    pill.appendChild(el('span', 'attachment-chip-name', att.name));
+    const remove = el('button', 'attachment-chip-remove', '×') as HTMLButtonElement;
+    remove.type = 'button';
+    remove.setAttribute('aria-label', 'Remove attachment');
+    remove.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      state.attachments = state.attachments.filter((a) => a.id !== att.id);
+      state.attachedPills = state.attachedPills.filter((f) => f !== att.filePath);
+      if (att.ephemeral) {
+        post({
+          type: 'attachment:remove',
+          id: att.id,
+          filePath: att.filePath,
+          ephemeral: true,
+        });
+      }
       renderAttachStrip();
     });
+    pill.appendChild(remove);
     attachChips.appendChild(pill);
   }
+}
+
+function pushStagedAttachment(att: {
+  id: string;
+  name: string;
+  filePath: string;
+  kind: 'image' | 'file';
+  ephemeral: boolean;
+}): void {
+  state.attachments = [
+    ...state.attachments.filter((a) => a.filePath !== att.filePath && a.id !== att.id),
+    att,
+  ];
+  renderAttachStrip();
 }
 
 function renderTerminalBanner(): void {
@@ -3181,8 +3516,16 @@ function insertAtMention(token: string): void {
 
 function insertPickedFiles(files: string[]): void {
   if (!files.length) return;
-  state.attachedPills = [...new Set([...state.attachedPills, ...files])];
-  renderAttachStrip();
+  for (const filePath of files) {
+    const name = basename(filePath);
+    pushStagedAttachment({
+      id: `pick-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      name,
+      filePath,
+      kind: /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name) ? 'image' : 'file',
+      ephemeral: false,
+    });
+  }
   closeSuggest();
   textarea.focus();
 }
@@ -3260,6 +3603,9 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         command: msg.command ?? prev?.command,
         path: msg.path ?? prev?.path,
         kind: msg.kind ?? prev?.kind,
+        toolName: msg.toolName ?? prev?.toolName,
+        argsPreview: msg.argsPreview ?? prev?.argsPreview,
+        terminalId: msg.terminalId ?? prev?.terminalId,
         diffCounts: msg.diffCounts ?? prev?.diffCounts,
         subagent: msg.subagent ?? prev?.subagent,
       });
@@ -3270,6 +3616,8 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         if (toolName) updated.toolName = toolName;
         const argsPreview = msg.argsPreview ?? prev?.argsPreview;
         if (argsPreview) updated.argsPreview = argsPreview;
+        const terminalId = msg.terminalId ?? prev?.terminalId;
+        if (terminalId) updated.terminalId = terminalId;
         if (msg.subagent) updated.subagent = msg.subagent;
       }
       renderLiveSteps();
@@ -3382,6 +3730,8 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         collapseLiveStepsIntoHistory();
         renderLiveSteps();
         renderTurnStatus();
+        // FIFO queue / Send Now — only when this tab is idle and not pause-locked.
+        queueMicrotask(() => drainQueueIfIdle());
       } else {
         renderLiveSteps();
         renderTurnStatus();
@@ -3542,6 +3892,16 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     case 'files:picked':
       insertPickedFiles(msg.files);
       break;
+    case 'attachment:staged':
+      if (msg.attachment?.filePath) {
+        pushStagedAttachment(msg.attachment);
+      }
+      break;
+    case 'attachments:staged':
+      for (const att of msg.attachments || []) {
+        if (att?.filePath) pushStagedAttachment(att);
+      }
+      break;
     case 'composer:attachSelection': {
       const chip = String(msg.chip || '').trim();
       if (chip) {
@@ -3620,6 +3980,115 @@ function appendDivider(text: string, reason?: string): void {
 
 renderModelOptions();
 renderAttachStrip();
+renderQueueTray();
 renderTerminalBanner();
+
+let dragDepth = 0;
+function showDropOverlay(show: boolean): void {
+  dropOverlay.hidden = !show;
+}
+
+app.addEventListener('dragenter', (e) => {
+  e.preventDefault();
+  dragDepth += 1;
+  showDropOverlay(true);
+});
+app.addEventListener('dragleave', (e) => {
+  e.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) showDropOverlay(false);
+});
+app.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+});
+app.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  showDropOverlay(false);
+  const dt = e.dataTransfer;
+  if (!dt) return;
+
+  const staged: Array<{
+    filePath?: string;
+    name?: string;
+    mimeType?: string;
+    base64?: string;
+  }> = [];
+
+  const uriList = dt.getData('text/uri-list') || '';
+  for (const line of uriList.split(/\r?\n/)) {
+    const uri = line.trim();
+    if (!uri || uri.startsWith('#')) continue;
+    if (uri.startsWith('file:')) {
+      staged.push({ filePath: uri, name: uri.split(/[/\\]/).pop() });
+    }
+  }
+
+  const files = [...(dt.files || [])];
+  if (!files.length && !staged.length) return;
+
+  if (!files.length) {
+    post({
+      type: 'stageDroppedFiles',
+      files: staged,
+      tabId: state.activeThreadId,
+    });
+    return;
+  }
+
+  let pending = files.length;
+  const payloads: Array<{
+    filePath?: string;
+    name?: string;
+    mimeType?: string;
+    base64?: string;
+  }> = [...staged];
+
+  const flush = () => {
+    if (pending > 0) return;
+    if (!payloads.length) return;
+    post({
+      type: 'stageDroppedFiles',
+      files: payloads,
+      tabId: state.activeThreadId,
+    });
+  };
+
+  for (const file of files) {
+    const anyFile = file as File & { path?: string };
+    const diskPath = typeof anyFile.path === 'string' ? anyFile.path : undefined;
+    if (diskPath) {
+      payloads.push({ filePath: diskPath, name: file.name, mimeType: file.type });
+      pending -= 1;
+      flush();
+      continue;
+    }
+    if (file.type.startsWith('image/')) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || '');
+        const base64 = result.includes(',') ? result.slice(result.indexOf(',') + 1) : result;
+        payloads.push({
+          name: file.name,
+          mimeType: file.type,
+          base64,
+        });
+        pending -= 1;
+        flush();
+      };
+      reader.onerror = () => {
+        pending -= 1;
+        flush();
+      };
+      reader.readAsDataURL(file);
+    } else {
+      // Non-image without a path cannot be staged safely — skip.
+      pending -= 1;
+      flush();
+    }
+  }
+});
+
 post({ type: 'session:action', op: 'list' });
 post({ type: 'slash:list' });

@@ -126,6 +126,14 @@ import {
   setAcpAvailableCommands,
   type SlashCommand,
 } from './slashCommands';
+import {
+  cleanupAllAttachmentTemp,
+  cleanupTabAttachments,
+  stageDroppedPath,
+  stagePastedImage,
+  unlinkEphemeralAttachment,
+  type StagedAttachment,
+} from './attachmentStaging';
 import { sanitizeStepSummary, upsertStep, type StepSummary } from './stepSummary';
 import { TaskTerminalService } from './taskTerminal';
 import {
@@ -178,6 +186,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private viewVisible = false;
   private transport = new AcpTransport();
   private readonly terminals = new TaskTerminalService();
+  /** Ephemeral pasted/dropped attachments staged under os.tmpdir() (never base64 in session files). */
+  private readonly stagedAttachments = new Map<string, StagedAttachment>();
   private sessions?: SessionService;
   private review?: WorkspaceReview;
   /**
@@ -456,6 +466,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.setOpenTabIds(this.getOpenTabIds().filter((id) => id !== threadId));
     // Drop per-tab composer prefs so History reopen / new draft reseeds from defaults.
     this.openTabPrefs.delete(threadId);
+    this.cleanupAttachmentsForTab(threadId);
   }
 
   /** Fresh defaults from settings/catalog — used only when seeding a new/reopened tab. */
@@ -738,6 +749,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.viewVisible = false;
       this.approvalsByThread.clearAll();
       this.transport.cancelAllPendingPermissions();
+      this.stagedAttachments.clear();
+      cleanupAllAttachmentTemp();
     });
     webviewView.webview.options = {
       enableScripts: true,
@@ -876,6 +889,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.review?.dispose();
     this.terminalCloseSub?.dispose();
     this.handoffTerminals.clear();
+    this.stagedAttachments.clear();
+    cleanupAllAttachmentTemp();
     acpLog.dispose();
   }
 
@@ -1227,10 +1242,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'terminal:focus':
           if (msg.callId) {
-            this.terminals.open(msg.callId);
+            this.terminals.openCommandTerminal(msg.callId);
           } else {
             focusAuggieTerminal();
           }
+          break;
+        case 'openCommandTerminal':
+          if (msg.terminalId?.trim()) {
+            this.terminals.openCommandTerminal(msg.terminalId.trim());
+          }
+          break;
+        case 'stagePastedImage':
+          this.handleStagePastedImage(msg);
+          break;
+        case 'stageDroppedFiles':
+          this.handleStageDroppedFiles(msg);
+          break;
+        case 'attachment:remove':
+          this.handleAttachmentRemove(msg);
           break;
         case 'terminal:handoff':
           await this.handleTerminalHandoff(msg.activeTabId);
@@ -1879,6 +1908,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     kind?: import('./stepSummary').StepKind;
     toolName?: string;
     argsPreview?: string;
+    terminalId?: string;
     subagent?: import('./stepSummary').StepSubagentMeta;
   }): void {
     // Persist only the lightweight StepSummary — never args payloads / stdout.
@@ -1905,6 +1935,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       toolName: event.toolName,
       // Live UI only — intentionally omitted from threadStore sanitizer.
       argsPreview: event.argsPreview,
+      terminalId: event.terminalId || step.terminalId,
       subagent: step.subagent,
     });
   }
@@ -4235,6 +4266,99 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return rel && !rel.startsWith('..') ? rel : uri.fsPath;
     });
     this.post({ type: 'files:picked', files: rels });
+  }
+
+  private handleStagePastedImage(
+    msg: Extract<WebviewToHostMessage, { type: 'stagePastedImage' }>,
+  ): void {
+    try {
+      const tabId = msg.tabId || this.activeThreadId || 'tab';
+      const staged = stagePastedImage({
+        tabId,
+        mimeType: msg.mimeType,
+        base64: msg.base64,
+        filename: msg.filename,
+      });
+      this.stagedAttachments.set(staged.id, staged);
+      this.post({ type: 'attachment:staged', attachment: staged });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({
+        type: 'error:banner',
+        message: `Failed to stage pasted image: ${message}`,
+        recoverable: true,
+      });
+    }
+  }
+
+  private handleStageDroppedFiles(
+    msg: Extract<WebviewToHostMessage, { type: 'stageDroppedFiles' }>,
+  ): void {
+    const tabId = msg.tabId || this.activeThreadId || 'tab';
+    const stagedList: StagedAttachment[] = [];
+    for (const file of msg.files || []) {
+      try {
+        let filePath = file.filePath?.trim();
+        if (filePath?.startsWith('file:')) {
+          try {
+            filePath = vscode.Uri.parse(filePath).fsPath;
+          } catch {
+            // keep original
+          }
+        }
+        const staged = stageDroppedPath({
+          tabId,
+          filePath,
+          name: file.name,
+          mimeType: file.mimeType,
+          base64: file.base64,
+        });
+        this.stagedAttachments.set(staged.id, staged);
+        stagedList.push(staged);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.post({
+          type: 'error:banner',
+          message: `Failed to attach dropped file: ${message}`,
+          recoverable: true,
+        });
+      }
+    }
+    if (stagedList.length) {
+      this.post({ type: 'attachments:staged', attachments: stagedList });
+    }
+  }
+
+  private handleAttachmentRemove(
+    msg: Extract<WebviewToHostMessage, { type: 'attachment:remove' }>,
+  ): void {
+    const known = msg.id ? this.stagedAttachments.get(msg.id) : undefined;
+    const target =
+      known ||
+      (msg.filePath
+        ? ({
+            id: msg.id || msg.filePath,
+            name: path.basename(msg.filePath),
+            filePath: msg.filePath,
+            kind: 'file' as const,
+            ephemeral: Boolean(msg.ephemeral),
+          } satisfies StagedAttachment)
+        : undefined);
+    if (target) {
+      unlinkEphemeralAttachment(target);
+      this.stagedAttachments.delete(target.id);
+    }
+  }
+
+  /** Drop a tab's temp attachment directory when the UI tab closes. */
+  cleanupAttachmentsForTab(tabId: string): void {
+    for (const [id, att] of [...this.stagedAttachments.entries()]) {
+      if (att.ephemeral && att.filePath.includes(tabId)) {
+        unlinkEphemeralAttachment(att);
+        this.stagedAttachments.delete(id);
+      }
+    }
+    cleanupTabAttachments(tabId);
   }
 
   private post(msg: HostToWebviewMessage): void {

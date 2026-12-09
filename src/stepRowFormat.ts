@@ -23,6 +23,8 @@ export interface StepRowView {
   paths?: string[];
   /** Underlying step callIds represented by this row. */
   callIds: string[];
+  /** ACP/tool terminal id for clickable command replay. */
+  terminalId?: string;
   status: StepSummary['status'];
   /** Subagent metadata passthrough. */
   agentType?: string;
@@ -91,6 +93,7 @@ export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[]
         primary: step.label && step.label !== step.command ? step.label : pill || 'command',
         pill: pill || undefined,
         callIds: [step.callId],
+        terminalId: step.terminalId || step.callId,
         status: step.status,
       });
       i += 1;
@@ -145,8 +148,23 @@ export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[]
     }
 
     // MCP / execute-tool — Copilot-style "MCP · server / tool" + target pill.
+    // If this step also carries a shell command, prefer a single Ran row (dedupe).
     const mcpLabel = String(step.label || '');
     if (/^MCP\b/i.test(mcpLabel) || /execute[-_ ]?tool/i.test(step.toolName || '')) {
+      if (step.command?.trim()) {
+        const pill = shortCommand(step.command);
+        rows.push({
+          kind: 'command',
+          verb: 'Ran',
+          primary: pill || mcpLabel,
+          pill: pill || undefined,
+          callIds: [step.callId],
+          terminalId: step.terminalId || step.callId,
+          status: step.status,
+        });
+        i += 1;
+        continue;
+      }
       const primary =
         mcpLabel.replace(/^MCP\s*[·•|\-–—]?\s*/i, '').trim() || step.toolName || 'tool';
       const pill = String(step.argsPreview || '')
@@ -159,6 +177,7 @@ export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[]
         primary,
         pill: pill && pill !== primary ? shortCommand(pill) : undefined,
         callIds: [step.callId],
+        terminalId: step.terminalId,
         status: step.status,
       });
       i += 1;

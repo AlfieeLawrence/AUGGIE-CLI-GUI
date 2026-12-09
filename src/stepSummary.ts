@@ -32,6 +32,8 @@ export interface StepSummary {
   toolName?: string;
   /** Compact args / MCP target pill (never full stdout). */
   argsPreview?: string;
+  /** ACP/tool terminal id for clickable command replay. */
+  terminalId?: string;
   diffCounts?: StepDiffCounts;
   /** Present when this step is an ACP subagent (`agent` / Task) invocation. */
   subagent?: StepSubagentMeta;
@@ -63,6 +65,7 @@ export function sanitizeStepSummary(input: {
   path?: string;
   toolName?: string;
   argsPreview?: string;
+  terminalId?: string;
   kind?: StepKind;
   diffCounts?: StepDiffCounts;
   additions?: number;
@@ -73,6 +76,7 @@ export function sanitizeStepSummary(input: {
   const path = clip(input.path, MAX_PATH_CHARS);
   const toolName = clip(input.toolName, 120);
   const argsPreview = clip(input.argsPreview, 160);
+  const terminalId = clip(input.terminalId, 120);
   const kind =
     input.kind === 'agent'
       ? 'agent'
@@ -128,6 +132,7 @@ export function sanitizeStepSummary(input: {
     ...(path ? { path } : {}),
     ...(toolName ? { toolName } : {}),
     ...(argsPreview ? { argsPreview } : {}),
+    ...(terminalId ? { terminalId } : {}),
     ...(diffCounts && Object.keys(diffCounts).length ? { diffCounts } : {}),
     ...(subagent ? { subagent } : {}),
   };
@@ -294,18 +299,40 @@ export function upsertStep(
   }
 
   const prev = steps.get(sanitized.callId);
+  // Prefer richer MCP/command labels over generic execute-tool echoes on update.
+  const nextLabel = preferRicherStepLabel(prev?.label, sanitized.label);
   steps.set(
     sanitized.callId,
     sanitizeStepSummary({
       callId: sanitized.callId,
       status: sanitized.status,
-      label: sanitized.label || prev?.label || 'Tool',
+      label: nextLabel || prev?.label || 'Tool',
       command: sanitized.command ?? prev?.command,
       path: sanitized.path ?? prev?.path,
       kind: sanitized.kind ?? prev?.kind,
+      toolName: sanitized.toolName ?? prev?.toolName,
+      argsPreview: sanitized.argsPreview ?? prev?.argsPreview,
+      terminalId: sanitized.terminalId ?? prev?.terminalId,
       diffCounts: sanitized.diffCounts ?? prev?.diffCounts,
       subagent: sanitized.subagent ?? prev?.subagent,
     }),
   );
   return steps;
+}
+
+function preferRicherStepLabel(
+  prev: string | undefined,
+  next: string | undefined,
+): string | undefined {
+  const a = prev?.trim();
+  const b = next?.trim();
+  if (!b) return a;
+  if (!a) return b;
+  const generic = (s: string) =>
+    /^(tool|execute-tool|bash|shell)$/i.test(s) ||
+    /^run mcp tool:\s*execute[-_ ]?tool$/i.test(s) ||
+    /^MCP\s*[·•]?\s*tool$/i.test(s);
+  if (generic(b) && !generic(a)) return a;
+  if (/^MCP\b/i.test(b) && /^Ran\b|^bash\b/i.test(a) && a.length < b.length) return b;
+  return b;
 }

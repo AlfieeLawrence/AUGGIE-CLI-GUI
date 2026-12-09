@@ -96,6 +96,8 @@ export interface AcpStepEvent {
   toolName?: string;
   /** Redacted args for live approval UI only — never write to threadStore. */
   argsPreview?: string;
+  /** ACP/tool terminal id for clickable command replay. */
+  terminalId?: string;
   /** Present for ACP subagent (`agent` / Task) tool calls. */
   subagent?: import('./stepSummary').StepSubagentMeta;
 }
@@ -1265,7 +1267,7 @@ export class AcpTransport {
     if (auto && allow) {
       // Still render a live step card (running) — Autopilot/Assisted file ops skip the Allow UI.
       if (command) {
-        this.terminals?.ensureTask({ callId, command, status: 'running' });
+        this.terminals?.announceCommand(callId, command);
       }
       this.handlers?.onStep({
         callId,
@@ -1276,11 +1278,13 @@ export class AcpTransport {
         kind: stepKind,
         toolName: toolName || undefined,
         argsPreview,
+        terminalId: command ? callId : undefined,
       });
       return { outcome: { outcome: 'selected', optionId: allow.optionId } };
     }
 
     if (command) {
+      this.terminals?.announceCommand(callId, command);
       this.terminals?.ensureTask({ callId, command, status: 'pending_approval' });
     }
 
@@ -1296,6 +1300,7 @@ export class AcpTransport {
       kind: command ? 'command' : stepKind === 'read' ? 'other' : stepKind,
       toolName: mcpIdentity?.ruleName || toolName || undefined,
       argsPreview: stepPill || argsPreview,
+      terminalId: command ? callId : undefined,
     });
 
     const approval = this.toPendingApproval(built);
@@ -1670,6 +1675,9 @@ export class AcpTransport {
         }
 
         if (command || output) {
+          if (command) {
+            this.terminals?.announceCommand(callId, command);
+          }
           this.terminals?.ensureTask({
             callId,
             command: command || undefined,
@@ -1765,6 +1773,7 @@ export class AcpTransport {
           kind: stepKind,
           toolName: mcpIdentity?.ruleName || toolName || undefined,
           argsPreview: stepPill,
+          terminalId: command ? callId : undefined,
         });
         break;
       }
