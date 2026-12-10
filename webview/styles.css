@@ -518,6 +518,12 @@ button, select, textarea, input {
 .stall-open-link:hover {
   color: var(--text-primary);
 }
+.steps-summary-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .tab-spinner {
   width: 10px;
   height: 10px;

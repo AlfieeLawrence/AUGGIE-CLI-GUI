@@ -26,6 +26,8 @@ export interface StepRowView {
   /** ACP/tool terminal id for clickable command replay. */
   terminalId?: string;
   status: StepSummary['status'];
+  /** Show Open in Terminal after TTY/auth failure or live stall. */
+  needsInteractiveTerminal?: boolean;
   /** Subagent metadata passthrough. */
   agentType?: string;
   latestLine?: string;
@@ -95,6 +97,7 @@ export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[]
         callIds: [step.callId],
         terminalId: step.terminalId || step.callId,
         status: step.status,
+        needsInteractiveTerminal: Boolean(step.needsInteractiveTerminal),
       });
       i += 1;
       continue;
@@ -161,6 +164,7 @@ export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[]
           callIds: [step.callId],
           terminalId: step.terminalId || step.callId,
           status: step.status,
+          needsInteractiveTerminal: Boolean(step.needsInteractiveTerminal),
         });
         i += 1;
         continue;

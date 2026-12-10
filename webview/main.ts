@@ -238,6 +238,8 @@ const state = {
   >,
   /** terminalId → stalled waiting for interactive stdin. */
   stalledTerminalIds: {} as Record<string, boolean>,
+  /** terminalId → needs Open in Terminal after TTY/auth failure (persists after exit). */
+  needsInteractiveTerminalIds: {} as Record<string, boolean>,
   review: [] as ReviewFile[],
   /** Copilot-style Change Review dock collapse (persists across re-renders). */
   isChangesDockCollapsed: false,
@@ -1349,17 +1351,35 @@ function renderStepRow(row: StepRowView): HTMLElement {
       e.stopPropagation();
       if (isMcp && row.callIds[0]) {
         post({ type: 'openMcpLog', toolCallId: row.callIds[0] });
-      } else if (terminalId && state.stalledTerminalIds[terminalId]) {
+      } else if (
+        terminalId &&
+        (state.stalledTerminalIds[terminalId] ||
+          state.needsInteractiveTerminalIds[terminalId] ||
+          row.needsInteractiveTerminal)
+      ) {
         post({ type: 'openStallTerminal', terminalId });
       } else if (terminalId) {
         post({ type: 'openCommandTerminal', terminalId });
       }
     });
     btn.appendChild(pillBtn);
-    if (terminalId && state.stalledTerminalIds[terminalId] && !isMcp) {
-      const stall = el('button', 'stall-open-link', 'Waiting for input · Open in Terminal') as HTMLButtonElement;
+    const needsInteractive =
+      Boolean(terminalId) &&
+      !isMcp &&
+      (Boolean(state.stalledTerminalIds[terminalId!]) ||
+        Boolean(state.needsInteractiveTerminalIds[terminalId!]) ||
+        Boolean(row.needsInteractiveTerminal));
+    if (needsInteractive && terminalId) {
+      const live = Boolean(state.stalledTerminalIds[terminalId]);
+      const stall = el(
+        'button',
+        'stall-open-link',
+        live ? 'Waiting for input · Open in Terminal' : 'Open in Terminal',
+      ) as HTMLButtonElement;
       stall.type = 'button';
-      stall.title = 'Kill hung process and open an interactive terminal';
+      stall.title = live
+        ? 'Kill hung process and open an interactive terminal'
+        : 'Open an interactive terminal with this command pre-filled';
       stall.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -1962,8 +1982,30 @@ function buildCollapsedSteps(steps: StepSummary[]): HTMLDivElement {
   const host = el('div', 'turn-steps collapsed-history') as HTMLDivElement;
   let open = false;
   const summaryText = summarizeSteps(steps) || `${steps.length} steps`;
+  const header = el('div', 'steps-summary-row');
   const toggle = el('button', 'steps-toggle text-btn muted', summaryText) as HTMLButtonElement;
   toggle.type = 'button';
+  header.appendChild(toggle);
+  const interactiveStep = steps.find((s) => {
+    const id = s.terminalId || s.callId;
+    return (
+      Boolean(s.needsInteractiveTerminal) ||
+      Boolean(state.needsInteractiveTerminalIds[id]) ||
+      Boolean(state.stalledTerminalIds[id])
+    );
+  });
+  if (interactiveStep) {
+    const terminalId = interactiveStep.terminalId || interactiveStep.callId;
+    const openBtn = el('button', 'stall-open-link', 'Open in Terminal') as HTMLButtonElement;
+    openBtn.type = 'button';
+    openBtn.title = 'Open an interactive terminal with the failed command pre-filled';
+    openBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      post({ type: 'openStallTerminal', terminalId });
+    });
+    header.appendChild(openBtn);
+  }
   const rail = el('div', 'step-rail');
   for (const row of formatStepRows(steps)) {
     rail.appendChild(renderStepRow(row));
@@ -1972,7 +2014,7 @@ function buildCollapsedSteps(steps: StepSummary[]): HTMLDivElement {
     open = !open;
     host.classList.toggle('open', open);
   });
-  host.append(toggle, rail);
+  host.append(header, rail);
   return host;
 }
 
@@ -3761,7 +3803,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         state.liveTurnId = msg.turnId;
       }
       const prev = state.liveSteps.get(msg.callId) as StepState | undefined;
-      upsertStep(state.liveSteps, {
+        upsertStep(state.liveSteps, {
         callId: msg.callId,
         status: msg.status,
         label: msg.label || prev?.label || 'Tool',
@@ -3771,6 +3813,9 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         toolName: msg.toolName ?? prev?.toolName,
         argsPreview: msg.argsPreview ?? prev?.argsPreview,
         terminalId: msg.terminalId ?? prev?.terminalId,
+        needsInteractiveTerminal:
+          Boolean(msg.needsInteractiveTerminal) ||
+          Boolean(prev?.needsInteractiveTerminal),
         diffCounts: msg.diffCounts ?? prev?.diffCounts,
         subagent: msg.subagent ?? prev?.subagent,
       });
@@ -3784,9 +3829,17 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         const terminalId = msg.terminalId ?? prev?.terminalId;
         if (terminalId) updated.terminalId = terminalId;
         if (msg.subagent) updated.subagent = msg.subagent;
+        if (updated.needsInteractiveTerminal && terminalId) {
+          state.needsInteractiveTerminalIds[terminalId] = true;
+        }
         if (typeof msg.stalledOnInput === 'boolean' && terminalId) {
           if (msg.stalledOnInput) state.stalledTerminalIds[terminalId] = true;
           else delete state.stalledTerminalIds[terminalId];
+        }
+        if (typeof msg.needsInteractiveTerminal === 'boolean' && terminalId) {
+          if (msg.needsInteractiveTerminal) {
+            state.needsInteractiveTerminalIds[terminalId] = true;
+          }
         }
       }
       renderLiveSteps();

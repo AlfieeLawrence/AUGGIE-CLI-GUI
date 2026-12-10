@@ -13,6 +13,7 @@ import {
   clearStall,
   createStallTracker,
   noteStallOutput,
+  shouldMarkNeedsInteractiveTerminal,
   tickStallSilence,
   type StallTrackerState,
 } from './stallDetect';
@@ -46,6 +47,11 @@ export interface CommandRecord {
   /** Body buffered for atomic shared-Log flush on exit. */
   logBody: string[];
   stall?: StallTrackerState;
+  /**
+   * Fast-fail TTY/auth exit (or live stall recovery target).
+   * Persists after process exit so Open in Terminal stays available.
+   */
+  needsInteractiveTerminal?: boolean;
 }
 
 export interface TaskTerminalMeta {
@@ -93,10 +99,19 @@ export class TaskTerminalService {
   private readonly openById = new Map<string, OpenReplay>();
   private onStopTurn: (() => void) | undefined;
   private onStallChange:
-    | ((info: { terminalId: string; stalledOnInput: boolean; command: string }) => void)
+    | ((info: {
+        terminalId: string;
+        stalledOnInput: boolean;
+        needsInteractiveTerminal: boolean;
+        command: string;
+        cwd?: string;
+      }) => void)
     | undefined;
   private defaultTabLabel = '';
   private stallTimers = new Map<string, ReturnType<typeof setInterval>>();
+  /** Shared interactive recovery terminal (user-click only). */
+  private interactiveTerminal: vscode.Terminal | undefined;
+  private interactiveCloseSub?: vscode.Disposable;
 
   private logTerminal: vscode.Terminal | undefined;
   private logWrite = new vscode.EventEmitter<string>();
@@ -109,7 +124,15 @@ export class TaskTerminalService {
   }
 
   setStallHandler(
-    handler: ((info: { terminalId: string; stalledOnInput: boolean; command: string }) => void) | undefined,
+    handler:
+      | ((info: {
+          terminalId: string;
+          stalledOnInput: boolean;
+          needsInteractiveTerminal: boolean;
+          command: string;
+          cwd?: string;
+        }) => void)
+      | undefined,
   ): void {
     this.onStallChange = handler;
   }
@@ -162,7 +185,14 @@ export class TaskTerminalService {
     if (rec.stall) {
       const prev = rec.stall.stalledOnInput;
       rec.stall = noteStallOutput(rec.stall, text);
-      if (rec.stall.stalledOnInput !== prev) {
+      if (rec.stall.stalledOnInput) {
+        // Persist recovery affordance even if the process later exits.
+        rec.needsInteractiveTerminal = true;
+      }
+      if (
+        rec.stall.stalledOnInput !== prev ||
+        (rec.stall.stalledOnInput && rec.needsInteractiveTerminal)
+      ) {
         this.emitStall(rec);
       }
     }
@@ -191,11 +221,25 @@ export class TaskTerminalService {
       const code = exitCode ?? (mapped === 'killed' ? 1 : 0);
       const footer = formatExitFooter(code, rec.startedAt, rec.endedAt);
       rec.chunks.push(footer);
+      if (!rec.logBody) rec.logBody = [];
       rec.logBody.push(footer);
+
+      // Case B: persist Open in Terminal after fast-fail TTY/auth exits.
+      const combined = rec.chunks.join('');
+      if (
+        shouldMarkNeedsInteractiveTerminal({
+          exitCode: code,
+          output: combined,
+        })
+      ) {
+        rec.needsInteractiveTerminal = true;
+      }
+
+      // Clear live stall flag only — never clear needsInteractiveTerminal.
       if (rec.stall?.stalledOnInput) {
         rec.stall = clearStall(rec.stall);
-        this.emitStall(rec);
       }
+      this.emitStall(rec);
       this.flushAtomicCommandLog(rec);
       for (const sub of rec.subscribers) {
         try {
@@ -211,7 +255,9 @@ export class TaskTerminalService {
     this.onStallChange?.({
       terminalId: rec.terminalId,
       stalledOnInput: Boolean(rec.stall?.stalledOnInput),
+      needsInteractiveTerminal: Boolean(rec.needsInteractiveTerminal),
       command: rec.command,
+      cwd: rec.cwd,
     });
   }
 
@@ -237,6 +283,7 @@ export class TaskTerminalService {
         }
         const prev = live.stall.stalledOnInput;
         live.stall = tickStallSilence(live.stall);
+        if (live.stall.stalledOnInput) live.needsInteractiveTerminal = true;
         if (live.stall.stalledOnInput !== prev) this.emitStall(live);
       }, 2000),
     );
@@ -399,11 +446,14 @@ export class TaskTerminalService {
       env[entry.name] = entry.value;
     }
 
+    // Default stdio is pipe (not 'ignore') so interactive prompts stay readable
+    // on stdout/stderr for stall / TTY-failure detection. No node-pty.
     const child = spawn(params.command, params.args ?? [], {
       cwd: params.cwd,
       env,
       windowsHide: true,
       shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
     rec.child = child;
 
@@ -424,33 +474,62 @@ export class TaskTerminalService {
   }
 
   /**
-   * Kill stalled child and open an interactive VS Code terminal prefilled with the command.
-   * Allowed createTerminal use: user-click recovery only.
+   * User-click recovery: kill a live stalled child (if any), then reuse/create
+   * a shared `Auggie: Interactive` terminal, reveal it, and pre-fill the command
+   * without auto-executing (sendText false).
    */
   openInteractiveForStall(terminalId: string): boolean {
     const rec = this.records.get(terminalId);
     if (!rec) return false;
-    void this.killAcpTerminal(terminalId);
-    rec.status = 'killed';
-    rec.endedAt = Date.now();
-    if (rec.stall) {
-      rec.stall = clearStall(rec.stall);
-      this.emitStall(rec);
+
+    const wasRunning = Boolean(rec.child) || rec.status === 'running';
+    if (wasRunning) {
+      void this.killAcpTerminal(terminalId);
+      rec.status = 'killed';
+      rec.endedAt = rec.endedAt ?? Date.now();
+      if (rec.logStarted && !rec.chunks.some((c) => c.includes('exit '))) {
+        this.flushAtomicCommandLog(rec);
+      }
     }
-    this.flushAtomicCommandLog(rec);
-    const terminal = vscode.window.createTerminal({
-      name: `Auggie: ${rec.command}`.slice(0, 60),
-      cwd: rec.cwd,
-    });
-    terminal.show(true);
+    if (rec.stall?.stalledOnInput) {
+      rec.stall = clearStall(rec.stall);
+    }
+    rec.needsInteractiveTerminal = true;
+    this.emitStall(rec);
+
+    const terminal = this.ensureInteractiveTerminal(rec.cwd);
+    terminal.show(false);
     if (rec.command) {
       terminal.sendText(rec.command, false);
     }
     return true;
   }
 
+  private ensureInteractiveTerminal(cwd?: string): vscode.Terminal {
+    const existing = this.interactiveTerminal;
+    if (existing) {
+      return existing;
+    }
+    const terminal = vscode.window.createTerminal({
+      name: 'Auggie: Interactive',
+      cwd,
+    });
+    this.interactiveTerminal = terminal;
+    this.interactiveCloseSub?.dispose();
+    this.interactiveCloseSub = vscode.window.onDidCloseTerminal((t) => {
+      if (t === this.interactiveTerminal) {
+        this.interactiveTerminal = undefined;
+      }
+    });
+    return terminal;
+  }
+
   isStalled(terminalId: string): boolean {
     return Boolean(this.records.get(terminalId)?.stall?.stalledOnInput);
+  }
+
+  needsInteractive(terminalId: string): boolean {
+    return Boolean(this.records.get(terminalId)?.needsInteractiveTerminal);
   }
 
   async acpTerminalOutput(terminalId: string): Promise<{
@@ -667,6 +746,12 @@ export class TaskTerminalService {
   }
 
   dispose(): void {
+    for (const id of [...this.stallTimers.keys()]) {
+      this.clearStallTimer(id);
+    }
+    this.interactiveCloseSub?.dispose();
+    this.interactiveCloseSub = undefined;
+    this.interactiveTerminal = undefined;
     for (const rec of this.records.values()) {
       try {
         rec.child?.kill();

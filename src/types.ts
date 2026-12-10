@@ -454,6 +454,8 @@ export type HostToWebviewMessage =
       terminalId?: string;
       /** True when the shell appears stalled waiting for interactive stdin. */
       stalledOnInput?: boolean;
+      /** Persist Open in Terminal after TTY/auth fast-fail (survives process exit). */
+      needsInteractiveTerminal?: boolean;
       subagent?: StepSummary['subagent'];
     }
   | {

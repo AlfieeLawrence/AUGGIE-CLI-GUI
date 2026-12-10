@@ -34,6 +34,8 @@ export interface StepSummary {
   argsPreview?: string;
   /** ACP/tool terminal id for clickable command replay. */
   terminalId?: string;
+  /** Persist Open in Terminal after TTY/auth fast-fail (or live stall). */
+  needsInteractiveTerminal?: boolean;
   diffCounts?: StepDiffCounts;
   /** Present when this step is an ACP subagent (`agent` / Task) invocation. */
   subagent?: StepSubagentMeta;
@@ -66,6 +68,7 @@ export function sanitizeStepSummary(input: {
   toolName?: string;
   argsPreview?: string;
   terminalId?: string;
+  needsInteractiveTerminal?: boolean;
   kind?: StepKind;
   diffCounts?: StepDiffCounts;
   additions?: number;
@@ -133,6 +136,7 @@ export function sanitizeStepSummary(input: {
     ...(toolName ? { toolName } : {}),
     ...(argsPreview ? { argsPreview } : {}),
     ...(terminalId ? { terminalId } : {}),
+    ...(input.needsInteractiveTerminal ? { needsInteractiveTerminal: true } : {}),
     ...(diffCounts && Object.keys(diffCounts).length ? { diffCounts } : {}),
     ...(subagent ? { subagent } : {}),
   };
@@ -313,6 +317,9 @@ export function upsertStep(
       toolName: sanitized.toolName ?? prev?.toolName,
       argsPreview: sanitized.argsPreview ?? prev?.argsPreview,
       terminalId: sanitized.terminalId ?? prev?.terminalId,
+      needsInteractiveTerminal:
+        Boolean(sanitized.needsInteractiveTerminal) ||
+        Boolean(prev?.needsInteractiveTerminal),
       diffCounts: sanitized.diffCounts ?? prev?.diffCounts,
       subagent: sanitized.subagent ?? prev?.subagent,
     }),

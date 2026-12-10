@@ -319,12 +319,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.post({
         type: 'step:update',
         callId: info.terminalId,
-        status: info.stalledOnInput ? 'running' : 'running',
+        status: info.stalledOnInput
+          ? 'running'
+          : info.needsInteractiveTerminal
+            ? 'error'
+            : 'done',
         label: info.command || 'command',
         command: info.command,
         kind: 'command',
         terminalId: info.terminalId,
         stalledOnInput: info.stalledOnInput,
+        needsInteractiveTerminal: info.needsInteractiveTerminal,
         threadId: this.activeThreadId,
       });
     });
