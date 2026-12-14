@@ -22,6 +22,14 @@ const MIME_EXT: Record<string, string> = {
   'image/bmp': '.bmp',
 };
 
+/** Monotonic counter so rapid multi-paste never collides on the same timestamp. */
+let pasteCounter = 0;
+
+function nextPasteId(): string {
+  pasteCounter = (pasteCounter + 1) % 1_000_000;
+  return `paste-${Date.now()}-${pasteCounter}`;
+}
+
 function tabDir(tabId: string): string {
   const safe = String(tabId || 'tab')
     .replace(/[^a-zA-Z0-9._-]+/g, '_')
@@ -39,6 +47,18 @@ export function extForMime(mimeType: string, filename?: string): string {
   return MIME_EXT[String(mimeType || '').toLowerCase()] || '.png';
 }
 
+/** Unique paste filename under the tab temp dir (e.g. paste-<ts>-<n>.png). */
+export function uniquePasteFilename(mimeType: string, filename?: string): string {
+  const ext = extForMime(mimeType, filename);
+  const id = nextPasteId();
+  if (filename?.trim()) {
+    const base = path.basename(filename.trim()).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
+    const stem = base.replace(/\.[^.]+$/, '') || id;
+    return `${stem}-${pasteCounter}${ext}`;
+  }
+  return `${id}${ext}`;
+}
+
 /** Write a pasted clipboard image into a per-tab temp directory. Never log base64. */
 export function stagePastedImage(input: {
   tabId: string;
@@ -49,8 +69,11 @@ export function stagePastedImage(input: {
   const dir = tabDir(input.tabId);
   ensureDir(dir);
   const ext = extForMime(input.mimeType, input.filename);
-  const id = `paste-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-  const name = (input.filename?.trim() || `${id}${ext}`).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
+  const name = uniquePasteFilename(input.mimeType, input.filename).replace(
+    /[<>:"/\\|?*\u0000-\u001f]/g,
+    '_',
+  );
+  const id = name.replace(/\.[^.]+$/, '') || nextPasteId();
   const filePath = path.join(dir, name.endsWith(ext) ? name : `${name}${ext}`);
   const buf = Buffer.from(input.base64, 'base64');
   fs.writeFileSync(filePath, buf);
@@ -91,14 +114,31 @@ export function stageDroppedPath(input: {
   }
 
   if (!input.base64) {
-    throw new Error('Dropped file has no path on disk and no image payload to stage.');
+    throw new Error('Dropped file has no path on disk and no payload to stage.');
   }
-  return stagePastedImage({
-    tabId: input.tabId,
-    mimeType: input.mimeType || 'image/png',
-    base64: input.base64,
-    filename: input.name,
-  });
+  const mime = input.mimeType || 'application/octet-stream';
+  if (String(mime).startsWith('image/')) {
+    return stagePastedImage({
+      tabId: input.tabId,
+      mimeType: mime,
+      base64: input.base64,
+      filename: input.name,
+    });
+  }
+  // Pathless OS/Finder drop of a non-image file — stage bytes under tmp.
+  const dir = tabDir(input.tabId);
+  ensureDir(dir);
+  const id = nextPasteId();
+  const rawName = (input.name?.trim() || id).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
+  const filePath = path.join(dir, rawName.includes('.') ? rawName : `${rawName}.bin`);
+  fs.writeFileSync(filePath, Buffer.from(input.base64, 'base64'));
+  return {
+    id,
+    name: path.basename(filePath),
+    filePath,
+    kind: 'file',
+    ephemeral: true,
+  };
 }
 
 /** Remove a single ephemeral attachment file (ignore missing). */

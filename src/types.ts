@@ -130,6 +130,15 @@ export interface CatalogModelInfo {
   effortLevels?: string[];
 }
 
+/** Path/metadata-only attachment chip (never base64). */
+export interface MessageAttachmentView {
+  id: string;
+  path: string;
+  name: string;
+  kind: 'image' | 'file';
+  mimeType?: string;
+}
+
 export interface ThreadMessageView {
   role: 'user' | 'assistant';
   text: string;
@@ -144,6 +153,8 @@ export interface ThreadMessageView {
   routeProfile?: string;
   /** Display-only tool/command steps for this assistant turn (never sent to Auggie). */
   steps?: StepSummary[];
+  /** User-message attachment chips (disk paths + metadata only). */
+  attachments?: MessageAttachmentView[];
 }
 
 export interface ThreadSummary {
@@ -325,6 +336,8 @@ export type WebviewToHostMessage =
   | {
       type: 'files:search';
       query: string;
+      /** Monotonic id so stale webview responses can be ignored. */
+      requestId?: number;
     }
   | {
       type: 'files:pick';
@@ -576,6 +589,8 @@ export type HostToWebviewMessage =
   | {
       type: 'files:results';
       files: FileMentionHit[];
+      /** Echo of files:search.requestId when provided. */
+      requestId?: number;
     }
   | {
       type: 'files:picked';

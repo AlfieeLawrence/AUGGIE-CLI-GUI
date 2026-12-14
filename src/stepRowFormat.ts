@@ -223,9 +223,53 @@ export function formatTurnRunningStatus(input: {
   running: boolean;
   elapsedMs: number;
   activeLabel?: string;
+  step?: {
+    status?: string;
+    label?: string;
+    command?: string;
+    toolName?: string;
+    argsPreview?: string;
+    kind?: string;
+  };
 }): string | undefined {
   if (!input.running) return undefined;
-  const sec = Math.max(0, Math.round(input.elapsedMs / 1000));
-  const label = (input.activeLabel || 'Running').trim() || 'Running';
-  return `${label} · ${sec}s`;
+  // Prefer real command / MCP labels when a live step is provided.
+  try {
+    // Lazy import pattern avoided — inline the same priority as liveStatusFormat.
+    const step = input.step;
+    const cmd = String(step?.command || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cmd) {
+      const sec = Math.max(0, Math.round(input.elapsedMs / 1000));
+      const short = cmd.length > 80 ? `${cmd.slice(0, 79)}…` : cmd;
+      return `$ ${short} · ${sec}s`;
+    }
+    const labelRaw = String(step?.label || input.activeLabel || 'Running')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const generic =
+      /^(?:run\s+terminal\s+command|run\s+mcp\s+tool(?::\s*tool)?|tool|running|bash|shell)$/i;
+    let label = labelRaw;
+    if (!label || generic.test(label)) {
+      const tool = String(step?.toolName || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const args = String(step?.argsPreview || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 40);
+      if (tool && !generic.test(tool)) {
+        label = args ? `${tool} · ${args}` : tool;
+      } else if (!label) {
+        label = 'Running';
+      }
+    }
+    const sec = Math.max(0, Math.round(input.elapsedMs / 1000));
+    return `${label} · ${sec}s`;
+  } catch {
+    const sec = Math.max(0, Math.round(input.elapsedMs / 1000));
+    const label = (input.activeLabel || 'Running').trim() || 'Running';
+    return `${label} · ${sec}s`;
+  }
 }

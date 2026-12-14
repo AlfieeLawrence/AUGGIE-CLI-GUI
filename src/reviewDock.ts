@@ -24,19 +24,16 @@ export function formatReviewDiffTotals(totals: {
 
 /**
  * Collapse state for the Change Review dock.
- * User toggle wins; otherwise auto-expand only when new changed files arrive.
+ * User toggle is the only way to expand/collapse — new files never auto-expand.
  */
 export function nextReviewDockCollapsed(input: {
   currentlyCollapsed: boolean;
   userToggled?: boolean;
-  /** True when this update introduced at least one new path. */
+  /** Ignored — kept for call-site compatibility. */
   newFilesAdded?: boolean;
 }): boolean {
   if (input.userToggled) {
     return !input.currentlyCollapsed;
-  }
-  if (input.newFilesAdded) {
-    return false;
   }
   return input.currentlyCollapsed;
 }

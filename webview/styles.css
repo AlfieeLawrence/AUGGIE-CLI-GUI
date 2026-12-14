@@ -504,6 +504,19 @@ button, select, textarea, input {
   border: 1px solid var(--vscode-widget-border, rgba(255, 255, 255, 0.12));
   opacity: 0.9;
 }
+.tab-autopilot-badge {
+  flex-shrink: 0;
+  font-size: 9px;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  padding: 2px 3px;
+  border-radius: 3px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid var(--vscode-widget-border, rgba(255, 255, 255, 0.14));
+  opacity: 0.85;
+  font-weight: 600;
+}
 .stall-open-link {
   margin-left: 6px;
   padding: 0;
@@ -1141,6 +1154,40 @@ button, select, textarea, input {
   gap: 2px;
 }
 .msg.user:hover .msg-actions { display: inline-flex; }
+.msg.user .msg-attach-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 8px;
+}
+.msg.user .msg-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 180px;
+  padding: 2px 6px;
+  border: 1px solid var(--vscode-widget-border, rgba(255, 255, 255, 0.12));
+  border-radius: 4px;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+  cursor: pointer;
+}
+.msg.user .msg-attach-chip:hover {
+  background: var(--vscode-toolbar-hoverBackground);
+  color: var(--vscode-foreground);
+}
+.msg.user .msg-attach-icon {
+  flex-shrink: 0;
+  opacity: 0.75;
+  font-size: 10px;
+}
+.msg.user .msg-attach-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
 
 .feed-divider {
   display: flex;
@@ -1805,9 +1852,7 @@ button, select, textarea, input {
 
 .ctx-popover {
   display: none;
-  position: absolute;
-  right: 44px;
-  bottom: 40px;
+  position: fixed;
   z-index: 40;
   min-width: 200px;
   max-width: min(320px, calc(100vw - 24px));
@@ -1817,6 +1862,7 @@ button, select, textarea, input {
   background: var(--vscode-editorSuggestWidget-background, var(--vscode-sideBar-background));
   box-shadow: 0 8px 20px color-mix(in srgb, #000 28%, transparent);
   font-size: 12px;
+  overflow: auto;
 }
 .ctx-popover.open { display: block; }
 .ctx-popover .row {
@@ -1980,10 +2026,7 @@ button, select, textarea, input {
 }
 
 .suggest {
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  bottom: calc(100% - 4px);
+  position: fixed;
   max-height: 220px;
   overflow: auto;
   background: var(--vscode-editorSuggestWidget-background, var(--vscode-sideBar-background));
@@ -1991,6 +2034,7 @@ button, select, textarea, input {
   border-radius: 8px;
   z-index: 25;
   display: none;
+  min-width: 200px;
 }
 .suggest.open { display: block; }
 .suggest-section + .suggest-section {
@@ -2060,10 +2104,7 @@ button, select, textarea, input {
 
 .slash-menu {
   display: none;
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  bottom: calc(100% + 8px);
+  position: fixed;
   max-height: 280px;
   overflow: auto;
   border: 1px solid var(--border-subtle);
@@ -2072,6 +2113,7 @@ button, select, textarea, input {
   box-shadow: 0 8px 24px color-mix(in srgb, #000 28%, transparent);
   padding: 6px;
   z-index: 20;
+  min-width: 220px;
 }
 .slash-row {
   width: 100%;
@@ -2344,6 +2386,9 @@ button, select, textarea, input {
   color: var(--text-muted);
   flex-shrink: 0;
   min-height: 22px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 .turn-status.hidden { display: none; }
 .turn-status .spin {
@@ -2354,6 +2399,13 @@ button, select, textarea, input {
   border-radius: 50%;
   animation: auggie-spin 0.8s linear infinite;
   flex-shrink: 0;
+}
+.turn-status .turn-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  min-width: 0;
 }
 @keyframes auggie-spin {
   to { transform: rotate(360deg); }

@@ -1254,8 +1254,17 @@ export class AcpTransport {
       stepKind,
     } = built;
 
-    // Prefer the active open-tab permissionMode from sdkPermissionBridge.
-    const liveMode = getActivePermissionMode();
+    // Per-transport permission: this tab's preset owns concurrent multi-session
+    // policy. Global getter is only a fallback for legacy single-transport use.
+    const boundPreset = this.options?.permissionPreset;
+    const liveMode =
+      this.options?.tabId &&
+      (boundPreset === 'strict' ||
+        boundPreset === 'autopilot' ||
+        boundPreset === 'assisted' ||
+        boundPreset === 'interactive_plus')
+        ? boundPreset
+        : getActivePermissionMode();
     const preset: PermissionPreset =
       liveMode === 'strict' ||
       liveMode === 'autopilot' ||

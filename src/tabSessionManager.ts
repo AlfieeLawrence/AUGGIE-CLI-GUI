@@ -27,6 +27,7 @@ export class TabSessionManager {
     workspaceRoot: string;
     isReadOnly?: boolean;
     sessionId?: string;
+    permissionMode?: TabSessionState['permissionMode'];
   }): TabSessionState {
     let s = this.states.get(input.tabId);
     if (!s) {
@@ -37,6 +38,7 @@ export class TabSessionManager {
       if (input.sessionId) s.sessionId = input.sessionId;
       if (input.isReadOnly != null) s.isReadOnly = input.isReadOnly;
       if (input.workspaceRoot) s.workspaceRoot = input.workspaceRoot;
+      if (input.permissionMode) s.permissionMode = input.permissionMode;
     }
     return s;
   }
@@ -150,6 +152,13 @@ export class TabSessionManager {
     const s = this.states.get(tabId);
     if (!s) return;
     this.states.set(tabId, { ...s, isReadOnly });
+  }
+
+  setPermissionMode(tabId: string, permissionMode: TabSessionState['permissionMode']): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, { ...s, permissionMode });
+    void this.transports.get(tabId)?.setPermissionPreset(permissionMode);
   }
 
   getExplicitPaths(tabId: string): Set<string> {

@@ -3,6 +3,14 @@ import { isSessionFilePath, sessionFileHasContent } from './sessionFiles';
 import { sanitizeSteps, type StepSummary } from './stepSummary';
 import { newThreadId, pruneEmptyThreads } from './threadDrafts';
 
+export interface ThreadMessageAttachment {
+  id: string;
+  path: string;
+  name: string;
+  kind: 'image' | 'file';
+  mimeType?: string;
+}
+
 export interface ThreadMessage {
   role: 'user' | 'assistant';
   text: string;
@@ -14,6 +22,8 @@ export interface ThreadMessage {
   routeProfile?: string;
   /** Display-only steps; never reinjected into prompts. */
   steps?: StepSummary[];
+  /** User attachments — paths/metadata only (never base64). */
+  attachments?: ThreadMessageAttachment[];
 }
 
 export type SyncedJsonlStat = {

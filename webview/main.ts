@@ -49,7 +49,6 @@ import {
 } from '../src/reviewDock';
 import {
   formatStepRows,
-  formatTurnRunningStatus,
   type StepRowView,
 } from '../src/stepRowFormat';
 import {
@@ -83,6 +82,34 @@ import {
   summarizeSteps,
   upsertStep,
 } from '../src/stepSummary';
+import {
+  formatLiveActivityLabel,
+  formatTurnRunningStatusLine,
+} from '../src/liveStatusFormat';
+import {
+  beginProgrammaticScroll,
+  createScrollPinState,
+  distanceFromBottom,
+  endProgrammaticScroll,
+  noteUserScroll,
+  pinOnSend,
+  shouldAutoScroll,
+  type ScrollPinState,
+} from '../src/scrollPin';
+import {
+  clampContextPopupSize,
+  positionPopover,
+  type PopoverPlacement,
+} from '../src/popoverPosition';
+import {
+  collectDropUris,
+  maxDropFileBytes,
+  urisToDropItems,
+} from '../src/dropTransfer';
+import {
+  detectComposerTrigger,
+  resetTriggerDismissal,
+} from '../src/composerTriggers';
 
 declare function acquireVsCodeApi(): {
   postMessage(msg: WebviewToHostMessage): void;
@@ -242,8 +269,15 @@ const state = {
   needsInteractiveTerminalIds: {} as Record<string, boolean>,
   review: [] as ReviewFile[],
   /** Copilot-style Change Review dock collapse (persists across re-renders). */
-  isChangesDockCollapsed: false,
+  isChangesDockCollapsed: true,
   reviewOpen: false,
+  /** Per-tab permission preset (for Autopilot tab marker). */
+  tabPermissionModes: {} as Record<string, PermissionPreset>,
+  /** Composer @ / / dismissal caret positions (cleared on tab/submit/clear). */
+  slashDismissedAt: undefined as number | undefined,
+  mentionDismissedAt: undefined as number | undefined,
+  /** Monotonic @ file-search request id — ignore stale files:results. */
+  fileSearchRequestId: 0,
   chatFontSize: CHAT_FONT_SIZE_DEFAULT,
   turnStartedAt: 0,
   turnStatusTimer: undefined as number | undefined,
@@ -312,6 +346,25 @@ const state = {
 
 const app = document.getElementById('app')!;
 const chromeEl = document.querySelector('.chrome') as HTMLElement;
+
+/** Sticky-bottom transcript scroll pin (global transcript). */
+let scrollPin: ScrollPinState = createScrollPinState(true);
+
+type AttachmentChip = {
+  id: string;
+  name: string;
+  filePath: string;
+  kind: 'image' | 'file';
+  ephemeral: boolean;
+};
+
+type OpenPopoverKind = 'ctx' | 'suggest' | 'slash' | null;
+let openPopoverKind: OpenPopoverKind = null;
+
+function resetComposerTriggerDismissal(): void {
+  state.slashDismissedAt = undefined;
+  state.mentionDismissedAt = undefined;
+}
 
 function post(msg: WebviewToHostMessage): void {
   vscode.postMessage(msg);
@@ -603,12 +656,24 @@ attachStrip.appendChild(attachChips);
 const textarea = el('textarea') as HTMLTextAreaElement;
 textarea.placeholder = 'Ask Auggie, paste screenshots, or drop files… (Enter to send or queue)';
 textarea.rows = 2;
-textarea.addEventListener('input', () => {
+function syncComposerTriggers(): void {
   autosize();
   const value = textarea.value;
-  const slashMatch = value.match(/^\/([^\s]*)$/);
-  if (slashMatch) {
-    state.slashQuery = slashMatch[1] || '';
+  const caret = textarea.selectionStart ?? value.length;
+  state.slashDismissedAt = resetTriggerDismissal(state.slashDismissedAt, caret, value);
+  state.mentionDismissedAt = resetTriggerDismissal(state.mentionDismissedAt, caret, value);
+  const trigger = detectComposerTrigger(value, caret);
+
+  if (trigger?.kind === 'slash') {
+    if (state.slashDismissedAt != null && state.slashDismissedAt === trigger.start) {
+      if (state.slashOpen) {
+        state.slashOpen = false;
+        renderSlashMenu();
+      }
+      closeSuggest();
+      return;
+    }
+    state.slashQuery = trigger.query;
     state.slashOpen = true;
     state.slashIndex = 0;
     if (!state.slashCommands.length) post({ type: 'slash:list' });
@@ -616,20 +681,34 @@ textarea.addEventListener('input', () => {
     closeSuggest();
     return;
   }
+
   if (state.slashOpen) {
     state.slashOpen = false;
     renderSlashMenu();
   }
-  const at = value.lastIndexOf('@');
-  if (at >= 0) {
-    const partial = value.slice(at + 1);
-    if (!/\s/.test(partial)) {
-      post({ type: 'files:search', query: partial });
+
+  if (trigger?.kind === 'mention') {
+    if (state.mentionDismissedAt != null && state.mentionDismissedAt === trigger.start) {
+      closeSuggest();
       return;
     }
+    const requestId = ++state.fileSearchRequestId;
+    // Always show local Current File / Selection while results stream.
+    renderSuggest([], { keepOpen: true });
+    post({
+      type: 'files:search',
+      query: trigger.query,
+      requestId,
+    } as WebviewToHostMessage);
+    return;
   }
+
   closeSuggest();
-});
+}
+
+textarea.addEventListener('input', () => syncComposerTriggers());
+textarea.addEventListener('keyup', () => syncComposerTriggers());
+textarea.addEventListener('click', () => syncComposerTriggers());
 textarea.addEventListener('keydown', (event) => {
   if (state.slashOpen) {
     const filtered = filteredSlashCommands();
@@ -648,6 +727,7 @@ textarea.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
       state.slashOpen = false;
+      state.slashDismissedAt = textarea.selectionStart ?? 0;
       renderSlashMenu();
       return;
     }
@@ -656,6 +736,13 @@ textarea.addEventListener('keydown', (event) => {
       selectSlashCommand(filtered[Math.max(0, Math.min(state.slashIndex, filtered.length - 1))]!);
       return;
     }
+  }
+  if (suggest.classList.contains('open') && event.key === 'Escape') {
+    event.preventDefault();
+    const trigger = detectComposerTrigger(textarea.value, textarea.selectionStart ?? 0);
+    if (trigger?.kind === 'mention') state.mentionDismissedAt = trigger.start;
+    closeSuggest();
+    return;
   }
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault();
@@ -667,11 +754,11 @@ textarea.addEventListener('keydown', (event) => {
 textarea.addEventListener('paste', (event) => {
   const items = event.clipboardData?.items;
   if (!items?.length) return;
-  let handled = false;
-  for (const item of items) {
-    if (!item.type.startsWith('image/')) continue;
-    event.preventDefault();
-    handled = true;
+  const imageItems = [...items].filter((item) => item.type.startsWith('image/'));
+  if (!imageItems.length) return;
+  event.preventDefault();
+  // APPEND every pasted image — never replace existing attachments.
+  for (const item of imageItems) {
     const file = item.getAsFile();
     if (!file) continue;
     const reader = new FileReader();
@@ -683,13 +770,12 @@ textarea.addEventListener('paste', (event) => {
         type: 'stagePastedImage',
         mimeType: item.type || file.type || 'image/png',
         base64,
-        filename: file.name || `paste-${Date.now()}.png`,
+        filename: file.name || `paste-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`,
         tabId: state.activeThreadId,
       });
     };
     reader.readAsDataURL(file);
   }
-  if (handled) event.preventDefault();
 });
 
 const footer = el('div', 'composer-footer');
@@ -734,12 +820,33 @@ modelEffort.append(attachBtn, modelSelect, toolbarDivider, effortSelect);
 const slashBtn = iconBtn('Commands (/)', ICONS.slash, 'slash-btn');
 slashBtn.classList.add('flat-icon');
 slashBtn.addEventListener('click', () => {
-  textarea.value = '/';
-  state.slashQuery = '';
+  textarea.focus();
+  const value = textarea.value;
+  const caret = textarea.selectionStart ?? value.length;
+  const trigger = detectComposerTrigger(value, caret);
+  // Toggle off when `/` trigger is already active at start of input/line.
+  if (trigger?.kind === 'slash' && (value === '/' || /^\/[^\s]*$/.test(value))) {
+    textarea.value = '';
+    state.slashOpen = false;
+    resetComposerTriggerDismissal();
+    autosize();
+    renderSlashMenu();
+    return;
+  }
+  if (trigger?.kind !== 'slash') {
+    textarea.value = `${value.slice(0, caret)}/${value.slice(caret)}`;
+    const next = caret + 1;
+    textarea.setSelectionRange(next, next);
+  }
+  resetComposerTriggerDismissal();
+  const after = detectComposerTrigger(
+    textarea.value,
+    textarea.selectionStart ?? textarea.value.length,
+  );
+  state.slashQuery = after?.kind === 'slash' ? after.query : '';
   state.slashOpen = true;
   state.slashIndex = 0;
   autosize();
-  textarea.focus();
   post({ type: 'slash:list' });
   renderSlashMenu();
 });
@@ -778,7 +885,11 @@ permSelect.innerHTML = `<option value="assisted">Assisted</option><option value=
 permSelect.value = state.permissionPreset;
 permSelect.addEventListener('change', () => {
   state.permissionPreset = permSelect.value as PermissionPreset;
+  if (state.activeThreadId) {
+    state.tabPermissionModes[state.activeThreadId] = state.permissionPreset;
+  }
   post({ type: 'config:set', permissionPreset: state.permissionPreset });
+  renderTabs();
 });
 const statusDivider1 = el('span', 'status-div', '|');
 const costReadout = el('button', 'status-telemetry') as HTMLButtonElement;
@@ -830,6 +941,121 @@ renderCtxRing();
 renderReview();
 renderApprovalDock();
 renderTurnStatus();
+
+function scrollTranscriptToBottom(): void {
+  scrollPin = beginProgrammaticScroll(scrollPin);
+  transcript.scrollTop = transcript.scrollHeight;
+  requestAnimationFrame(() => {
+    scrollPin = endProgrammaticScroll(scrollPin);
+  });
+}
+
+function maybeAutoScrollTranscript(): void {
+  if (!shouldAutoScroll(scrollPin)) return;
+  scrollTranscriptToBottom();
+}
+
+function pinAndScrollToBottom(): void {
+  scrollPin = pinOnSend(scrollPin);
+  scrollTranscriptToBottom();
+}
+
+function noteTranscriptUserScroll(): void {
+  const dist = distanceFromBottom(
+    transcript.scrollHeight,
+    transcript.scrollTop,
+    transcript.clientHeight,
+  );
+  scrollPin = noteUserScroll(scrollPin, dist, { unpinPx: 36, pinPx: 24 });
+}
+
+function applyPopoverPlacement(
+  node: HTMLElement,
+  placement: PopoverPlacement,
+): void {
+  node.style.position = 'fixed';
+  node.style.right = 'auto';
+  node.style.left = `${Math.round(placement.left)}px`;
+  node.style.maxHeight = `${Math.round(placement.maxHeight)}px`;
+  node.style.maxWidth = `${Math.round(placement.maxWidth)}px`;
+  if (placement.openUp && placement.bottom != null) {
+    node.style.top = 'auto';
+    node.style.bottom = `${Math.round(placement.bottom)}px`;
+  } else {
+    node.style.bottom = 'auto';
+    node.style.top = `${Math.round(placement.top ?? 0)}px`;
+  }
+}
+
+/** Viewport-clamped popover near an anchor; footer menus prefer upward. */
+function placePopoverNear(
+  node: HTMLElement,
+  anchor: HTMLElement,
+  opts: { preferUp?: boolean; width?: number; height?: number } = {},
+): void {
+  if (!anchor.isConnected) {
+    node.classList.remove('open');
+    if (openPopoverKind === 'ctx') state.ctxOpen = false;
+    if (openPopoverKind === 'slash') state.slashOpen = false;
+    openPopoverKind = null;
+    return;
+  }
+  const rect = anchor.getBoundingClientRect();
+  const preferUp = opts.preferUp !== false;
+  const width = opts.width ?? Math.max(node.offsetWidth || 0, 240);
+  const height = opts.height ?? Math.max(node.offsetHeight || 0, 160);
+  const placement = positionPopover({
+    anchor: {
+      top: rect.top,
+      bottom: rect.bottom,
+      left: rect.left,
+      right: rect.right,
+      width: rect.width,
+      height: rect.height,
+    },
+    popoverWidth: width,
+    popoverHeight: height,
+    viewportW: window.innerWidth,
+    viewportH: window.innerHeight,
+    preferUp,
+  });
+  applyPopoverPlacement(node, placement);
+}
+
+function repositionOpenPopover(): void {
+  if (openPopoverKind === 'ctx' && state.ctxOpen) {
+    const sizes = clampContextPopupSize({
+      viewportW: window.innerWidth,
+      viewportH: window.innerHeight,
+    });
+    ctxPopover.style.width = sizes.width;
+    ctxPopover.style.maxWidth = sizes.maxWidth;
+    ctxPopover.style.maxHeight = sizes.maxHeight;
+    placePopoverNear(ctxPopover, costReadout, {
+      preferUp: true,
+      width: parseFloat(sizes.width) || 280,
+      height: 220,
+    });
+  } else if (openPopoverKind === 'suggest' && suggest.classList.contains('open')) {
+    placePopoverNear(suggest, textarea, {
+      preferUp: true,
+      width: Math.max(200, composerCard.clientWidth - 16),
+    });
+  } else if (openPopoverKind === 'slash' && state.slashOpen) {
+    placePopoverNear(slashMenu, textarea, {
+      preferUp: true,
+      width: Math.max(200, composerCard.clientWidth - 16),
+    });
+  }
+}
+
+transcript.addEventListener('scroll', () => noteTranscriptUserScroll(), { passive: true });
+transcript.addEventListener('wheel', () => noteTranscriptUserScroll(), { passive: true });
+transcript.addEventListener('touchmove', () => noteTranscriptUserScroll(), { passive: true });
+window.addEventListener('resize', () => repositionOpenPopover());
+if (typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver(() => repositionOpenPopover()).observe(document.body);
+}
 
 let assistantEl: HTMLDivElement | null = null;
 /** Live steps host mounted above the in-flight assistant message. */
@@ -893,6 +1119,7 @@ function collectAttachedPaths(text: string): string[] {
 function clearComposerAttachments(): void {
   state.attachedPills = [];
   state.attachments = [];
+  resetComposerTriggerDismissal();
   renderAttachStrip();
 }
 
@@ -915,12 +1142,18 @@ function isDuplicateSubmit(text: string, attachedFiles: string[]): boolean {
   return false;
 }
 
-function dispatchTurnSend(text: string, attachedFiles: string[]): void {
+function dispatchTurnSend(
+  text: string,
+  attachedFiles: string[],
+  attachments?: AttachmentChip[],
+): void {
   hideEmptyState();
-  appendUserMessage(text);
+  pinAndScrollToBottom();
+  appendUserMessage(text, attachments);
   autosize();
   closeSuggest();
   state.slashOpen = false;
+  resetComposerTriggerDismissal();
   renderSlashMenu();
   state.streamPlain = '';
   state.streamTurnId = '';
@@ -983,7 +1216,7 @@ function onSubmitPrompt(): void {
   }
 
   if (state.running) return;
-  dispatchTurnSend(text, attachedFiles);
+  dispatchTurnSend(text, attachedFiles, attachedSnapshot);
 }
 
 function queueControllerState(): QueueState<(typeof state.pendingQueue)[number]> {
@@ -1094,7 +1327,7 @@ function drainQueueIfIdle(): void {
         ...item.attachments.map((a) => a.filePath),
       ]),
     ];
-    dispatchTurnSend(item.text, attachedFiles);
+    dispatchTurnSend(item.text, attachedFiles, item.attachments);
     return;
   }
   if (state.queuePaused) return;
@@ -1107,7 +1340,7 @@ function drainQueueIfIdle(): void {
   const attachedFiles = [
     ...new Set([...extractAtFiles(next.text), ...next.attachments.map((a) => a.filePath)]),
   ];
-  dispatchTurnSend(next.text, attachedFiles);
+  dispatchTurnSend(next.text, attachedFiles, next.attachments);
 }
 
 /** @deprecated dual-purpose handler — prefer onSubmitPrompt / stopBtn */
@@ -1149,13 +1382,17 @@ function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
   if (freshContext != null) state.freshContext = freshContext;
   clearTranscript();
   clearLiveTurn();
+  resetComposerTriggerDismissal();
+  pinAndScrollToBottom();
   if (!thread.messages.length) {
     showEmptyState();
   } else {
     hideEmptyState();
     for (const message of thread.messages) {
-      if (message.role === 'user') appendUserMessage(message.text);
-      else {
+      if (message.role === 'user') {
+        const attachments = (message as { attachments?: AttachmentChip[] }).attachments;
+        appendUserMessage(message.text, attachments);
+      } else {
         appendAssistantMessage(message.text, {
           model: message.model,
           effort: message.effort,
@@ -1170,9 +1407,20 @@ function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
   renderTabs();
   renderPanels();
   renderTerminalBanner();
+  pinAndScrollToBottom();
 }
 
-function appendUserMessage(text: string): HTMLDivElement {
+function appendUserMessage(
+  text: string,
+  attachments?: Array<{
+    id?: string;
+    name?: string;
+    filePath?: string;
+    path?: string;
+    kind?: 'image' | 'file';
+    ephemeral?: boolean;
+  }>,
+): HTMLDivElement {
   hideEmptyState();
   const node = el('div', 'msg user') as HTMLDivElement;
   const body = el('div', 'user-body', text);
@@ -1195,8 +1443,31 @@ function appendUserMessage(text: string): HTMLDivElement {
   });
   actionsRow.append(copy, revert);
   node.append(body, actionsRow);
+  if (attachments?.length) {
+    const chips = el('div', 'msg-attach-chips');
+    for (const raw of attachments) {
+      const filePath = raw.filePath || raw.path || '';
+      if (!filePath) continue;
+      const name = raw.name || basename(filePath);
+      const kind =
+        raw.kind ||
+        (/\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name) ? 'image' : 'file');
+      const chip = el('button', 'msg-attach-chip') as HTMLButtonElement;
+      chip.type = 'button';
+      chip.title = filePath;
+      chip.appendChild(el('span', 'msg-attach-icon', kind === 'image' ? '▣' : '📄'));
+      chip.appendChild(el('span', 'msg-attach-name', name));
+      chip.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        post({ type: 'openAttachment', filePath });
+      });
+      chips.appendChild(chip);
+    }
+    if (chips.childElementCount) node.appendChild(chips);
+  }
   transcript.appendChild(node);
-  transcript.scrollTop = transcript.scrollHeight;
+  maybeAutoScrollTranscript();
   return node;
 }
 
@@ -1251,8 +1522,10 @@ function applyChatFontSize(raw: unknown): number {
   state.chatFontSize = px;
   const scroll = transcript.scrollTop;
   document.documentElement.style.setProperty('--auggie-chat-font-size', formatChatFontSizeCss(px));
+  scrollPin = beginProgrammaticScroll(scrollPin);
   requestAnimationFrame(() => {
     transcript.scrollTop = scroll;
+    scrollPin = endProgrammaticScroll(scrollPin);
   });
   return px;
 }
@@ -1261,6 +1534,7 @@ function renderTurnStatus(): void {
   if (!state.running) {
     turnStatus.classList.add('hidden');
     turnStatus.innerHTML = '';
+    turnStatus.removeAttribute('title');
     if (state.turnStatusTimer != null) {
       window.clearInterval(state.turnStatusTimer);
       state.turnStatusTimer = undefined;
@@ -1268,19 +1542,20 @@ function renderTurnStatus(): void {
     return;
   }
   const active = [...state.liveSteps.values()].find((s) => s.status === 'running');
-  const label =
-    active?.label ||
-    (active?.kind === 'agent' ? 'Agent' : undefined) ||
-    'Running';
-  const text = formatTurnRunningStatus({
+  const text = formatTurnRunningStatusLine({
     running: true,
     elapsedMs: Date.now() - (state.turnStartedAt || Date.now()),
-    activeLabel: label,
+    step: active,
+    activeLabel: active ? formatLiveActivityLabel(active) : undefined,
   });
+  const full = text || 'Running';
   turnStatus.classList.remove('hidden');
+  turnStatus.title = full;
   turnStatus.innerHTML = '';
   turnStatus.appendChild(el('span', 'spin'));
-  turnStatus.appendChild(el('span', '', text || 'Running'));
+  const labelSpan = el('span', 'turn-status-text', full);
+  labelSpan.title = full;
+  turnStatus.appendChild(labelSpan);
   if (state.turnStatusTimer == null) {
     state.turnStatusTimer = window.setInterval(() => renderTurnStatus(), 1000);
   }
@@ -1486,7 +1761,7 @@ function appendAssistantMessage(
   node.appendChild(md);
   setAssistantBadge(node, meta);
   transcript.appendChild(node);
-  transcript.scrollTop = transcript.scrollHeight;
+  maybeAutoScrollTranscript();
   return node;
 }
 
@@ -1577,9 +1852,7 @@ function paintStream(plain: boolean): void {
       md.textContent = state.streamPlain;
     }
   }
-  const nearBottom =
-    transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 80;
-  if (nearBottom) transcript.scrollTop = transcript.scrollHeight;
+  maybeAutoScrollTranscript();
 }
 
 function flushStreamPaint(): void {
@@ -1804,7 +2077,11 @@ function formatTokenCountShort(n: number): string {
 
 function renderCtxPopover(): void {
   ctxPopover.classList.toggle('open', state.ctxOpen);
-  if (!state.ctxOpen) return;
+  if (!state.ctxOpen) {
+    if (openPopoverKind === 'ctx') openPopoverKind = null;
+    return;
+  }
+  openPopoverKind = 'ctx';
   ctxPopover.innerHTML = '';
   const pctRow = el('div', 'row');
   const contextText =
@@ -1869,6 +2146,7 @@ function renderCtxPopover(): void {
     post({ type: 'session:action', op: 'compact' });
   });
   ctxPopover.append(compact);
+  requestAnimationFrame(() => repositionOpenPopover());
 }
 
 function renderApprovalDock(): void {
@@ -1976,6 +2254,7 @@ function renderLiveSteps(): void {
   }
   host.appendChild(rail);
   renderTurnStatus();
+  maybeAutoScrollTranscript();
 }
 
 function buildCollapsedSteps(steps: StepSummary[]): HTMLDivElement {
@@ -2432,7 +2711,11 @@ function renderTabs(): void {
       (state.runningThreadId === threadId ||
         (!state.runningThreadId && state.activeThreadId === threadId));
     const tab = el('div', `tab${isActive ? ' active' : ''}`);
-    tab.title = title;
+    const mode =
+      state.tabPermissionModes[threadId] ||
+      (isActive ? state.permissionPreset : undefined);
+    const isAutopilot = mode === 'autopilot';
+    tab.title = isAutopilot ? `${title} · Autopilot` : title;
     tab.setAttribute('role', 'tab');
     tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
 
@@ -2442,6 +2725,7 @@ function renderTabs(): void {
     label.addEventListener('click', () => {
       if (threadId === state.activeThreadId) return;
       state.activeThreadId = threadId;
+      resetComposerTriggerDismissal();
       renderTabs();
       renderTerminalBanner();
       // Sync host immediately so Terminal / fork / telemetry target this tab.
@@ -2449,6 +2733,13 @@ function renderTabs(): void {
       post({ type: 'thread:action', op: 'open', threadId });
     });
     tab.appendChild(label);
+
+    if (isAutopilot) {
+      const ap = el('span', 'tab-autopilot-badge', 'A');
+      ap.title = 'Autopilot';
+      ap.setAttribute('aria-label', 'Autopilot');
+      tab.appendChild(ap);
+    }
 
     const attention = state.tabAttention[threadId];
     const isRo = Boolean(thread?.isReadOnly || attention?.readOnly);
@@ -3538,6 +3829,7 @@ function restoreComposerAfterAbort(text: string): void {
 function closeSuggest(): void {
   suggest.classList.remove('open');
   suggest.innerHTML = '';
+  if (openPopoverKind === 'suggest') openPopoverKind = null;
 }
 
 function filteredSlashCommands(): import('../src/types').SlashCommandView[] {
@@ -3560,12 +3852,15 @@ function renderSlashMenu(): void {
   slashMenu.innerHTML = '';
   if (!state.slashOpen) {
     slashMenu.classList.remove('open');
+    if (openPopoverKind === 'slash') openPopoverKind = null;
     return;
   }
   const filtered = filteredSlashCommands();
   slashMenu.classList.add('open');
+  openPopoverKind = 'slash';
   if (!filtered.length) {
     slashMenu.appendChild(el('div', 'slash-empty', 'No matching commands'));
+    requestAnimationFrame(() => repositionOpenPopover());
     return;
   }
   const groups: Array<{ key: 'actions' | 'commands'; label: string }> = [
@@ -3600,10 +3895,12 @@ function renderSlashMenu(): void {
     }
     slashMenu.appendChild(section);
   }
+  requestAnimationFrame(() => repositionOpenPopover());
 }
 
 function selectSlashCommand(cmd: import('../src/types').SlashCommandView): void {
   state.slashOpen = false;
+  resetComposerTriggerDismissal();
   renderSlashMenu();
   if (cmd.action) {
     textarea.value = '';
@@ -3621,6 +3918,7 @@ function selectSlashCommand(cmd: import('../src/types').SlashCommandView): void 
   textarea.value = '';
   autosize();
   hideEmptyState();
+  pinAndScrollToBottom();
   appendUserMessage(`/${cmd.name}`);
   beginLiveTurn();
   post({
@@ -3713,9 +4011,21 @@ function renderTerminalBanner(): void {
 
 function insertAtMention(token: string): void {
   const value = textarea.value;
-  const at = value.lastIndexOf('@');
-  const prefix = at >= 0 ? value.slice(0, at) : value.endsWith(' ') || !value ? value : `${value} `;
-  textarea.value = `${prefix}@${token} `;
+  const caret = textarea.selectionStart ?? value.length;
+  const trigger = detectComposerTrigger(value, caret);
+  const at =
+    trigger?.kind === 'mention' ? trigger.start : value.lastIndexOf('@');
+  const prefix =
+    at >= 0
+      ? value.slice(0, at)
+      : value.endsWith(' ') || !value
+        ? value
+        : `${value} `;
+  const suffix = at >= 0 ? value.slice(caret) : '';
+  textarea.value = `${prefix}@${token} ${suffix}`;
+  const nextCaret = `${prefix}@${token} `.length;
+  textarea.setSelectionRange(nextCaret, nextCaret);
+  resetComposerTriggerDismissal();
   autosize();
   closeSuggest();
   textarea.focus();
@@ -3738,42 +4048,92 @@ function insertPickedFiles(files: string[]): void {
 }
 
 function renderSuggest(
-  files: Array<string | { path: string; label?: string; detail?: string; badge?: string; external?: boolean }>,
+  files: Array<
+    | string
+    | {
+        path: string;
+        label?: string;
+        detail?: string;
+        badge?: string;
+        external?: boolean;
+      }
+  >,
+  opts?: { keepOpen?: boolean },
 ): void {
-  // @ menu is files-only (typeahead). No Past Chats / Terminals — those violate
-  // display-only threadStore / would inject non-visible context.
+  // @ menu is files-only (typeahead). Always include Current File / Selection.
   suggest.innerHTML = '';
-  if (!files.length) {
-    closeSuggest();
-    return;
-  }
-  suggest.classList.add('open');
-  const recent = el('div', 'suggest-section');
-  recent.appendChild(el('div', 'suggest-label', 'Files'));
-  for (const raw of files.slice(0, 20)) {
-    const hit =
-      typeof raw === 'string'
-        ? { path: raw, label: raw, detail: undefined as string | undefined, badge: undefined as string | undefined }
-        : raw;
+  const local = el('div', 'suggest-section');
+  local.appendChild(el('div', 'suggest-label', 'Context'));
+  for (const localOpt of [
+    {
+      label: 'Current File',
+      detail: 'Attach the active editor file',
+      op: 'currentFile' as const,
+    },
+    {
+      label: 'Current Selection',
+      detail: 'Attach the selected lines',
+      op: 'currentSelection' as const,
+    },
+  ]) {
     const item = el('button', 'suggest-item') as HTMLButtonElement;
     item.type = 'button';
-    item.title = hit.path;
+    item.title = localOpt.detail;
     const meta = el('div', 'suggest-meta');
-    meta.appendChild(el('span', 'suggest-text', hit.label || hit.path));
-    if (hit.detail && hit.detail !== hit.label) {
-      meta.appendChild(el('span', 'suggest-detail', hit.detail));
-    }
+    meta.appendChild(el('span', 'suggest-text', localOpt.label));
+    meta.appendChild(el('span', 'suggest-detail', localOpt.detail));
     item.appendChild(meta);
-    if (hit.badge) {
-      item.appendChild(el('span', 'suggest-badge', hit.badge));
-    }
     item.addEventListener('mousedown', (e) => {
       e.preventDefault();
-      insertAtMention(hit.path);
+      closeSuggest();
+      resetComposerTriggerDismissal();
+      post({ type: 'attach:quick', op: localOpt.op });
     });
-    recent.appendChild(item);
+    local.appendChild(item);
   }
-  suggest.appendChild(recent);
+  suggest.appendChild(local);
+
+  if (!files.length && !opts?.keepOpen) {
+    // Keep local options visible while streaming results; only close when
+    // explicitly dismissed / trigger gone.
+  }
+  suggest.classList.add('open');
+  openPopoverKind = 'suggest';
+
+  if (files.length) {
+    const recent = el('div', 'suggest-section');
+    recent.appendChild(el('div', 'suggest-label', 'Files'));
+    for (const raw of files.slice(0, 20)) {
+      const hit =
+        typeof raw === 'string'
+          ? {
+              path: raw,
+              label: raw,
+              detail: undefined as string | undefined,
+              badge: undefined as string | undefined,
+            }
+          : raw;
+      const item = el('button', 'suggest-item') as HTMLButtonElement;
+      item.type = 'button';
+      item.title = hit.path;
+      const meta = el('div', 'suggest-meta');
+      meta.appendChild(el('span', 'suggest-text', hit.label || hit.path));
+      if (hit.detail && hit.detail !== hit.label) {
+        meta.appendChild(el('span', 'suggest-detail', hit.detail));
+      }
+      item.appendChild(meta);
+      if (hit.badge) {
+        item.appendChild(el('span', 'suggest-badge', hit.badge));
+      }
+      item.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        insertAtMention(hit.path);
+      });
+      recent.appendChild(item);
+    }
+    suggest.appendChild(recent);
+  }
+  requestAnimationFrame(() => repositionOpenPopover());
 }
 
 window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) => {
@@ -3972,8 +4332,10 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       state.review = next;
       if (!next.length) {
         state.reviewOpen = false;
-        state.isChangesDockCollapsed = false;
+        // Stay collapsed when empty — never auto-expand on next files.
+        state.isChangesDockCollapsed = true;
       } else {
+        // Host nextReviewDockCollapsed ignores newFilesAdded; user toggle only.
         state.isChangesDockCollapsed = nextReviewDockCollapsed({
           currentlyCollapsed: state.isChangesDockCollapsed,
           newFilesAdded: added,
@@ -3997,6 +4359,10 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
           : msg.activeThreadId
             ? [msg.activeThreadId]
             : [];
+      if (msg.activeThreadId && state.permissionPreset) {
+        state.tabPermissionModes[msg.activeThreadId] =
+          state.tabPermissionModes[msg.activeThreadId] || state.permissionPreset;
+      }
       renderPanels();
       renderChrome();
       renderTabs();
@@ -4096,6 +4462,9 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         if (msg.permissionPreset) {
           state.permissionPreset = msg.permissionPreset;
           permSelect.value = msg.permissionPreset;
+          if (state.activeThreadId) {
+            state.tabPermissionModes[state.activeThreadId] = msg.permissionPreset;
+          }
         }
       } else if (msg.defaultModelId) {
         // Catalog refresh only — do not clobber composer model/effort/permission.
@@ -4114,9 +4483,12 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       }));
       renderPanels();
       break;
-    case 'files:results':
-      renderSuggest(msg.files);
+    case 'files:results': {
+      const reqId = (msg as { requestId?: number }).requestId;
+      if (reqId != null && reqId !== state.fileSearchRequestId) break;
+      renderSuggest(msg.files, { keepOpen: true });
       break;
+    }
     case 'files:picked':
       insertPickedFiles(msg.files);
       break;
@@ -4203,7 +4575,7 @@ function appendDivider(text: string, reason?: string): void {
     node.appendChild(el('small', '', reason));
   }
   transcript.appendChild(node);
-  transcript.scrollTop = transcript.scrollHeight;
+  maybeAutoScrollTranscript();
 }
 
 renderModelOptions();
@@ -4237,21 +4609,23 @@ app.addEventListener('drop', (e) => {
   const dt = e.dataTransfer;
   if (!dt) return;
 
+  const uris = collectDropUris({
+    resourceUrlsJson: dt.getData('ResourceURLs') || '',
+    codeUriList: dt.getData('application/vnd.code.uri-list') || '',
+    uriList: dt.getData('text/uri-list') || '',
+  });
+  const fromUris = urisToDropItems(uris);
+
   const staged: Array<{
     filePath?: string;
     name?: string;
     mimeType?: string;
     base64?: string;
-  }> = [];
-
-  const uriList = dt.getData('text/uri-list') || '';
-  for (const line of uriList.split(/\r?\n/)) {
-    const uri = line.trim();
-    if (!uri || uri.startsWith('#')) continue;
-    if (uri.startsWith('file:')) {
-      staged.push({ filePath: uri, name: uri.split(/[/\\]/).pop() });
-    }
-  }
+  }> = fromUris.map((item) => ({
+    filePath: item.filePath,
+    name: item.name,
+    mimeType: item.mimeType,
+  }));
 
   const files = [...(dt.files || [])];
   if (!files.length && !staged.length) return;
@@ -4272,6 +4646,8 @@ app.addEventListener('drop', (e) => {
     mimeType?: string;
     base64?: string;
   }> = [...staged];
+  const maxBytes = maxDropFileBytes();
+  let warnedOversize = false;
 
   const flush = () => {
     if (pending > 0) return;
@@ -4283,6 +4659,16 @@ app.addEventListener('drop', (e) => {
     });
   };
 
+  const warnOversize = (name: string) => {
+    if (warnedOversize) return;
+    warnedOversize = true;
+    const span = composerHint.querySelector('span');
+    if (span) {
+      span.textContent = `"${name}" exceeds 20 MB and was skipped.`;
+    }
+    composerHint.classList.remove('hidden');
+  };
+
   for (const file of files) {
     const anyFile = file as File & { path?: string };
     const diskPath = typeof anyFile.path === 'string' ? anyFile.path : undefined;
@@ -4292,29 +4678,32 @@ app.addEventListener('drop', (e) => {
       flush();
       continue;
     }
-    if (file.type.startsWith('image/')) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const result = String(reader.result || '');
-        const base64 = result.includes(',') ? result.slice(result.indexOf(',') + 1) : result;
-        payloads.push({
-          name: file.name,
-          mimeType: file.type,
-          base64,
-        });
-        pending -= 1;
-        flush();
-      };
-      reader.onerror = () => {
-        pending -= 1;
-        flush();
-      };
-      reader.readAsDataURL(file);
-    } else {
-      // Non-image without a path cannot be staged safely — skip.
+    // Pathless Finder/OS files — read ALL types (not just images) with size guard.
+    if (file.size > maxBytes) {
+      warnOversize(file.name || 'file');
       pending -= 1;
       flush();
+      continue;
     }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const base64 = result.includes(',') ? result.slice(result.indexOf(',') + 1) : result;
+      if (base64) {
+        payloads.push({
+          name: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          base64,
+        });
+      }
+      pending -= 1;
+      flush();
+    };
+    reader.onerror = () => {
+      pending -= 1;
+      flush();
+    };
+    reader.readAsDataURL(file);
   }
 });
 

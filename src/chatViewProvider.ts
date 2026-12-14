@@ -432,10 +432,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readGlobalPermissionPreset(): PermissionPreset {
     const config = vscode.workspace.getConfiguration('auggieChat');
     const inspected = config.inspect<string>('permissionPreset');
+    const alias = config.get<string>('defaultPermissionMode');
     // Prefer explicit Global so a stale workspace shadow cannot confuse Settings UI
-    // after we clear it. Fall back to effective get() then assisted.
+    // after we clear it. Fall back to alias / effective get() then interactive_plus.
     return normalizePermissionPreset(
-      inspected?.globalValue ?? config.get<string>('permissionPreset') ?? 'assisted',
+      inspected?.globalValue ??
+        config.get<string>('permissionPreset') ??
+        alias ??
+        'interactive_plus',
     );
   }
 
@@ -628,7 +632,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         permissionModeOverridden: true,
       });
     }
-    void this.transport.setPermissionPreset(preset);
+    this.tabSessions.setPermissionMode(id, preset);
+    // Update only this tab's transport — concurrent tabs keep their own presets.
+    void this.tabSessions.getTransport(id)?.setPermissionPreset(preset);
   }
 
   /**
@@ -647,13 +653,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
-   * Running/target tab owns in-flight permission prompts.
-   * Falls back to Global Settings default only when no openTabControls entry exists.
+   * Fallback getter for legacy single-transport policy.
+   * Concurrent multi-session uses each AcpTransport's own permissionPreset.
    */
   private permissionModeForPolicy(): PermissionPreset {
     return resolvePermissionModeForThread(
       this.openTabPrefs,
       this.runningThreadId || this.activeThreadId,
+      this.readGlobalPermissionPreset(),
+    );
+  }
+
+  /** Permission mode owned by a specific tab (for policy / indicators). */
+  private permissionModeForTab(tabId: string | undefined): PermissionPreset {
+    return resolvePermissionModeForThread(
+      this.openTabPrefs,
+      tabId,
       this.readGlobalPermissionPreset(),
     );
   }
@@ -1632,6 +1647,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.post({
             type: 'files:results',
             files: await this.searchMentionFiles(msg.query),
+            requestId: msg.requestId,
           });
           break;
         case 'files:pick':
@@ -1773,6 +1789,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       title: this.resolveThread(threadId)?.title,
       sessionId: resumeTargetForThread(this.resolveThread(threadId)?.nativeSessionId),
       isReadOnly: this.isTabReadOnly(threadId),
+      permissionMode: this.permissionModeForTab(threadId),
     });
     this.tabSessions.setTurning(threadId, true);
     this.pushTabAttention();
@@ -1957,7 +1974,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       acpLog.warn('model switch used ACP respawn', switchResult);
     }
     this.syncActiveTabPrefsFromComposer();
-    await tabTransport.setPermissionPreset(this.permissionPreset);
+    // Always bind THIS tab's permission mode — never the active composer's global mirror.
+    const sendPerm =
+      this.openTabPrefs.get(threadId)?.permissionMode ??
+      this.tabSessions.getState(threadId)?.permissionMode ??
+      this.permissionPreset;
+    await tabTransport.setPermissionPreset(sendPerm);
+    this.tabSessions.setPermissionMode(threadId, sendPerm);
 
     this.lastRouteReason = decision.reason;
     this.lastResolvedModelId = decision.model;
@@ -1982,8 +2005,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.tabTurns.set(threadId, turn);
     this.tabSessions.setTurning(threadId, true);
     this.pushTabAttention();
-    this.threads.appendMessage(threadId, { role: 'user', text: msg.text, turnId });
-    this.pushThreads();
 
     // Snapshot on-disk baselines before Auggie runs (never dirty TextDocument buffers).
     const root = this.workspaceRoot();
@@ -1993,6 +2014,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       .filter(Boolean)
       .filter((f) => !selectionChips.has(f))
       .map((f) => resolveAttachmentPath(f, root));
+    const messageAttachments = attachedAbs.map((filePath, i) => {
+      const name = path.basename(filePath);
+      const kind: 'image' | 'file' = /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name)
+        ? 'image'
+        : 'file';
+      return {
+        id: `att-${turnId}-${i}`,
+        path: filePath,
+        name,
+        kind,
+      };
+    });
+    this.threads.appendMessage(threadId, {
+      role: 'user',
+      text: msg.text,
+      turnId,
+      ...(messageAttachments.length ? { attachments: messageAttachments } : {}),
+    });
+    this.pushThreads();
     await this.review?.startTurn({ attachedPaths: attachedAbs });
     this.maybeHintUnsavedActiveEditor();
     this.postTurnState('running', decision.reason);

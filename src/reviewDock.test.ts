@@ -19,7 +19,7 @@ test('aggregateReviewDiffTotals sums +X −Y across files', () => {
   assert.equal(formatReviewDiffTotals(totals), '+15 −6');
 });
 
-test('Change Review collapse persists across transcript updates and auto-expands on new files', () => {
+test('Change Review stays collapsed until the user toggles (never auto-expands)', () => {
   assert.equal(
     nextReviewDockCollapsed({ currentlyCollapsed: true }),
     true,
@@ -32,15 +32,18 @@ test('Change Review collapse persists across transcript updates and auto-expands
     nextReviewDockCollapsed({ currentlyCollapsed: false, userToggled: true }),
     true,
   );
-  // New files while collapsed → auto-expand.
+  // New files while collapsed → stay collapsed.
   assert.equal(
     nextReviewDockCollapsed({ currentlyCollapsed: true, newFilesAdded: true }),
-    false,
+    true,
   );
-  // Same set while collapsed → stay collapsed (persist across re-renders).
   assert.equal(
     nextReviewDockCollapsed({ currentlyCollapsed: true, newFilesAdded: false }),
     true,
+  );
+  assert.equal(
+    nextReviewDockCollapsed({ currentlyCollapsed: false, newFilesAdded: true }),
+    false,
   );
 
   assert.equal(

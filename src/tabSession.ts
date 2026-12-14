@@ -8,6 +8,7 @@ import * as os from 'os';
 import * as path from 'path';
 import type { QueueState } from './queueState';
 import { clearQueue } from './queueState';
+import type { PermissionPreset } from './permissions';
 
 export interface TabQueueItem {
   id: string;
@@ -21,6 +22,8 @@ export interface TabSessionState {
   sessionId?: string;
   workspaceRoot: string;
   isReadOnly: boolean;
+  /** Independent permission mode for this tab (never shared across tabs). */
+  permissionMode: PermissionPreset;
   pendingQueue: TabQueueItem[];
   queuePaused: boolean;
   explicitlyAllowedPaths: Set<string>;
@@ -40,6 +43,7 @@ export function createTabSessionState(input: {
   workspaceRoot: string;
   isReadOnly?: boolean;
   sessionId?: string;
+  permissionMode?: PermissionPreset;
 }): TabSessionState {
   return {
     tabId: input.tabId,
@@ -47,6 +51,7 @@ export function createTabSessionState(input: {
     sessionId: input.sessionId,
     workspaceRoot: input.workspaceRoot,
     isReadOnly: Boolean(input.isReadOnly),
+    permissionMode: input.permissionMode || 'interactive_plus',
     pendingQueue: [],
     queuePaused: false,
     explicitlyAllowedPaths: new Set(),
