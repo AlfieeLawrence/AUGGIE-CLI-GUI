@@ -6,6 +6,8 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import type { ChangedFileRecord } from './changeMonitor';
+import { emptyChangedFiles } from './changeMonitor';
 import type { QueueState } from './queueState';
 import { clearQueue } from './queueState';
 import type { PermissionPreset } from './permissions';
@@ -27,6 +29,13 @@ export interface TabSessionState {
   pendingQueue: TabQueueItem[];
   queuePaused: boolean;
   explicitlyAllowedPaths: Set<string>;
+  /**
+   * Files this tab's own ACP process edited, with pre-edit baselines and line stats.
+   * Never seeded from another tab or from workspace-wide git status.
+   */
+  changedFiles: Map<string, ChangedFileRecord>;
+  /** Change-monitor drawer open state. Collapsed until the user expands it. */
+  filesChangedExpanded: boolean;
   /** Last user/agent activity for idle hibernation. */
   lastActivityAt: number;
   /** True when auggie --acp child was shut down for idle. */
@@ -55,6 +64,8 @@ export function createTabSessionState(input: {
     pendingQueue: [],
     queuePaused: false,
     explicitlyAllowedPaths: new Set(),
+    changedFiles: emptyChangedFiles(),
+    filesChangedExpanded: false,
     lastActivityAt: Date.now(),
     hibernated: false,
     everSpawned: false,

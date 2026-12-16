@@ -3,6 +3,7 @@
  */
 
 import { AcpTransport, type AcpTransportHandlers, type AcpTransportOptions } from './acpTransport';
+import type { ChangedFileRecord } from './changeMonitor';
 import {
   createTabSessionState,
   hibernateTab,
@@ -152,6 +153,54 @@ export class TabSessionManager {
     const s = this.states.get(tabId);
     if (!s) return;
     this.states.set(tabId, { ...s, isReadOnly });
+  }
+
+  setChangeMonitor(
+    tabId: string,
+    monitor: { changedFiles: Map<string, ChangedFileRecord>; filesChangedExpanded?: boolean },
+  ): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, {
+      ...s,
+      changedFiles: monitor.changedFiles,
+      filesChangedExpanded:
+        monitor.filesChangedExpanded !== undefined
+          ? monitor.filesChangedExpanded
+          : s.filesChangedExpanded,
+    });
+  }
+
+  setFilesChangedExpanded(tabId: string, expanded: boolean): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, { ...s, filesChangedExpanded: expanded });
+  }
+
+  clearChangedFiles(tabId: string): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, {
+      ...s,
+      changedFiles: new Map(),
+      filesChangedExpanded: false,
+    });
+  }
+
+  /**
+   * Stop this tab's auggie child (SIGTERM, SIGKILL after 2s) without dropping
+   * session, queue, permissions, or the change monitor.
+   */
+  async shutdownTransport(tabId: string, opts?: { hibernate?: boolean }): Promise<void> {
+    const transport = this.transports.get(tabId);
+    if (transport) {
+      await transport.forceStop(2000);
+      this.transports.delete(tabId);
+    }
+    const state = this.states.get(tabId);
+    if (state && opts?.hibernate) {
+      this.states.set(tabId, hibernateTab(state));
+    }
   }
 
   setPermissionMode(tabId: string, permissionMode: TabSessionState['permissionMode']): void {

@@ -1189,6 +1189,38 @@ button, select, textarea, input {
   min-width: 0;
 }
 
+.status-mcp {
+  color: var(--text-muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  max-width: 46%;
+}
+
+.sys-card {
+  margin: 8px 0;
+  padding: 8px 10px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+  border-top: 1px dashed var(--border-subtle);
+  border-bottom: 1px dashed var(--border-subtle);
+}
+.sys-card-title {
+  color: var(--text-primary);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  margin-bottom: 4px;
+}
+.sys-card-list {
+  margin: 0 0 6px;
+  padding-left: 16px;
+}
+.sys-card-list li { margin: 1px 0; }
+.sys-card .pill-btn { margin-top: 2px; }
+
 .feed-divider {
   display: flex;
   flex-direction: column;

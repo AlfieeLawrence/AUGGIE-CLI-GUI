@@ -45,8 +45,12 @@ import { PendingApprovalsStore, shouldKeepStepsExpanded } from '../src/pendingAp
 import {
   aggregateReviewDiffTotals,
   nextReviewDockCollapsed,
-  reviewPathsAdded,
 } from '../src/reviewDock';
+import {
+  isLocalSlashAction,
+  parseLeadingSlashCommand,
+  routeLocalSlash,
+} from '../src/slashLocal';
 import {
   formatStepRows,
   type StepRowView,
@@ -877,6 +881,8 @@ actionCluster.append(slashBtn, stopBtn, sendBtn);
 footer.append(leftTools, spacer, actionCluster);
 
 const statusStrip = el('div', 'status-strip');
+const mcpStatusLabel = el('span', 'status-mcp', 'MCP: …');
+mcpStatusLabel.title = 'Configured MCP servers';
 const permSelect = el('select', 'flat-select status-perm') as HTMLSelectElement;
 permSelect.setAttribute('aria-label', 'Permission preset');
 permSelect.title =
@@ -901,7 +907,8 @@ costReadout.addEventListener('click', (e) => {
   renderCtxPopover();
 });
 const ctxBtn = costReadout; // reuse ctx popover trigger
-statusStrip.append(permSelect, statusDivider1, costReadout);
+const statusDividerMcp = el('span', 'status-div', '|');
+statusStrip.append(permSelect, statusDivider1, costReadout, statusDividerMcp, mcpStatusLabel);
 
 const ctxPopover = el('div', 'ctx-popover');
 ctxPopover.id = 'ctx-popover';
@@ -1142,11 +1149,22 @@ function isDuplicateSubmit(text: string, attachedFiles: string[]): boolean {
   return false;
 }
 
+/** `/restart-mcp`, `/restart-auggie`, and `/mcp` stay in the extension — never session/prompt. */
+function interceptLocalMcpSlash(text: string): boolean {
+  const parsed = parseLeadingSlashCommand(text);
+  if (!parsed || !isLocalSlashAction(parsed.name)) return false;
+  const action = routeLocalSlash(parsed.name);
+  if (action !== 'restart-mcp' && action !== 'mcp') return false;
+  post({ type: 'slash:action', action });
+  return true;
+}
+
 function dispatchTurnSend(
   text: string,
   attachedFiles: string[],
   attachments?: AttachmentChip[],
 ): void {
+  if (interceptLocalMcpSlash(text)) return;
   hideEmptyState();
   pinAndScrollToBottom();
   appendUserMessage(text, attachments);
@@ -1191,6 +1209,8 @@ function onSubmitPrompt(): void {
   textarea.value = '';
   clearComposerAttachments();
   autosize();
+
+  if (interceptLocalMcpSlash(text)) return;
 
   if (
     state.running &&
@@ -2632,6 +2652,7 @@ function renderReview(): void {
       currentlyCollapsed: state.isChangesDockCollapsed,
       userToggled: true,
     });
+    post({ type: 'review:expanded', expanded: !state.isChangesDockCollapsed });
     renderReview();
   });
 
@@ -2725,6 +2746,9 @@ function renderTabs(): void {
     label.addEventListener('click', () => {
       if (threadId === state.activeThreadId) return;
       state.activeThreadId = threadId;
+      state.review = [];
+      state.isChangesDockCollapsed = true;
+      renderReview();
       resetComposerTriggerDismissal();
       renderTabs();
       renderTerminalBanner();
@@ -2894,6 +2918,20 @@ function renderSettingsPanel(): void {
 
   // ── GENERAL ──────────────────────────────────────────────────────────────
   body.appendChild(el('div', 'settings-section-title', 'General'));
+
+  const restartBlock = el('div', 'settings-block');
+  const restartRow = el('div', 'settings-row settings-row-inline');
+  restartRow.appendChild(el('label', 'settings-label', 'Auggie CLI'));
+  const restartCli = el('button', 'pill-btn', 'Restart Auggie CLI') as HTMLButtonElement;
+  restartCli.type = 'button';
+  restartCli.title = 'Restart auggie in every tab and reload MCP servers';
+  restartCli.addEventListener('click', () => post({ type: 'agent:restartAll' }));
+  restartRow.appendChild(restartCli);
+  restartBlock.appendChild(restartRow);
+  restartBlock.appendChild(
+    el('div', 'settings-note', 'Reloads MCP servers from settings in every open tab.'),
+  );
+  body.appendChild(restartBlock);
 
   const fontBlock = el('div', 'settings-block');
   const fontRow = el('div', 'settings-row settings-row-inline');
@@ -4326,22 +4364,21 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       }
       break;
     case 'review:files': {
-      const previous = state.review;
+      if (msg.tabId && state.activeThreadId && msg.tabId !== state.activeThreadId) break;
       const next = msg.files;
-      const added = reviewPathsAdded(previous, next);
       state.review = next;
-      if (!next.length) {
+      if (typeof msg.expanded === 'boolean') {
+        state.isChangesDockCollapsed = !msg.expanded;
+      } else if (!next.length) {
         state.reviewOpen = false;
-        // Stay collapsed when empty — never auto-expand on next files.
         state.isChangesDockCollapsed = true;
-      } else {
-        // Host nextReviewDockCollapsed ignores newFilesAdded; user toggle only.
-        state.isChangesDockCollapsed = nextReviewDockCollapsed({
-          currentlyCollapsed: state.isChangesDockCollapsed,
-          newFilesAdded: added,
-        });
       }
       renderReview();
+      break;
+    }
+    case 'feed:system': {
+      if (msg.tabId && state.activeThreadId && msg.tabId !== state.activeThreadId) break;
+      appendSystemCard(msg);
       break;
     }
     case 'sessions:list':
@@ -4481,6 +4518,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         status: s.status,
         origin: s.origin,
       }));
+      mcpStatusLabel.textContent = msg.label || (state.mcp.length ? `MCP: ${state.mcp.map((s) => s.name).join(', ')}` : 'MCP: none');
       renderPanels();
       break;
     case 'files:results': {
@@ -4565,6 +4603,28 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
   }
 });
+
+function appendSystemCard(msg: Extract<HostToWebviewMessage, { type: 'feed:system' }>): void {
+  hideEmptyState();
+  const card = el('div', 'sys-card');
+  if (msg.kind === 'mcp' && msg.servers?.length) {
+    card.appendChild(el('div', 'sys-card-title', 'MCP servers'));
+    const list = el('ul', 'sys-card-list');
+    for (const server of msg.servers) {
+      const sources = server.sources.length ? ` · ${server.sources.join(', ')}` : '';
+      list.appendChild(el('li', '', `${server.name} · ${server.transport}${sources}`));
+    }
+    card.appendChild(list);
+    const restart = el('button', 'pill-btn', 'Restart Auggie CLI (/restart-mcp)') as HTMLButtonElement;
+    restart.type = 'button';
+    restart.addEventListener('click', () => post({ type: 'slash:action', action: 'restart-mcp' }));
+    card.appendChild(restart);
+  } else {
+    card.appendChild(el('div', 'sys-card-text', msg.text));
+  }
+  transcript.appendChild(card);
+  maybeAutoScrollTranscript();
+}
 
 function appendDivider(text: string, reason?: string): void {
   hideEmptyState();

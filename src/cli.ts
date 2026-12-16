@@ -93,6 +93,58 @@ export function killProcessTree(pid: number): void {
   }
 }
 
+export function isProcessAlive(pid: number): boolean {
+  if (!pid || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * SIGTERM, then SIGKILL if `isAlive` is still true after `graceMs`.
+ * Inject `term` / `kill` in tests so a real pid is never signalled.
+ */
+export async function terminateWithGrace(input: {
+  pid: number;
+  graceMs?: number;
+  isAlive: (pid: number) => boolean;
+  term: (pid: number) => void;
+  kill: (pid: number) => void;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+}): Promise<'exited' | 'killed' | 'noop'> {
+  const pid = input.pid;
+  if (!pid || pid <= 0) return 'noop';
+  const grace = input.graceMs ?? 2000;
+  const sleep = input.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  const now = input.now ?? Date.now;
+  input.term(pid);
+  const start = now();
+  while (input.isAlive(pid) && now() - start < grace) {
+    await sleep(50);
+  }
+  if (!input.isAlive(pid)) return 'exited';
+  input.kill(pid);
+  return 'killed';
+}
+
+/** SIGTERM the process tree, escalating to SIGKILL after 2s when it is still alive. */
+export async function terminateProcessTree(
+  pid: number,
+  opts?: { graceMs?: number },
+): Promise<'exited' | 'killed' | 'noop'> {
+  return terminateWithGrace({
+    pid,
+    graceMs: opts?.graceMs ?? 2000,
+    isAlive: isProcessAlive,
+    term: killProcessTree,
+    kill: escalateKillProcessTree,
+  });
+}
+
 export function escalateKillProcessTree(pid: number): void {
   if (!pid || pid <= 0) {
     return;

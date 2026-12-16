@@ -10,6 +10,7 @@ import { readOnlyToolsArg } from './auggieArgs';
 import { TabSessionManager } from './tabSessionManager';
 import {
   allowToolInHomeSettings,
+  augmentSettingsPaths,
   allowToolInWorkspaceLocal,
   listLocalToolPermissions,
   loadAugmentSettings,
@@ -25,6 +26,7 @@ import {
   isExecuteToolMeta,
   localSettingsRelPath,
   projectAugmentConfigRisk,
+  resolveMcpServerOrigins,
   shouldWarnLocalSettingsNotGitignored,
 } from './mcpGuardrails';
 import {
@@ -125,9 +127,26 @@ import {
   discoverSlashCommands,
   isLocalSlashAction,
   parseLeadingSlashCommand,
+  routeLocalSlash,
   setAcpAvailableCommands,
   type SlashCommand,
 } from './slashCommands';
+import {
+  changedFilesToSnapshots,
+  overlappingChangedPaths,
+  refreshTrackedLineStats,
+  snapshotsToChangedFiles,
+  type CliRestartTab,
+  planRestartAllAuggie,
+} from './changeMonitor';
+import {
+  buildMcpInventory,
+  collectConfigTomlRefs,
+  formatMcpRestartNotice,
+  formatMcpServerLine,
+  type McpServerCard,
+} from './mcpInventory';
+import { extractActiveTomlSourceIds, formatMcpStatusLabel } from './tomlSources';
 import {
   cleanupAllAttachmentTemp,
   cleanupTabAttachments,
@@ -252,10 +271,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private sessions?: SessionService;
   private review?: WorkspaceReview;
   /**
-   * In-memory pending Keep/Undo snapshots per UI thread.
-   * Never written to workspaceState/disk — closing VS Code auto-keeps edits.
+   * Tab whose snapshots are currently loaded in `review`.
+   * Watcher emits must persist here — never onto whichever tab happens to be visible.
    */
-  private readonly reviewByThread = new Map<string, Map<string, TrackedChange>>();
+  private reviewOwnerTabId?: string;
   /** Unanswered ACP approvals keyed by UI thread — survives tab/sidebar switches. */
   private readonly approvalsByThread = new ThreadApprovalsRegistry();
   /** At most one blank in-memory tab — never written to History until first send. */
@@ -346,7 +365,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.readSettingsIntoState();
     // Permission policy reads the running/active tab's mode without respawning ACP.
     setActivePermissionModeGetter(() => this.permissionModeForPolicy());
-    // auggie-before:// reads ONLY tracker/reviewByThread baselines — never a side cache.
+    // auggie-before:// reads ONLY the live tracker and per-tab changedFiles baselines.
     setBaselineAuthority((rel, threadId) => this.resolveBaselineAuthority(rel, threadId));
     bindReviewDiagLogger((event, detail) => acpLog.info(event, detail));
     this.terminalCloseSub = vscode.window.onDidCloseTerminal((term) => {
@@ -884,15 +903,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.activeThreadId = draft.id;
     this.ensureTabOpen(draft.id);
     if (created) {
-      this.reviewByThread.set(draft.id, new Map());
+      this.tabSessions.ensureState({
+        tabId: draft.id,
+        workspaceRoot: this.workspaceRoot() || '',
+        title: draft.title,
+      });
+      this.tabSessions.clearChangedFiles(draft.id);
       // New draft always seeds from current Settings defaults.
       this.activateTabComposer(draft.id, { forceDefaults: true });
     } else {
       this.activateTabComposer(draft.id);
     }
-    this.review?.setActiveThreadId(draft.id);
-    this.review?.importSnapshots(this.reviewByThread.get(draft.id) ?? new Map());
-    this.post({ type: 'review:files', files: this.review?.listPending() ?? [] });
+    this.loadTabReview(draft.id);
+    this.postReviewFiles(draft.id);
     // Draft tabs do not start ACP yet — first turn:send promotes + opens THIS tab's session.
     this.activeSessionId = undefined;
     this.freshContext = false;
@@ -1006,41 +1029,37 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /**
    * Single baseline authority for `auggie-before://`.
    * Prefers the live WorkspaceReview tracker when it owns the thread so Keep
-   * advances are visible before reviewByThread export completes.
+   * advances are visible before the tab monitor export completes.
    */
   private resolveBaselineAuthority(
     relPath: string,
     threadId?: string,
   ): string | undefined {
     const key = normalizeRel(relPath);
-    if (this.review && (!threadId || threadId === this.activeThreadId)) {
+    const liveOwner = this.reviewOwnerTabId || this.activeThreadId;
+    if (this.review && (!threadId || threadId === liveOwner)) {
       const live = this.review.getBaselineText(key);
       if (live != null) {
         return live;
       }
     }
+    const fromRecord = (before: string | null, created: boolean): string | undefined => {
+      if (before != null) return before;
+      if (created) return '';
+      return undefined;
+    };
     if (threadId) {
-      const snap = this.reviewByThread.get(threadId)?.get(key);
+      const snap = this.tabSessions.getState(threadId)?.changedFiles.get(key);
       if (snap) {
-        if (snap.before != null) {
-          return snap.before;
-        }
-        if (snap.createdThisTurn) {
-          return '';
-        }
+        const text = fromRecord(snap.before, snap.createdThisTurn);
+        if (text != null) return text;
       }
     }
-    for (const snaps of this.reviewByThread.values()) {
-      const snap = snaps.get(key);
-      if (!snap) {
-        continue;
-      }
-      if (snap.before != null) {
-        return snap.before;
-      }
-      if (snap.createdThisTurn) {
-        return '';
-      }
+    for (const state of this.tabSessions.listStates()) {
+      const snap = state.changedFiles.get(key);
+      if (!snap) continue;
+      const text = fromRecord(snap.before, snap.createdThisTurn);
+      if (text != null) return text;
     }
     return this.review?.getBaselineText(key);
   }
@@ -1167,7 +1186,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       readTextFile: (params) =>
         this.review?.handleFsReadTextFile(params) ?? Promise.resolve({ content: '' }),
       writeTextFile: async (params) => {
-        await this.review?.handleFsWriteTextFile(params.path, params.content);
+        await this.attributeReview(threadId, async () => {
+          await this.review?.handleFsWriteTextFile(params.path, params.content);
+        });
         return {};
       },
     });
@@ -1401,6 +1422,176 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /**
+   * Terminate every tab's auggie --acp child (SIGTERM, SIGKILL after 2s),
+   * respawn the active tab on its sessionId, and hibernate the rest so the
+   * next focus or prompt loads MCP config fresh.
+   */
+  async restartAllAuggieProcesses(opts?: { announce?: boolean }): Promise<void> {
+    await this.ensureStarted();
+    const activeId = this.activeThreadId;
+    for (const id of this.getOpenTabIds()) {
+      this.tabSessions.ensureState({
+        tabId: id,
+        workspaceRoot: this.workspaceRoot() || '',
+        title: this.resolveThread(id)?.title,
+        sessionId: resumeTargetForThread(this.resolveThread(id)?.nativeSessionId),
+        isReadOnly: this.isTabReadOnly(id),
+        permissionMode: this.permissionModeForTab(id),
+      });
+    }
+    const tabs: CliRestartTab[] = this.tabSessions.listStates().map((s) => ({
+      tabId: s.tabId,
+      active: s.tabId === activeId,
+      hasTransport: Boolean(this.tabSessions.getTransport(s.tabId)),
+      everSpawned: s.everSpawned,
+      sessionId: s.sessionId,
+      permissionMode: s.permissionMode,
+      pendingQueue: s.pendingQueue,
+      changedFilePaths: [...s.changedFiles.keys()],
+      explicitlyAllowedPaths: [...s.explicitlyAllowedPaths],
+      filesChangedExpanded: s.filesChangedExpanded,
+      hibernated: s.hibernated,
+    }));
+    const plan = planRestartAllAuggie(tabs);
+    void vscode.window.setStatusBarMessage('Auggie: Restarting CLI…', 2500);
+    try {
+      for (const tabId of plan.terminateTabIds) {
+        this.tabStartPromises.delete(tabId);
+        this.approvalsByThread.clearThread(tabId);
+        this.tabSessions.setPendingApproval(tabId, false);
+        await this.tabSessions.shutdownTransport(tabId, {
+          hibernate: plan.hibernateTabIds.includes(tabId),
+        });
+      }
+      for (const tabId of plan.hibernateTabIds) {
+        if (!plan.terminateTabIds.includes(tabId)) {
+          await this.tabSessions.shutdownTransport(tabId, { hibernate: true });
+        }
+      }
+      if (plan.respawnTabId) {
+        const native = resumeTargetForThread(
+          this.resolveThread(plan.respawnTabId)?.nativeSessionId,
+        );
+        if (native) this.tabSessions.setSessionId(plan.respawnTabId, native);
+        this.tabStartPromises.delete(plan.respawnTabId);
+        await this.ensureTabTransport(plan.respawnTabId);
+        const spawned = this.tabSessions.getTransport(plan.respawnTabId);
+        const sid = spawned?.nativeSessionId;
+        if (sid) {
+          this.threads.bindNativeSession(plan.respawnTabId, sid);
+          this.tabSessions.setSessionId(plan.respawnTabId, sid);
+          if (plan.respawnTabId === this.activeThreadId) this.activeSessionId = sid;
+        }
+      }
+      const cards = await this.discoverMcpCards(5_000);
+      await this.publishMcpStatus(cards);
+      this.pushTabAttention(true);
+      this.postTurnState('idle');
+      if (opts?.announce && activeId) {
+        this.post({
+          type: 'feed:system',
+          tabId: activeId,
+          kind: 'notice',
+          text: formatMcpRestartNotice(cards),
+        });
+      }
+      void vscode.window.setStatusBarMessage('Auggie: CLI restarted', 2500);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'error:banner', message: `Restart failed: ${message}`, recoverable: true });
+      void vscode.window.showErrorMessage(`Auggie restart failed: ${message}`);
+    }
+  }
+
+  private async showMcpStatusCard(): Promise<void> {
+    const tabId = this.activeThreadId;
+    if (!tabId) return;
+    await this.ensureStarted();
+    let cards: McpServerCard[] = [];
+    try {
+      cards = await this.discoverMcpCards(5_000);
+      await this.publishMcpStatus(cards);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      cards = [];
+      this.post({
+        type: 'feed:system',
+        tabId,
+        kind: 'notice',
+        text: `MCP status failed: ${message}`,
+      });
+      return;
+    }
+    const lines = cards.length
+      ? cards.map((s) => formatMcpServerLine(s)).join('\n')
+      : 'No MCP servers configured.';
+    this.post({
+      type: 'feed:system',
+      tabId,
+      kind: 'mcp',
+      text: lines,
+      servers: cards,
+    });
+  }
+
+  private readMcpSettingsDocs(): { docs: unknown[]; tomlByPath: Record<string, string> } {
+    const paths = augmentSettingsPaths(this.workspaceRoot());
+    const docs: unknown[] = [];
+    const refs = new Set<string>();
+    for (const file of [paths.homePath, paths.workspacePath, paths.localPath]) {
+      if (!file) continue;
+      const doc = readJsoncFile(file);
+      if (!doc) continue;
+      docs.push(doc);
+      for (const ref of collectConfigTomlRefs(doc)) refs.add(ref);
+    }
+    const tomlByPath: Record<string, string> = {};
+    for (const ref of refs) {
+      try {
+        tomlByPath[ref] = fs.readFileSync(ref, 'utf8');
+      } catch {
+        // missing config file — skip
+      }
+    }
+    return { docs, tomlByPath };
+  }
+
+  private async discoverMcpCards(timeoutMs: number): Promise<McpServerCard[]> {
+    const { docs, tomlByPath } = this.readMcpSettingsDocs();
+    let cliNames: string[] = [];
+    if (this.sessions) {
+      try {
+        const listed = await this.sessions.listMcpServers(timeoutMs);
+        cliNames = listed.map((s) => s.name);
+      } catch {
+        cliNames = [];
+      }
+    }
+    // Touch source ids so a comment-only toml cannot leak into the card via a raw read.
+    for (const toml of Object.values(tomlByPath)) extractActiveTomlSourceIds(toml);
+    return buildMcpInventory({ settingsDocs: docs, tomlByPath, cliNames });
+  }
+
+  private async publishMcpStatus(cards: McpServerCard[]): Promise<void> {
+    const origins = resolveMcpServerOrigins(this.workspaceRoot());
+    const sourceIds = cards.flatMap((c) => c.sources);
+    this.post({
+      type: 'mcp:status',
+      label: formatMcpStatusLabel({
+        serverNames: cards.map((c) => c.name),
+        sourceIds,
+      }),
+      servers: cards.map((c) => ({
+        name: c.name,
+        status: 'configured',
+        origin: origins.get(c.name),
+        transport: c.transport,
+        sources: c.sources,
+      })),
+    });
+  }
+
   /** New draft tab restricted to read-only built-in tools (read, grep, find, ls). */
   async newReadOnlyTask(): Promise<void> {
     // At most one blank draft: refocus an existing read-only draft, otherwise replace a
@@ -1423,20 +1614,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.syncActiveTabPrefsFromComposer();
     this.activeThreadId = draft.id;
     this.ensureTabOpen(draft.id);
-    this.reviewByThread.set(draft.id, new Map());
-    this.activateTabComposer(draft.id, { forceDefaults: true });
-    this.review?.setActiveThreadId(draft.id);
-    this.review?.importSnapshots(new Map());
-    this.activeSessionId = undefined;
-    this.freshContext = false;
-    this.lastRouteReason = undefined;
     this.tabSessions.ensureState({
       tabId: draft.id,
       workspaceRoot: this.workspaceRoot() || '',
       title: draft.title,
       isReadOnly: true,
     });
-    this.post({ type: 'review:files', files: [] });
+    this.tabSessions.clearChangedFiles(draft.id);
+    this.activateTabComposer(draft.id, { forceDefaults: true });
+    this.loadTabReview(draft.id);
+    this.activeSessionId = undefined;
+    this.freshContext = false;
+    this.lastRouteReason = undefined;
+    this.postReviewFiles(draft.id);
     this.pushThreads();
     this.post({ type: 'thread:show', thread: this.toThreadSummary(draft), freshContext: false });
     this.syncApprovalsForActiveThread();
@@ -1522,19 +1712,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.review?.dispose();
       this.review = new WorkspaceReview(root);
       this.review.setOnChange((files) => {
-        if (this.activeThreadId && this.review) {
-          // Keep the in-memory full snapshot (with baselines) for this thread only.
-          this.reviewByThread.set(this.activeThreadId, this.review.exportSnapshots());
-        }
-        this.post({ type: 'review:files', files });
+        this.persistReviewOwner();
+        const owner = this.reviewOwnerTabId || this.activeThreadId;
+        this.postReviewFiles(owner, files);
+      });
+      this.review.setOnForeignDiskChange((key, after) => {
+        this.refreshForeignTrackedPath(key, after);
       });
       this.review.setOnDirtyConflict(({ path: rel, absPath }) => {
         void this.notifyDirtyEditorConflict(rel, absPath);
       });
       // Reload only restores this VS Code session's in-memory map — never disk.
       if (this.activeThreadId) {
-        this.review.setActiveThreadId(this.activeThreadId);
-        this.review.importSnapshots(this.reviewByThread.get(this.activeThreadId));
+        this.loadTabReview(this.activeThreadId);
       }
 
       await this.refreshModels({ applyDefaults: true });
@@ -1603,7 +1793,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           await tabTransport?.stop();
           if (stopId) {
             const ctx = this.turnCtx(stopId);
-            await this.review?.endTurn([...ctx.editPaths]);
+            await this.attributeReview(stopId, async () => {
+              await this.review?.endTurn([...ctx.editPaths]);
+            });
             ctx.editPaths.clear();
             this.finalizeAssistantTurn(stopId);
             this.tabSessions.setTurning(stopId, false);
@@ -1618,6 +1810,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'agent:restart':
           await this.restartActiveAgentAndMcps();
           break;
+        case 'agent:restartAll':
+          await this.restartAllAuggieProcesses({ announce: true });
+          break;
+        case 'review:expanded': {
+          const tabId = this.activeThreadId;
+          if (tabId) this.tabSessions.setFilesChangedExpanded(tabId, Boolean(msg.expanded));
+          break;
+        }
         case 'thread:newReadOnly':
           await this.newReadOnlyTask();
           break;
@@ -1735,8 +1935,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Credit safety: local GUI slash actions never reach ACP session/prompt.
     const leading = parseLeadingSlashCommand(msg.text || '');
     if (leading && isLocalSlashAction(leading.name)) {
-      const action = leading.name as 'new' | 'clear' | 'fork' | 'terminal' | 'export';
-      await this.handleSlashAction(action, this.activeThreadId);
+      const action = routeLocalSlash(leading.name);
+      if (action === 'restart-mcp') {
+        await this.restartAllAuggieProcesses({ announce: true });
+        return;
+      }
+      if (action === 'mcp') {
+        await this.showMcpStatusCard();
+        return;
+      }
+      if (action) {
+        await this.handleSlashAction(action, this.activeThreadId);
+      }
       return;
     }
 
@@ -2033,7 +2243,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       ...(messageAttachments.length ? { attachments: messageAttachments } : {}),
     });
     this.pushThreads();
-    await this.review?.startTurn({ attachedPaths: attachedAbs });
+    await this.attributeReview(threadId, async () => {
+      await this.review?.startTurn({ attachedPaths: attachedAbs });
+    });
     this.maybeHintUnsavedActiveEditor();
     this.postTurnState('running', decision.reason);
 
@@ -2099,15 +2311,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.lastAssistantTimestampMs = Date.now();
       }
       this.finalizeAssistantTurn(threadId);
-      await this.review?.endTurn([...turn.editPaths]);
+      await this.attributeReview(threadId, async () => {
+        await this.review?.endTurn([...turn.editPaths]);
+      });
       turn.editPaths.clear();
-      // Persist review under the thread that owned the turn (may not be visible).
-      if (this.review) {
-        this.reviewByThread.set(threadId, this.review.exportSnapshots());
-      }
-      if (this.activeThreadId === threadId) {
-        this.post({ type: 'review:files', files: this.review?.listPending() ?? [] });
-      }
       const nativeId = tabTransport.nativeSessionId;
       this.threads.bindNativeSession(threadId, nativeId);
       if (nativeId) this.tabSessions.setSessionId(threadId, nativeId);
@@ -2563,7 +2770,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async handleSlashAction(
-    action: 'new' | 'clear' | 'compact' | 'fork' | 'terminal' | 'export',
+    action: import('./types').LocalSlashAction,
     activeTabId?: string,
   ): Promise<void> {
     switch (action) {
@@ -2584,6 +2791,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       case 'export':
         await this.exportActiveSession(activeTabId);
+        break;
+      case 'restart-mcp':
+        await this.restartAllAuggieProcesses({ announce: true });
+        break;
+      case 'mcp':
+        await this.showMcpStatusCard();
         break;
       default:
         break;
@@ -2608,10 +2821,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.activeEffort = prefs.effort || this.activeEffort;
         this.permissionPreset = prefs.permissionMode || this.permissionPreset;
       }
-      if (this.review) {
-        this.review.setActiveThreadId(id);
-        this.review.importSnapshots(this.reviewByThread.get(id));
-        this.pushReviewForActiveThread();
+      this.loadTabReview(id);
+      this.pushReviewForActiveThread();
+      const focused = this.tabSessions.getState(id);
+      if (focused?.hibernated && (focused.everSpawned || focused.sessionId)) {
+        void this.ensureTabTransport(id).catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          this.post({
+            type: 'error:banner',
+            message: `Could not resume Auggie in this tab: ${message}`,
+            recoverable: true,
+          });
+        });
       }
     }
     // Always re-push the per-tab Terminal banner for the visible tab.
@@ -2678,8 +2899,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.syncExplicitPathsToTransport(forked.id);
     this.activeSessionId = forkTransport.nativeSessionId;
     this.ensureTabOpen(forked.id);
-    this.reviewByThread.set(forked.id, new Map());
-    this.review?.importSnapshots(new Map());
+    this.tabSessions.clearChangedFiles(forked.id);
+    this.loadTabReview(forked.id);
     this.threads.bindNativeSession(forked.id, this.activeSessionId);
 
     // Preserve model / Auto profile + permission preset on the fork tab.
@@ -2750,8 +2971,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     this.persistActiveReview();
-    this.reviewByThread.set(threadId, new Map());
-    this.review?.importSnapshots(new Map());
+    this.tabSessions.clearChangedFiles(threadId);
+    this.loadTabReview(threadId);
     this.approvalsByThread.clearThread(threadId);
     const clearTransport = this.tabSessions.getTransport(threadId);
     const clearState = this.tabSessions.getState(threadId);
@@ -3101,8 +3322,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // Closed → History reopen: no map entry → seed defaults. Still-open: restore.
       this.activateTabComposer(thread.id);
       // Swap in this thread's in-memory review (or empty) so Session A never leaks into B.
-      this.review?.setActiveThreadId(thread.id);
-      this.review?.importSnapshots(this.reviewByThread.get(thread.id) ?? new Map());
+      this.loadTabReview(thread.id);
+      const incoming = this.tabSessions.getState(thread.id);
+      if (incoming?.hibernated && this.ready && (incoming.everSpawned || incoming.sessionId)) {
+        void this.ensureTabTransport(thread.id).catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          acpLog.warn('hibernated tab respawn failed', { threadId: thread.id, message });
+        });
+      }
       // A background tab may have streamed while hidden — repaint from the store.
       this.flushLiveTurnToStore(thread.id);
       // Always paint UI history first — native ACP resume is best-effort on 1.x.
@@ -3322,7 +3549,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     this.threads.remove(threadId);
-    this.reviewByThread.delete(threadId);
+    this.tabSessions.clearChangedFiles(threadId);
     this.approvalsByThread.clearThread(threadId);
     this.closeTab(threadId);
     if (this.activeThreadId === threadId) {
@@ -3334,7 +3561,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.ensureTabOpen(nextStored.id);
         this.activeSessionId = nextStored.nativeSessionId;
         this.freshContext = false;
-        this.review?.importSnapshots(this.reviewByThread.get(nextStored.id) ?? new Map());
+        this.loadTabReview(nextStored.id);
         this.post({
           type: 'thread:show',
           thread: this.toThreadSummary(nextStored),
@@ -3366,14 +3593,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     if (op === 'keep' || op === 'undo') {
-      this.review.setActiveThreadId(this.activeThreadId);
-      if (op === 'keep') {
-        await this.review.keep(paths);
-      } else {
-        await this.review.undo(paths);
+      const tabId = this.activeThreadId;
+      if (!tabId) return;
+      const owned = [...(this.tabSessions.getState(tabId)?.changedFiles.keys() ?? [])];
+      const targets = paths?.length
+        ? paths.filter((p) => owned.includes(normalizeRel(p)))
+        : owned;
+      if (!targets.length) {
+        this.pushReviewForActiveThread();
+        return;
       }
-      this.persistActiveReview();
-      this.pushReviewForActiveThread();
+      if (op === 'undo') {
+        const overlaps = this.overlapWarningTargets(tabId, targets);
+        if (!(await this.confirmRevertOverlaps(overlaps))) return;
+      }
+      await this.attributeReview(tabId, async () => {
+        if (op === 'keep') await this.review?.keep(targets);
+        else await this.review?.undo(targets);
+      });
       await this.refreshPendingReviewContext();
     }
   }
@@ -3464,24 +3701,68 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return { relPath, threadId };
   }
 
+  private trackedFromTab(tabId: string, key: string): TrackedChange | undefined {
+    const rec = this.tabSessions.getState(tabId)?.changedFiles.get(key);
+    if (!rec) return undefined;
+    return {
+      path: rec.path,
+      status: rec.status,
+      before: rec.before,
+      after: rec.after,
+      createdThisTurn: rec.createdThisTurn,
+      deletedThisTurn: rec.deletedThisTurn,
+    };
+  }
+
   private findPendingOwner(
     relPath: string,
   ): { threadId: string; change: TrackedChange } | undefined {
     const key = normalizeRel(relPath);
     if (this.activeThreadId) {
-      const activeMap = this.reviewByThread.get(this.activeThreadId);
-      const activeChange = activeMap?.get(key) ?? this.review?.getChange(key);
+      const live =
+        this.reviewOwnerTabId === this.activeThreadId
+          ? this.review?.getChange(key)
+          : undefined;
+      const activeChange = live ?? this.trackedFromTab(this.activeThreadId, key);
       if (activeChange) {
         return { threadId: this.activeThreadId, change: activeChange };
       }
     }
-    for (const [threadId, snapshots] of this.reviewByThread) {
-      const change = snapshots.get(key);
-      if (change) {
-        return { threadId, change };
-      }
+    for (const state of this.tabSessions.listStates()) {
+      const change = this.trackedFromTab(state.tabId, key);
+      if (change) return { threadId: state.tabId, change };
     }
     return undefined;
+  }
+
+  private overlapWarningTargets(
+    tabId: string,
+    paths: readonly string[],
+  ): Array<{ tabId: string; title: string; paths: string[] }> {
+    return overlappingChangedPaths(
+      this.tabSessions.listStates().map((s) => ({
+        tabId: s.tabId,
+        title: s.title,
+        paths: [...s.changedFiles.keys()],
+      })),
+      tabId,
+      paths,
+    );
+  }
+
+  private async confirmRevertOverlaps(
+    overlaps: Array<{ tabId: string; title: string; paths: string[] }>,
+  ): Promise<boolean> {
+    if (!overlaps.length) return true;
+    const detail = overlaps
+      .map((o) => `${o.title} (${o.paths.join(', ')})`)
+      .join('; ');
+    const choice = await vscode.window.showWarningMessage(
+      `Another tab also edited ${detail}. Reverting will overwrite those edits.`,
+      { modal: true },
+      'Revert',
+    );
+    return choice === 'Revert';
   }
 
   private async applyReviewFileAction(
@@ -3497,28 +3778,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!thread) {
       return;
     }
-    const prevActive = this.activeThreadId;
-    this.persistActiveReview();
-    this.review.setActiveThreadId(thread);
-    this.review.importSnapshots(this.reviewByThread.get(thread) ?? new Map());
-
-    if (op === 'keep') {
-      await this.review.keep([relPath]);
-    } else {
-      await this.review.undo([relPath]);
+    if (op === 'undo') {
+      const overlaps = this.overlapWarningTargets(thread, [relPath]);
+      if (!(await this.confirmRevertOverlaps(overlaps))) return;
     }
-
-    this.reviewByThread.set(thread, this.review.exportSnapshots());
+    await this.attributeReview(thread, async () => {
+      if (op === 'keep') await this.review?.keep([relPath]);
+      else await this.review?.undo([relPath]);
+    });
     await this.closeReviewDiffIfActive(relPath);
-
-    if (prevActive && prevActive !== thread) {
-      this.review.setActiveThreadId(prevActive);
-      this.review.importSnapshots(this.reviewByThread.get(prevActive) ?? new Map());
-    } else {
-      this.review.setActiveThreadId(thread);
-    }
-    // Always emit so the Change Tracker dock updates immediately after Keep/Undo File.
-    this.pushReviewForActiveThread();
     await this.refreshPendingReviewContext();
   }
 
@@ -3603,16 +3871,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     // Live-sync never creates new pending entries — only recomputes already-tracked files.
+    const key = normalizeRel(rel);
     const owners: string[] = [];
-    for (const [threadId, snapshots] of this.reviewByThread) {
-      if (snapshots.has(normalizeRel(rel))) {
-        owners.push(threadId);
-      }
+    for (const state of this.tabSessions.listStates()) {
+      if (state.changedFiles.has(key)) owners.push(state.tabId);
     }
-    if (this.activeThreadId && this.review.getChange(rel)) {
-      if (!owners.includes(this.activeThreadId)) {
-        owners.push(this.activeThreadId);
-      }
+    if (this.activeThreadId && this.review.getChange(rel) && !owners.includes(this.activeThreadId)) {
+      owners.push(this.activeThreadId);
     }
     if (!owners.length) {
       await this.refreshPendingReviewContext();
@@ -3632,17 +3897,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       })();
 
     const prevActive = this.activeThreadId;
-    this.persistActiveReview();
+    this.persistReviewOwner();
     for (const threadId of owners) {
-      this.review.setActiveThreadId(threadId);
-      this.review.importSnapshots(this.reviewByThread.get(threadId) ?? new Map());
+      this.loadTabReview(threadId);
       this.review.refreshAfterFromLive(rel, live);
-      this.reviewByThread.set(threadId, this.review.exportSnapshots());
+      this.persistReviewOwner();
     }
-    if (prevActive) {
-      this.review.setActiveThreadId(prevActive);
-      this.review.importSnapshots(this.reviewByThread.get(prevActive) ?? new Map());
-    }
+    if (prevActive) this.loadTabReview(prevActive);
     this.pushReviewForActiveThread();
     await this.refreshPendingReviewContext();
   }
@@ -3663,10 +3924,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /** Files currently pending review (any open thread) — for CodeLens. */
   listAllPendingReviewPaths(): string[] {
     const out = new Set<string>();
-    for (const snapshots of this.reviewByThread.values()) {
-      for (const key of snapshots.keys()) {
-        out.add(key);
-      }
+    for (const state of this.tabSessions.listStates()) {
+      for (const key of state.changedFiles.keys()) out.add(key);
     }
     if (this.review) {
       for (const f of this.review.listPending()) {
@@ -3945,28 +4204,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       ? {
           threadId,
           change:
-            this.reviewByThread.get(threadId)?.get(normalizeRel(relPath)) ??
-            (this.activeThreadId === threadId ? this.review.getChange(relPath) : undefined),
+            this.trackedFromTab(threadId, normalizeRel(relPath)) ??
+            (this.reviewOwnerTabId === threadId ? this.review.getChange(relPath) : undefined),
         }
       : this.findPendingOwner(relPath);
     if (!owner?.change) {
       return;
     }
-    const prevActive = this.activeThreadId;
-    this.persistActiveReview();
-    this.review.setActiveThreadId(owner.threadId);
-    this.review.importSnapshots(this.reviewByThread.get(owner.threadId) ?? new Map());
-    const liveChange = this.review.getChange(relPath) ?? owner.change;
-    await fn(liveChange);
-    // Persist immediately so auggie-before authority / live-sync cannot reload a pre-Keep snapshot.
-    this.reviewByThread.set(owner.threadId, this.review.exportSnapshots());
-    if (prevActive && prevActive !== owner.threadId) {
-      this.review.setActiveThreadId(prevActive);
-      this.review.importSnapshots(this.reviewByThread.get(prevActive) ?? new Map());
-    } else {
-      this.review.setActiveThreadId(owner.threadId);
-    }
-    this.pushReviewForActiveThread();
+    await this.attributeReview(owner.threadId, async () => {
+      const liveChange = this.review?.getChange(relPath) ?? owner.change;
+      if (this.review && liveChange) await fn(liveChange);
+    });
     await this.refreshPendingReviewContext();
   }
 
@@ -4099,7 +4347,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (this.draftThread?.id !== threadId) {
       return;
     }
-    this.reviewByThread.delete(threadId);
+    this.tabSessions.clearChangedFiles(threadId);
     this.approvalsByThread.clearThread(threadId);
     this.draftThread = undefined;
   }
@@ -4626,14 +4874,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     try {
-      const servers = await this.sessions.listMcpServers();
-      this.post({ type: 'mcp:status', servers });
+      const cards = await this.discoverMcpCards(5_000);
+      await this.publishMcpStatus(cards);
       const risk = projectAugmentConfigRisk(this.workspaceRoot());
       if (risk.warning) {
         this.post({ type: 'mcp:warning', message: risk.warning });
       }
     } catch {
-      this.post({ type: 'mcp:status', servers: [] });
+      this.post({ type: 'mcp:status', servers: [], label: 'MCP: none' });
     }
   }
 
@@ -4716,25 +4964,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     oldText?: string | null;
     newText?: string | null;
   }, ownerThreadId?: string): Promise<void> {
-    if (!this.review) return;
-    if (hint.phase === 'start') {
-      await this.review.snapshotPath(hint.path, `acp-tool:${hint.kind || 'edit'}`);
-      this.trackEditedPath(hint.path, ownerThreadId);
-      this.turnCtx(ownerThreadId || this.activeThreadId || 'tab').hasMutatingTool = true;
-      return;
-    }
-    if (hint.phase === 'diff') {
-      await this.review.seedFromDiff({
-        rawPath: hint.path,
-        oldText: hint.oldText,
-        newText: hint.newText,
-        source: 'acp-diff',
-      });
-      this.trackEditedPath(hint.path);
-      return;
-    }
-    await this.review.recomputeFile(hint.path);
-    this.trackEditedPath(hint.path);
+    const owner = ownerThreadId || this.activeThreadId;
+    if (!this.review || !owner) return;
+    await this.attributeReview(owner, async () => {
+      if (hint.phase === 'start') {
+        await this.review?.snapshotPath(hint.path, `acp-tool:${hint.kind || 'edit'}`);
+        this.trackEditedPath(hint.path, owner);
+        this.turnCtx(owner).hasMutatingTool = true;
+        return;
+      }
+      if (hint.phase === 'diff') {
+        await this.review?.seedFromDiff({
+          rawPath: hint.path,
+          oldText: hint.oldText,
+          newText: hint.newText,
+          source: 'acp-diff',
+        });
+        this.trackEditedPath(hint.path, owner);
+        return;
+      }
+      await this.review?.recomputeFile(hint.path);
+      this.trackEditedPath(hint.path, owner);
+    });
   }
 
   /** Same canonicalize key as Change Review pending map / step rail. */
@@ -4793,10 +5044,100 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private persistActiveReview(): void {
-    if (!this.activeThreadId || !this.review) {
-      return;
+    const owner = this.reviewOwnerTabId || this.activeThreadId;
+    if (!owner || !this.review) return;
+    const previous = this.reviewOwnerTabId;
+    this.reviewOwnerTabId = owner;
+    this.persistReviewOwner();
+    this.reviewOwnerTabId = previous ?? owner;
+  }
+
+  /** Copy the live tracker into the tab that currently owns it. */
+  private persistReviewOwner(): void {
+    const owner = this.reviewOwnerTabId || this.activeThreadId;
+    if (!owner || !this.review) return;
+    if (!this.tabSessions.getState(owner)) {
+      this.tabSessions.ensureState({
+        tabId: owner,
+        workspaceRoot: this.workspaceRoot() || '',
+      });
     }
-    this.reviewByThread.set(this.activeThreadId, this.review.exportSnapshots());
+    const prev = this.tabSessions.getState(owner);
+    this.tabSessions.setChangeMonitor(owner, {
+      changedFiles: snapshotsToChangedFiles(this.review.exportSnapshots()),
+      filesChangedExpanded: prev?.filesChangedExpanded ?? false,
+    });
+  }
+
+  /** Load one tab's change monitor into the shared Keep/Undo engine. */
+  private loadTabReview(tabId: string): void {
+    if (!tabId) return;
+    this.tabSessions.ensureState({
+      tabId,
+      workspaceRoot: this.workspaceRoot() || '',
+    });
+    this.reviewOwnerTabId = tabId;
+    this.review?.setActiveThreadId(tabId);
+    this.review?.importSnapshots(
+      changedFilesToSnapshots(this.tabSessions.getState(tabId)?.changedFiles),
+    );
+  }
+
+  /**
+   * Run a review mutation against `ownerTabId` even when another tab is visible,
+   * then restore the visible tab's tracker so its dock cannot absorb the edit.
+   */
+  private async attributeReview<T>(ownerTabId: string, fn: () => Promise<T>): Promise<T> {
+    const visible = this.activeThreadId;
+    this.persistReviewOwner();
+    const loaded = this.reviewOwnerTabId;
+    if (loaded !== ownerTabId) {
+      this.loadTabReview(ownerTabId);
+    } else {
+      this.reviewOwnerTabId = ownerTabId;
+    }
+    try {
+      return await fn();
+    } finally {
+      this.persistReviewOwner();
+      if (visible && visible !== ownerTabId) {
+        this.loadTabReview(visible);
+        this.postReviewFiles(ownerTabId);
+        this.postReviewFiles(visible);
+      } else {
+        this.postReviewFiles(ownerTabId);
+      }
+    }
+  }
+
+  /** Watcher refresh for paths already registered on a non-loaded tab. */
+  private refreshForeignTrackedPath(key: string, after: string | null): void {
+    const loaded = this.reviewOwnerTabId || this.activeThreadId;
+    for (const state of this.tabSessions.listStates()) {
+      if (state.tabId === loaded) continue;
+      const refreshed = refreshTrackedLineStats(state.changedFiles, key, after);
+      if (!refreshed.updated) continue;
+      this.tabSessions.setChangeMonitor(state.tabId, { changedFiles: refreshed.changedFiles });
+    }
+  }
+
+  private postReviewFiles(tabId: string | undefined, files?: import('./types').ReviewFile[]): void {
+    const id = tabId || this.activeThreadId;
+    const expanded = id ? Boolean(this.tabSessions.getState(id)?.filesChangedExpanded) : false;
+    const payload =
+      files ??
+      (id && id === (this.reviewOwnerTabId || this.activeThreadId)
+        ? (this.review?.listPending() ?? [])
+        : []);
+    this.post({
+      type: 'review:files',
+      tabId: id,
+      files: payload,
+      expanded,
+    });
+    if (!id || id === this.activeThreadId) {
+      this._onReviewFilesChanged.fire();
+    }
   }
 
   private readonly _onReviewFilesChanged = new vscode.EventEmitter<void>();
@@ -4805,14 +5146,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   /** Always emit this thread's dock — including `[]` so Session A never sticks on B. */
   private pushReviewForActiveThread(): void {
-    if (!this.activeThreadId) {
-      this.post({ type: 'review:files', files: [] });
+    const id = this.activeThreadId;
+    if (!id) {
+      this.post({ type: 'review:files', files: [], expanded: false });
       this._onReviewFilesChanged.fire();
       return;
     }
-    const files = this.review?.listPending() ?? [];
-    this.post({ type: 'review:files', files });
-    this._onReviewFilesChanged.fire();
+    if (this.review && this.reviewOwnerTabId !== id) {
+      this.loadTabReview(id);
+    }
+    this.postReviewFiles(id, this.review?.listPending() ?? []);
   }
 
   private async handleFilesPick(): Promise<void> {
