@@ -2,7 +2,8 @@ import type { Auggie } from '@augmentcode/auggie-sdk';
 import { acpLog } from './acpLog';
 import { buildAuggieAcpArgs } from './auggieArgs';
 import { resolveAuggiePath } from './auggiePath';
-import { escalateKillProcessTree, killProcessTree } from './cli';
+import { escalateKillProcessTree, killProcessTree, terminateProcessTree } from './cli';
+import { shellTouchedPaths } from './changeMonitor';
 import {
   fallbackModelConfigIds,
   fallbackThoughtConfigIds,
@@ -1074,6 +1075,26 @@ export class AcpTransport {
     return callId;
   }
 
+  /**
+   * SIGTERM the auggie child, then SIGKILL after `graceMs` if it is still alive.
+   * Does not respawn. Session id stays on the host TabSession, not this process.
+   */
+  async forceStop(graceMs = 2000): Promise<void> {
+    await this.enqueueLifecycle(async () => {
+      this.cancelRequested = true;
+      this.cancelAllPendingPermissions();
+      const pid = this.readChildPid();
+      if (pid) {
+        await terminateProcessTree(pid, { graceMs });
+      }
+      await this.closeClient();
+      this.turning = false;
+      this.currentTurnId = null;
+      this.cancelRequested = false;
+      this.options = null;
+    });
+  }
+
   async dispose(): Promise<void> {
     this.startGeneration += 1;
     this.sessionAllowedTools.clear();
@@ -1754,6 +1775,22 @@ export class AcpTransport {
               });
             }
           }
+          if (command) {
+            const shellPaths = [
+              ...filePaths,
+              ...shellTouchedPaths(command),
+            ];
+            const seen = new Set<string>();
+            for (const p of shellPaths) {
+              if (!p || seen.has(p)) continue;
+              seen.add(p);
+              this.handlers?.onFileMutationHint?.({
+                path: p,
+                phase: 'done',
+                kind: 'shell',
+              });
+            }
+          }
         }
 
         this.seenToolCalls.add(callId);
@@ -2193,7 +2230,7 @@ function isMutatingFileTool(
   stepKind?: string,
 ): boolean {
   const blob = `${kind} ${toolName} ${title} ${stepKind || ''}`.toLowerCase();
-  if (/\b(edit|write|delete|remove|str-replace|str_replace|save-file|save_file)\b/.test(blob)) {
+  if (/\b(edit|write|delete|remove|move|rename|str-replace|str_replace|save-file|save_file)\b/.test(blob)) {
     return true;
   }
   return kind.trim().toLowerCase() === 'edit' || stepKind === 'edit';

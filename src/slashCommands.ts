@@ -2,6 +2,14 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { runAuggie } from './cli';
+import type { LocalSlashAction } from './types';
+
+export {
+  isLocalSlashAction,
+  LOCAL_SLASH_ACTIONS,
+  parseLeadingSlashCommand,
+  routeLocalSlash,
+} from './slashLocal';
 
 export type SlashGroup = 'actions' | 'commands';
 
@@ -14,13 +22,7 @@ export type SlashCommand = {
   description: string;
   group: SlashGroup;
   /** Built-in GUI action id, or undefined for pass-through to Auggie. */
-  action?:
-    | 'new'
-    | 'clear'
-    | 'compact'
-    | 'fork'
-    | 'terminal'
-    | 'export';
+  action?: LocalSlashAction;
   /** When true, insert `/name ` and wait for args instead of sending immediately. */
   takesArgs?: boolean;
   argumentHint?: string;
@@ -28,33 +30,6 @@ export type SlashCommand = {
   /** Credit transparency for the slash popover. */
   creditTag: SlashCreditTag;
 };
-
-/** Local GUI actions — never forwarded to ACP `session/prompt` (0 credits). */
-export const LOCAL_SLASH_ACTIONS = new Set([
-  'new',
-  'clear',
-  'fork',
-  'terminal',
-  'export',
-]);
-
-export function isLocalSlashAction(name: string | undefined): boolean {
-  const n = String(name || '')
-    .trim()
-    .replace(/^\//, '')
-    .toLowerCase();
-  return LOCAL_SLASH_ACTIONS.has(n);
-}
-
-/** Parse a composer draft that is exactly `/cmd` or `/cmd …`. */
-export function parseLeadingSlashCommand(text: string): {
-  name: string;
-  rest: string;
-} | undefined {
-  const m = text.trim().match(/^\/([A-Za-z0-9_.:-]+)(?:\s+([\s\S]*))?$/);
-  if (!m) return undefined;
-  return { name: m[1]!, rest: (m[2] || '').trim() };
-}
 
 export const BUILTIN_SLASH_ACTIONS: SlashCommand[] = [
   {
@@ -108,6 +83,33 @@ export const BUILTIN_SLASH_ACTIONS: SlashCommand[] = [
     description: 'Export transcript',
     group: 'actions',
     action: 'export',
+    source: 'builtin',
+    creditTag: 'local',
+  },
+  {
+    id: 'action:restart-mcp',
+    name: 'restart-mcp',
+    description: 'Restart Auggie CLI in every tab and reload MCP servers',
+    group: 'actions',
+    action: 'restart-mcp',
+    source: 'builtin',
+    creditTag: 'local',
+  },
+  {
+    id: 'action:restart-auggie',
+    name: 'restart-auggie',
+    description: 'Restart Auggie CLI in every tab and reload MCP servers',
+    group: 'actions',
+    action: 'restart-mcp',
+    source: 'builtin',
+    creditTag: 'local',
+  },
+  {
+    id: 'action:mcp',
+    name: 'mcp',
+    description: 'List configured MCP servers and transports',
+    group: 'actions',
+    action: 'mcp',
     source: 'builtin',
     creditTag: 'local',
   },

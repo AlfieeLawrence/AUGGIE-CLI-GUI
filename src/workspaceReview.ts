@@ -29,10 +29,7 @@ import {
 } from './reviewTracker';
 import { maybePromptEnableDiffCodeLens } from './reviewCodeLens';
 import type { ReviewFile, ReviewFileStatus } from './types';
-import {
-  listWorkspaceReviewFiles,
-  newFilesSinceTurnStart,
-} from './workspaceWalk';
+import { listWorkspaceReviewFiles } from './workspaceWalk';
 import { assertSafeFsPath } from './processSafety';
 
 export {
@@ -100,6 +97,11 @@ export class WorkspaceReview {
   private activeTurn = false;
   private readonly tracker: ReviewTracker;
   private onChange: ((files: ReviewFile[]) => void) | undefined;
+  /**
+   * Watcher saw a path that is NOT already in this tracker.
+   * Host may refresh line stats on tabs that already track it — never create an entry here.
+   */
+  private onForeignDiskChange: ((key: string, after: string | null) => void) | undefined;
   private onDirtyConflict:
     | ((info: { path: string; absPath: string }) => void)
     | undefined;
@@ -137,6 +139,12 @@ export class WorkspaceReview {
 
   setOnChange(handler: (files: ReviewFile[]) => void): void {
     this.onChange = handler;
+  }
+
+  setOnForeignDiskChange(
+    handler: ((key: string, after: string | null) => void) | undefined,
+  ): void {
+    this.onForeignDiskChange = handler;
   }
 
   /** Fired when Auggie writes disk for a path that has unsaved editor edits. */
@@ -208,33 +216,9 @@ export class WorkspaceReview {
    * is added with existedBefore: false and accurate +N -0 counts.
    */
   private async reconcileNewFilesFromWalk(): Promise<void> {
-    let endFiles: string[] = [];
-    try {
-      endFiles = await listWorkspaceReviewFiles(this.workspaceRoot);
-    } catch {
-      return;
-    }
-    const created = newFilesSinceTurnStart(this.turnStartFiles, endFiles);
-    for (const key of created) {
-      if (shouldIgnore(key)) continue;
-      // Skip directories — walk already filters to files only.
-      const abs = absFromReviewKey(this.workspaceRoot, key);
-      try {
-        const st = await fs.promises.stat(abs);
-        if (!st.isFile()) continue;
-      } catch {
-        continue;
-      }
-      await this.snapshotPath(key, 'end-turn-walk', {
-        baselineText: '',
-        existedBefore: false,
-      });
-      const after = await this.readDiskText(abs);
-      if (after != null) {
-        reconcileDiskEdit(this.tracker, key, null, after);
-        notifyBaselineChanged(key, this.activeThreadId);
-      }
-    }
+    // Do not seed the dock from a workspace-wide walk. New entries come only from
+    // this tab's ACP writes, tool events, and shell paths (see change monitor).
+    return;
   }
 
   /** Suppress watcher/live-sync for a path while Undo applyEdit+save runs. */
@@ -956,12 +940,16 @@ export class WorkspaceReview {
     const abs = ref.absPath;
     const existing = this.tracker.get(key);
 
-    // Outside an active agent turn: ONLY recompute files already in the pending map.
-    // Never re-seed a cleared/kept file from a frozen pre-turn snapshot.
+    // Unattributed FileSystemWatcher events never create dock entries.
+    // Line-count refresh is limited to paths already in this tracker; other tabs
+    // that already track the path are notified via onForeignDiskChange.
     if (!existing) {
-      if (!this.activeTurn) {
-        return;
+      let foreignAfter: string | null = null;
+      if (status !== 'deleted') {
+        foreignAfter = await this.readDiskText(abs);
       }
+      this.onForeignDiskChange?.(key, foreignAfter);
+      return;
     }
 
     const beforeHint = await this.resolveBeforeHint(key, existing);

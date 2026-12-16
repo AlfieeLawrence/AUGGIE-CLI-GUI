@@ -110,6 +110,7 @@
     "src/types.ts",
     "src/cli.ts",
     "src/auggiePath.ts",
+    "src/slashLocal.ts",
     "src/slashCommands.ts",
     "src/slashCommands.test.ts",
     "src/terminalHandoff.ts",
@@ -119,7 +120,10 @@
     "src/threadStore.ts",
     "src/subagentTracker.ts",
     "src/subagentTracker.test.ts",
-    "src/subagentReadable.ts"
+    "src/subagentReadable.ts",
+    "src/changeMonitor.ts",
+    "src/mcpInventory.ts",
+    "src/v263.test.ts"
   ],
   "exclude": [],
   "compilerOptions": {
