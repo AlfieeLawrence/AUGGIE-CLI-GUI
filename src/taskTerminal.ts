@@ -52,6 +52,8 @@ export interface CommandRecord {
    * Persists after process exit so Open in Terminal stays available.
    */
   needsInteractiveTerminal?: boolean;
+  /** Owning chat tab when known (live task bar isolation). */
+  tabId?: string;
 }
 
 export interface TaskTerminalMeta {
@@ -61,6 +63,18 @@ export interface TaskTerminalMeta {
   exitCode?: number | null;
   cwd?: string;
   tabLabel?: string;
+  tabId?: string;
+}
+
+export interface TaskActivityEvent {
+  callId: string;
+  tabId?: string;
+  kind: 'shell' | 'mcp' | 'tool';
+  fullCommand: string;
+  cwd?: string;
+  chunk?: string;
+  ended?: boolean;
+  needsInteractiveTerminal?: boolean;
 }
 
 export interface McpActivityRecord {
@@ -111,6 +125,8 @@ export class TaskTerminalService {
   private stallTimers = new Map<string, ReturnType<typeof setInterval>>();
   /** Shared interactive recovery terminal (user-click only). */
   private interactiveTerminal: vscode.Terminal | undefined;
+  private ownerTabId: string | undefined;
+  private activityHandler: ((event: TaskActivityEvent) => void) | undefined;
   private interactiveCloseSub?: vscode.Disposable;
 
   private logTerminal: vscode.Terminal | undefined;
@@ -141,6 +157,15 @@ export class TaskTerminalService {
     this.defaultTabLabel = (label || '').trim();
   }
 
+  /** Tab that is about to spawn an ACP terminal child. */
+  setOwnerTab(tabId: string | undefined): void {
+    this.ownerTabId = tabId?.trim() || undefined;
+  }
+
+  setActivityHandler(handler: ((event: TaskActivityEvent) => void) | undefined): void {
+    this.activityHandler = handler;
+  }
+
   /** Feed buffered output from ACP tool_call_update (Auggie-internal bash). */
   ensureTask(meta: TaskTerminalMeta): void {
     const id = meta.callId;
@@ -149,6 +174,7 @@ export class TaskTerminalService {
       if (meta.command?.trim()) existing.command = meta.command.trim();
       if (meta.cwd) existing.cwd = meta.cwd;
       if (meta.tabLabel) existing.tabLabel = meta.tabLabel;
+      if (meta.tabId) existing.tabId = meta.tabId;
       if (meta.status) {
         existing.status = mapStatus(meta.status, meta.exitCode);
       }
@@ -166,12 +192,13 @@ export class TaskTerminalService {
       chunks: [],
       subscribers: new Set(),
       tabLabel: meta.tabLabel || this.defaultTabLabel || undefined,
+      tabId: meta.tabId || this.ownerTabId,
       logBody: [],
       stall: command ? createStallTracker(command) : undefined,
     });
   }
 
-  appendOutput(callId: string, text: string): void {
+  appendOutput(callId: string, text: string, opts?: { echoLive?: boolean }): void {
     if (!text) return;
     this.ensureTask({ callId });
     const rec = this.records.get(callId)!;
@@ -203,6 +230,9 @@ export class TaskTerminalService {
       } catch {
         // ignore
       }
+    }
+    if (opts?.echoLive !== false) {
+      this.emitActivity(rec, { chunk: normalized });
     }
   }
 
@@ -431,6 +461,7 @@ export class TaskTerminalService {
       cwd: params.cwd,
       startedAt: Date.now(),
       status: 'running',
+      tabId: this.ownerTabId,
       chunks: [],
       subscribers: new Set(),
       tabLabel: params.tabLabel || this.defaultTabLabel || undefined,
@@ -456,17 +487,20 @@ export class TaskTerminalService {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     rec.child = child;
+    this.emitActivity(rec, {});
 
     child.stdout.on('data', (d: Buffer) => this.appendOutput(terminalId, d.toString('utf8')));
     child.stderr.on('data', (d: Buffer) => this.appendOutput(terminalId, d.toString('utf8')));
     child.on('close', (code) => {
       rec.child = undefined;
       this.markStatus(terminalId, code === 0 ? 'done' : 'error', code);
+      this.emitActivity(rec, { ended: true });
     });
     child.on('error', (err) => {
       this.appendOutput(terminalId, `\n${err.message}\n`);
       rec.child = undefined;
       this.markStatus(terminalId, 'error', 1);
+      this.emitActivity(rec, { ended: true });
     });
 
     // Never auto-show — shared Log receives the stream without stealing focus.
@@ -582,12 +616,13 @@ export class TaskTerminalService {
   }
 
   /** Announce a tool bash command into the shared Log (no focus). */
-  announceCommand(callId: string, command: string, tabLabel?: string): void {
+  announceCommand(callId: string, command: string, tabLabel?: string, tabId?: string): void {
     this.ensureTask({
       callId,
       command,
       status: 'running',
       tabLabel: tabLabel || this.defaultTabLabel || undefined,
+      tabId,
     });
     const rec = this.records.get(callId)!;
     if (!rec.stall && command) rec.stall = createStallTracker(command);
@@ -789,6 +824,23 @@ export class TaskTerminalService {
     this.logClose.dispose();
     this.logWrite = new vscode.EventEmitter<string>();
     this.logClose = new vscode.EventEmitter<void | number>();
+  }
+
+  private emitActivity(
+    rec: CommandRecord,
+    extra: { chunk?: string; ended?: boolean },
+  ): void {
+    if (!this.activityHandler || !rec.tabId) return;
+    this.activityHandler({
+      callId: rec.terminalId,
+      tabId: rec.tabId,
+      kind: 'shell',
+      fullCommand: rec.command,
+      cwd: rec.cwd,
+      chunk: extra.chunk,
+      ended: Boolean(extra.ended),
+      needsInteractiveTerminal: Boolean(rec.needsInteractiveTerminal),
+    });
   }
 }
 

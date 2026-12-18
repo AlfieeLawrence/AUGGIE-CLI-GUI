@@ -123,7 +123,14 @@
     "src/subagentReadable.ts",
     "src/changeMonitor.ts",
     "src/mcpInventory.ts",
-    "src/v263.test.ts"
+    "src/v263.test.ts",
+    "src/v264.test.ts",
+    "src/sessionEscalation.ts",
+    "src/escalationUi.ts",
+    "src/activeTasks.ts",
+    "src/liveTaskView.ts",
+    "src/backgroundAgent.ts",
+    "src/subagentOutputTail.ts"
   ],
   "exclude": [],
   "compilerOptions": {

@@ -86,10 +86,13 @@ import {
   summarizeSteps,
   upsertStep,
 } from '../src/stepSummary';
+import { formatTurnRunningStatusLine } from '../src/liveStatusFormat';
+import { escalationButtons } from '../src/escalationUi';
 import {
-  formatLiveActivityLabel,
-  formatTurnRunningStatusLine,
-} from '../src/liveStatusFormat';
+  reduceLiveTaskChunk,
+  reduceLiveTaskState,
+  type LiveTaskView,
+} from '../src/liveTaskView';
 import {
   beginProgrammaticScroll,
   createScrollPinState,
@@ -265,7 +268,7 @@ const state = {
   /** Inactive-tab attention from host (streaming / approval / RO). */
   tabAttention: {} as Record<
     string,
-    { streaming: boolean; approval: boolean; readOnly: boolean }
+    { streaming: boolean; approval: boolean; readOnly: boolean; backgroundAgents?: number }
   >,
   /** terminalId → stalled waiting for interactive stdin. */
   stalledTerminalIds: {} as Record<string, boolean>,
@@ -277,6 +280,14 @@ const state = {
   reviewOpen: false,
   /** Per-tab permission preset (for Autopilot tab marker). */
   tabPermissionModes: {} as Record<string, PermissionPreset>,
+  /** Live running task for the visible tab (host ring buffer is the source of truth). */
+  liveTask: null as LiveTaskView | null,
+  liveTaskExpandedByTab: {} as Record<string, boolean>,
+  liveTaskStick: true,
+  /** Tailed background-agent output keyed by agent id. */
+  subagentTail: {} as Record<string, string>,
+  subagentTailStick: true,
+  subscribedAgent: undefined as { tabId: string; agentId: string } | undefined,
   /** Composer @ / / dismissal caret positions (cleared on tab/submit/clear). */
   slashDismissedAt: undefined as number | undefined,
   mentionDismissedAt: undefined as number | undefined,
@@ -285,6 +296,7 @@ const state = {
   chatFontSize: CHAT_FONT_SIZE_DEFAULT,
   turnStartedAt: 0,
   turnStatusTimer: undefined as number | undefined,
+  liveClock: undefined as number | undefined,
   threads: [] as ThreadSummary[],
   openThreadIds: [] as string[],
   activeThreadId: undefined as string | undefined,
@@ -561,8 +573,12 @@ const composerHint = el('div', 'banner soft hidden');
 composerHint.id = 'composer-hint';
 composerHint.appendChild(el('span', '', ''));
 const transcript = el('div', 'transcript');
+const liveTaskHost = el('div', 'live-task-host');
 const turnStatus = el('div', 'turn-status hidden');
 turnStatus.id = 'turn-status';
+const liveTaskDrawer = el('div', 'live-task-drawer hidden');
+liveTaskDrawer.id = 'live-task-drawer';
+liveTaskHost.append(turnStatus, liveTaskDrawer);
 const reviewDock = el('div', 'review-dock hidden');
 const approvalDock = el('div', 'approval-dock hidden');
 approvalDock.id = 'approval-dock';
@@ -933,7 +949,7 @@ app.append(
   bannerHost,
   busyBanner,
   transcript,
-  turnStatus,
+  liveTaskHost,
   reviewDock,
   approvalDock,
   composerWrap,
@@ -1551,6 +1567,90 @@ function applyChatFontSize(raw: unknown): number {
 }
 
 function renderTurnStatus(): void {
+  const task = state.liveTask;
+  const tabId = state.activeThreadId;
+  const expanded = Boolean(tabId && state.liveTaskExpandedByTab[tabId]);
+  if (task && task.tabId === tabId) {
+    const sec = task.sticky
+      ? 0
+      : Math.max(0, Math.round((Date.now() - (task.startedAt || Date.now())) / 1000));
+    const full = task.sticky
+      ? task.displayLabel
+      : `${task.displayLabel || 'Running'} · ${sec}s`;
+    turnStatus.classList.remove('hidden');
+    turnStatus.title = task.fullCommand || full;
+    turnStatus.innerHTML = '';
+    const toggle = el('button', 'turn-status-toggle') as HTMLButtonElement;
+    toggle.type = 'button';
+    if (!task.sticky) {
+      toggle.appendChild(el('span', 'chevron', expanded ? '▾' : '▸'));
+      toggle.appendChild(el('span', 'spin'));
+    }
+    const labelSpan = el('span', 'turn-status-text', full);
+    labelSpan.title = task.fullCommand || full;
+    if (!task.sticky && task.startedAt) {
+      labelSpan.dataset.startedAt = String(task.startedAt);
+      labelSpan.dataset.elapsedMode = 'running';
+      labelSpan.dataset.elapsedPrefix = task.displayLabel || 'Running';
+    }
+    toggle.appendChild(labelSpan);
+    if (task.extraCount > 0) {
+      const badge = el('span', 'plus-badge', `+${task.extraCount}`);
+      badge.title = `${task.extraCount} more running`;
+      toggle.appendChild(badge);
+    }
+    toggle.addEventListener('click', () => {
+      if (task.sticky || !tabId) return;
+      const next = !state.liveTaskExpandedByTab[tabId];
+      state.liveTaskExpandedByTab[tabId] = next;
+      state.liveTaskStick = true;
+      post({ type: 'liveTask:expanded', tabId, expanded: next });
+      renderTurnStatus();
+    });
+    turnStatus.appendChild(toggle);
+    if (task.needsInteractiveTerminal) {
+      const openBtn = el('button', 'stall-open-link', 'Open in Terminal') as HTMLButtonElement;
+      openBtn.type = 'button';
+      openBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        post({ type: 'openStallTerminal', terminalId: task.id });
+      });
+      turnStatus.appendChild(openBtn);
+    }
+    const showDrawer = expanded && !task.sticky;
+    liveTaskDrawer.classList.toggle('hidden', !showDrawer);
+    liveTaskDrawer.innerHTML = '';
+    if (showDrawer) {
+      const head = el('div', 'live-task-head');
+      head.appendChild(el('span', 'live-task-cmd', task.fullCommand || task.displayLabel));
+      const logBtn = el('button', 'text-btn muted', 'Open in Log') as HTMLButtonElement;
+      logBtn.type = 'button';
+      logBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        post({ type: 'terminal:showLog' });
+      });
+      head.appendChild(logBtn);
+      const pre = el('pre', 'live-task-output', task.output || '') as HTMLPreElement;
+      pre.id = 'live-task-output';
+      pre.addEventListener('scroll', () => {
+        const dist = pre.scrollHeight - pre.scrollTop - pre.clientHeight;
+        state.liveTaskStick = dist < 12;
+      });
+      liveTaskDrawer.append(head, pre);
+      if (state.liveTaskStick) {
+        requestAnimationFrame(() => {
+          pre.scrollTop = pre.scrollHeight;
+        });
+      }
+    }
+    syncLiveClock();
+    return;
+  }
+
+  liveTaskDrawer.classList.add('hidden');
+  liveTaskDrawer.innerHTML = '';
   if (!state.running) {
     turnStatus.classList.add('hidden');
     turnStatus.innerHTML = '';
@@ -1559,14 +1659,12 @@ function renderTurnStatus(): void {
       window.clearInterval(state.turnStatusTimer);
       state.turnStatusTimer = undefined;
     }
+    syncLiveClock();
     return;
   }
-  const active = [...state.liveSteps.values()].find((s) => s.status === 'running');
   const text = formatTurnRunningStatusLine({
     running: true,
     elapsedMs: Date.now() - (state.turnStartedAt || Date.now()),
-    step: active,
-    activeLabel: active ? formatLiveActivityLabel(active) : undefined,
   });
   const full = text || 'Running';
   turnStatus.classList.remove('hidden');
@@ -1579,6 +1677,41 @@ function renderTurnStatus(): void {
   if (state.turnStatusTimer == null) {
     state.turnStatusTimer = window.setInterval(() => renderTurnStatus(), 1000);
   }
+  syncLiveClock();
+}
+
+function syncLiveClock(): void {
+  const need = document.querySelector('[data-started-at][data-elapsed-mode="running"]');
+  if (!need) {
+    if (state.liveClock != null) {
+      window.clearInterval(state.liveClock);
+      state.liveClock = undefined;
+    }
+    return;
+  }
+  if (state.liveClock != null) return;
+  state.liveClock = window.setInterval(tickLiveClocks, 1000);
+}
+
+function tickLiveClocks(): void {
+  const now = Date.now();
+  const nodes = document.querySelectorAll<HTMLElement>('[data-started-at][data-elapsed-mode="running"]');
+  if (!nodes.length) {
+    syncLiveClock();
+    return;
+  }
+  nodes.forEach((node) => {
+    const started = Number(node.dataset.startedAt || 0);
+    if (!started) return;
+    const elapsed = formatElapsed(now - started);
+    if (node.dataset.elapsedPrefix) {
+      node.textContent = `${node.dataset.elapsedPrefix} · ${Math.max(0, Math.round((now - started) / 1000))}s`;
+    } else if (node.classList.contains('agent-elapsed')) {
+      node.textContent = `running · ${elapsed}`;
+    } else {
+      node.textContent = elapsed;
+    }
+  });
 }
 
 function stepRowIcon(kind: StepRowView['kind']): string {
@@ -1699,6 +1832,16 @@ function renderStepRow(row: StepRowView): HTMLElement {
   }
   if (row.kind === 'agent') {
     btn.appendChild(el('span', 'chevron', '›'));
+    const elapsed = el('span', 'agent-elapsed muted');
+    if (row.runStatus === 'running' && row.startedAt) {
+      elapsed.dataset.startedAt = String(row.startedAt);
+      elapsed.dataset.elapsedMode = 'running';
+      elapsed.textContent = `running · ${formatElapsed(Date.now() - row.startedAt)}`;
+    } else if (row.elapsedMs != null) {
+      elapsed.dataset.elapsedMode = 'frozen';
+      elapsed.textContent = formatElapsed(row.elapsedMs);
+    }
+    if (elapsed.textContent) btn.appendChild(elapsed);
   }
   const detail = el(
     'div',
@@ -2245,7 +2388,43 @@ function renderApprovalCard(approval: PendingApproval): HTMLElement {
     });
     actions.appendChild(btn);
   }
-  card.append(title, detail, actions);
+  const modeTab = state.activeThreadId;
+  const mode =
+    (modeTab && state.tabPermissionModes[modeTab]) || state.permissionPreset;
+  const escalateRow = el('div', 'approval-escalate');
+  for (const decision of escalationButtons(mode)) {
+    const label =
+      decision === 'allow_for_session'
+        ? 'Allow for Session'
+        : decision === 'allow_interactive_plus'
+          ? 'Allow & Interactive+'
+          : 'Allow & Autopilot';
+    const btn = el('button', 'text-btn muted escalate-pill', label) as HTMLButtonElement;
+    btn.type = 'button';
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (decision === 'allow_interactive_plus' || decision === 'allow_autopilot') {
+        const next = decision === 'allow_autopilot' ? 'autopilot' : 'interactive_plus';
+        state.permissionPreset = next;
+        permSelect.value = next;
+        if (state.activeThreadId) state.tabPermissionModes[state.activeThreadId] = next;
+      }
+      state.pendingApprovals.resolve(approval.requestId);
+      renderApprovalDock();
+      renderLiveSteps();
+      renderTabs();
+      post({
+        type: 'tool:approve',
+        callId: approval.callId,
+        decision,
+        ...(approval.toolName ? { toolName: approval.toolName } : {}),
+        ...(approval.mcpSessionKey ? { mcpSessionKey: approval.mcpSessionKey } : {}),
+        ...(approval.mcpRuleName ? { mcpRuleName: approval.mcpRuleName } : {}),
+      });
+    });
+    escalateRow.appendChild(btn);
+  }
+  card.append(title, detail, actions, escalateRow);
   return card;
 }
 
@@ -2275,6 +2454,7 @@ function renderLiveSteps(): void {
   host.appendChild(rail);
   renderTurnStatus();
   maybeAutoScrollTranscript();
+  syncLiveClock();
 }
 
 function buildCollapsedSteps(steps: StepSummary[]): HTMLDivElement {
@@ -2377,10 +2557,25 @@ function openSubagentDrawer(subagentId: string): void {
   }
   state.transcriptScrollBeforeInspect = transcript.scrollTop;
   state.inspectingSubagentId = subagentId;
+  const opened = state.subagentRuns.get(subagentId);
+  const agentId = opened?.background?.agentId;
+  if (agentId && state.activeThreadId && opened?.background?.outputFile) {
+    state.subscribedAgent = { tabId: state.activeThreadId, agentId };
+    state.subagentTailStick = true;
+    post({ type: 'subscribeSubagentOutput', tabId: state.activeThreadId, agentId });
+  }
   renderSubagentDrawer();
 }
 
+function unsubscribeSubagentOutput(): void {
+  const sub = state.subscribedAgent;
+  if (!sub) return;
+  post({ type: 'unsubscribeSubagentOutput', tabId: sub.tabId, agentId: sub.agentId });
+  state.subscribedAgent = undefined;
+}
+
 function closeSubagentDrawer(): void {
+  unsubscribeSubagentOutput();
   state.inspectingSubagentId = undefined;
   renderSubagentDrawer();
   requestAnimationFrame(() => {
@@ -2423,6 +2618,12 @@ function renderSubagentDrawer(): void {
   );
   const end = run.completedAt ?? Date.now();
   const duration = el('span', 'subagent-duration muted', formatElapsed(end - run.startedAt));
+  if (run.status === 'running') {
+    duration.dataset.startedAt = String(run.startedAt);
+    duration.dataset.elapsedMode = 'running';
+  } else {
+    duration.dataset.elapsedMode = 'frozen';
+  }
   top.append(back, badge, statusPill, duration);
 
   const body = el('div', 'subagent-body');
@@ -2433,11 +2634,24 @@ function renderSubagentDrawer(): void {
   const task = el('div', 'subagent-task-card');
   task.appendChild(el('div', 'subagent-section-title', 'Task'));
   task.appendChild(
-    el('div', 'subagent-task-body', run.delegatedPrompt || '—'),
+    el('div', 'subagent-task-body', run.background?.description || run.delegatedPrompt || '—'),
   );
 
   const stream = el('div', 'subagent-stream');
-  stream.appendChild(el('div', 'subagent-section-title', 'Execution & Output'));
+  const streamTitle = el('div', 'subagent-section-title');
+  streamTitle.appendChild(el('span', '', 'Execution & Output'));
+  if (run.background?.outputFile) {
+    const openFile = el('button', 'text-btn muted subagent-output-link', 'Open Output File') as HTMLButtonElement;
+    openFile.type = 'button';
+    const filePath = run.background.outputFile;
+    openFile.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      post({ type: 'subagent:openFile', filePath });
+    });
+    streamTitle.appendChild(openFile);
+  }
+  stream.appendChild(streamTitle);
   if (run.subSteps.length) {
     const rail = el('div', 'step-rail subagent-step-rail');
     for (const step of run.subSteps) {
@@ -2471,19 +2685,37 @@ function renderSubagentDrawer(): void {
     }
     stream.appendChild(rail);
   }
-  const md = el('div', 'md subagent-output');
-  const output = (run.outputMarkdown || '').replace(/\[object Object\]/g, '');
-  const html = renderMarkdownHtml(output);
-  if (html) {
-    md.innerHTML = html;
-    bindCodeCopyButtons(md);
-  } else {
-    md.textContent = output || (run.status === 'running' ? 'Waiting for output…' : '—');
+  const tailText = run.background?.agentId ? state.subagentTail[run.background.agentId] : '';
+  if (run.background?.outputFile || tailText) {
+    const pre = el('pre', 'subagent-live-output', tailText || 'Waiting for output…') as HTMLPreElement;
+    pre.id = 'subagent-live-output';
+    pre.addEventListener('scroll', () => {
+      const dist = pre.scrollHeight - pre.scrollTop - pre.clientHeight;
+      state.subagentTailStick = dist < 12;
+    });
+    stream.appendChild(pre);
+    if (state.subagentTailStick) {
+      requestAnimationFrame(() => {
+        pre.scrollTop = pre.scrollHeight;
+      });
+    }
   }
-  stream.appendChild(md);
+  if (!run.background?.outputFile) {
+    const md = el('div', 'md subagent-output');
+    const output = (run.outputMarkdown || '').replace(/\[object Object\]/g, '');
+    const html = renderMarkdownHtml(output);
+    if (html) {
+      md.innerHTML = html;
+      bindCodeCopyButtons(md);
+    } else {
+      md.textContent = output || (run.status === 'running' ? 'Waiting for output…' : '—');
+    }
+    stream.appendChild(md);
+  }
 
   body.append(task, stream);
   subagentDrawer.append(top, body);
+  syncLiveClock();
 }
 
 document.addEventListener('keydown', (e) => {
@@ -2745,6 +2977,9 @@ function renderTabs(): void {
     label.title = tab.title;
     label.addEventListener('click', () => {
       if (threadId === state.activeThreadId) return;
+      unsubscribeSubagentOutput();
+      state.inspectingSubagentId = undefined;
+      renderSubagentDrawer();
       state.activeThreadId = threadId;
       state.review = [];
       state.isChangesDockCollapsed = true;
@@ -2758,6 +2993,7 @@ function renderTabs(): void {
     });
     tab.appendChild(label);
 
+    const attention = state.tabAttention[threadId];
     if (isAutopilot) {
       const ap = el('span', 'tab-autopilot-badge', 'A');
       ap.title = 'Autopilot';
@@ -2765,7 +3001,14 @@ function renderTabs(): void {
       tab.appendChild(ap);
     }
 
-    const attention = state.tabAttention[threadId];
+    const bgCount = attention?.backgroundAgents ?? 0;
+    if (bgCount > 0) {
+      const bg = el('span', 'tab-bg-badge', String(bgCount));
+      bg.title = bgCount === 1 ? '1 background agent running' : `${bgCount} background agents running`;
+      bg.setAttribute('aria-label', bg.title);
+      tab.appendChild(bg);
+    }
+
     const isRo = Boolean(thread?.isReadOnly || attention?.readOnly);
     if (isRo) {
       const ro = el('span', 'tab-ro-badge', 'RO');
@@ -4246,6 +4489,75 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     case 'tabs:attention': {
       state.tabAttention = msg.attention || {};
       renderTabs();
+      break;
+    }
+    case 'permission:mode': {
+      if (msg.tabId) state.tabPermissionModes[msg.tabId] = msg.permissionPreset;
+      if (!msg.tabId || msg.tabId === state.activeThreadId) {
+        state.permissionPreset = msg.permissionPreset;
+        permSelect.value = msg.permissionPreset;
+      }
+      renderTabs();
+      renderApprovalDock();
+      break;
+    }
+    case 'liveTask:state': {
+      const next = reduceLiveTaskState(state.liveTask, state.activeThreadId || '', {
+        tabId: msg.tabId,
+        task: msg.task,
+        output: msg.output,
+      });
+      if (next === state.liveTask && msg.tabId !== state.activeThreadId) break;
+      state.liveTask = next;
+      if (msg.tabId === state.activeThreadId && typeof msg.expanded === 'boolean') {
+        state.liveTaskExpandedByTab[msg.tabId] = msg.expanded;
+      }
+      if (!msg.task && msg.tabId === state.activeThreadId) {
+        state.liveTaskExpandedByTab[msg.tabId] = false;
+      }
+      renderTurnStatus();
+      break;
+    }
+    case 'liveTask:chunk': {
+      const next = reduceLiveTaskChunk(state.liveTask, state.activeThreadId || '', msg);
+      if (next === state.liveTask) break;
+      state.liveTask = next;
+      const pre = document.getElementById('live-task-output');
+      if (pre && state.liveTask) {
+        pre.textContent = state.liveTask.output;
+        if (state.liveTaskStick) pre.scrollTop = pre.scrollHeight;
+      } else {
+        renderTurnStatus();
+      }
+      break;
+    }
+    case 'subagent:tail': {
+      if (msg.tabId !== state.activeThreadId) break;
+      const prev = state.subagentTail[msg.agentId] || '';
+      if (msg.text) {
+        state.subagentTail[msg.agentId] = msg.mode === 'replace' ? msg.text : prev + msg.text;
+      }
+      if (msg.status === 'completed' || msg.status === 'failed') {
+        for (const run of state.subagentRuns.values()) {
+          if (run.background?.agentId === msg.agentId) {
+            run.status = msg.status;
+            run.completedAt = msg.finishedAt ?? run.completedAt ?? Date.now();
+          }
+        }
+        renderSubagentDrawer();
+        renderLiveSteps();
+        break;
+      }
+      const pre = document.getElementById('subagent-live-output');
+      const viewing = state.inspectingSubagentId
+        ? state.subagentRuns.get(state.inspectingSubagentId)
+        : undefined;
+      if (pre && viewing?.background?.agentId === msg.agentId) {
+        pre.textContent = state.subagentTail[msg.agentId] || '';
+        if (state.subagentTailStick) pre.scrollTop = pre.scrollHeight;
+      } else if (viewing?.background?.agentId === msg.agentId) {
+        renderSubagentDrawer();
+      }
       break;
     }
     case 'subagent:update': {

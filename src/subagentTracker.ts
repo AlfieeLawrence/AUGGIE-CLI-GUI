@@ -3,6 +3,10 @@
  * reconstructs historical runs from Pi `.jsonl` (no custom harness).
  */
 import {
+  isBoilerplateAgentLine,
+  parseBackgroundAgentLaunch,
+} from './backgroundAgent';
+import {
   extractReadableSubagentText,
   readableString,
   type SubagentSubStep,
@@ -34,6 +38,14 @@ export type SubagentRun = {
    * prompt over ACP — shown in Inspector + step subtitle.
    */
   permissionHint?: string;
+  /** Spawn returned immediately; the child keeps running against `outputFile`. */
+  background?: {
+    agentId: string;
+    description: string;
+    outputFile?: string;
+  };
+  /** Set once a result or output file records a terminal state. */
+  backgroundSealed?: boolean;
 };
 
 /** Concise banner when subagent write/shell is denied under Assisted. */
@@ -141,6 +153,7 @@ export function applySubagentToolUpdate(
     status?: string;
     content?: unknown;
     rawOutput?: unknown;
+    rawInput?: unknown;
     now?: number;
   },
 ): SubagentRun {
@@ -214,6 +227,41 @@ export function applySubagentToolUpdate(
     if (next.status === 'failed' || /fail|error|denied/.test(probe.toLowerCase())) {
       next.latestLine = SUBAGENT_ASSISTED_TOOL_HINT;
     }
+  }
+
+  const launchText = [next.outputMarkdown, ...next.streamLines].join('\n');
+  const launch = parseBackgroundAgentLaunch(launchText, update.rawInput);
+  if (launch) {
+    next.background = {
+      agentId: launch.agentId || run.background?.agentId || '',
+      description: launch.description || run.background?.description || run.delegatedPrompt,
+      outputFile: launch.outputFile || run.background?.outputFile,
+    };
+  } else if (run.background) {
+    next.background = run.background;
+  }
+
+  if (run.backgroundSealed) {
+    next.backgroundSealed = true;
+    next.background = run.background ?? next.background;
+    next.status = run.status;
+    next.completedAt = run.completedAt;
+    return next;
+  }
+
+  const backgroundLaunch =
+    Boolean(next.background?.agentId || next.background?.outputFile) ||
+    /agent started in background/i.test(launchText);
+  if (backgroundLaunch) {
+    next.status = 'running';
+    next.completedAt = undefined;
+    const label = next.background?.description || next.delegatedPrompt;
+    if (label && !isBoilerplateAgentLine(label)) {
+      next.latestLine = truncate(label, 100);
+    }
+  } else if (next.latestLine && isBoilerplateAgentLine(next.latestLine)) {
+    const better = next.delegatedPrompt;
+    if (better && !isBoilerplateAgentLine(better)) next.latestLine = truncate(better, 100);
   }
 
   return next;
@@ -381,10 +429,32 @@ export class SubagentTracker {
       status: input.status,
       content: input.content,
       rawOutput: input.rawOutput,
+      rawInput: input.rawInput,
       now: input.now,
     });
     this.runs.set(input.toolCallId, run);
     return run;
+  }
+
+  completeByBackgroundAgentId(
+    agentId: string,
+    status: 'completed' | 'failed',
+    now = Date.now(),
+  ): SubagentRun | undefined {
+    for (const [id, run] of this.runs) {
+      if (run.background?.agentId !== agentId) continue;
+      if (run.backgroundSealed && run.status !== 'running') return run;
+      const next: SubagentRun = {
+        ...run,
+        status,
+        completedAt: run.completedAt ?? now,
+        backgroundSealed: true,
+        latestLine: run.background?.description || run.latestLine,
+      };
+      this.runs.set(id, next);
+      return next;
+    }
+    return undefined;
   }
 
   replaceAll(runs: SubagentRun[]): void {

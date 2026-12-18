@@ -1,3 +1,4 @@
+import { agentInlineLabel } from './backgroundAgent';
 import {
   classifyStepKind,
   isSyntheticApprovalEcho,
@@ -32,6 +33,8 @@ export interface StepRowView {
   agentType?: string;
   latestLine?: string;
   elapsedMs?: number;
+  runStatus?: 'running' | 'completed' | 'failed';
+  startedAt?: number;
 }
 
 function basename(p: string): string {
@@ -73,15 +76,14 @@ export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[]
       rows.push({
         kind: 'agent',
         verb: 'Agent',
-        primary:
-          step.subagent?.latestLine ||
-          step.label ||
-          `(${step.subagent?.agentType || 'general-purpose'})`,
+        primary: agentInlineLabel(step),
         callIds: [step.callId],
         status: step.status,
         agentType: step.subagent?.agentType,
         latestLine: step.subagent?.latestLine,
         elapsedMs: step.subagent?.elapsedMs ?? step.subagent?.durationMs,
+        runStatus: step.subagent?.runStatus,
+        startedAt: step.subagent?.startedAt,
       });
       i += 1;
       continue;

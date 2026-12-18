@@ -24,6 +24,7 @@ import {
   type PermissionRequest,
   type SessionBootstrap,
 } from './sdkPermissionBridge';
+import { parseSubagentResultCall } from './backgroundAgent';
 import { isSessionFilePath, isSessionUuid, sessionFileHasContent } from './sessionFiles';
 import { formatToolArgsPreview, isExecuteToolMeta, redactSecrets } from './mcpGuardrails';
 import {
@@ -147,6 +148,17 @@ export interface AcpTransportHandlers {
   onSoftResume?: () => void;
   /** Model/effort change forced a respawn without guaranteed continuity. */
   onContextBreak?: (reason: string) => void;
+  /** Running shell/MCP/tool activity for the live task bar (not background agents). */
+  onToolActivity?: (event: {
+    callId: string;
+    kind: 'shell' | 'mcp' | 'tool';
+    fullCommand: string;
+    output?: string;
+    /** ACP content is a full replacement; child stdout is an append. */
+    outputMode?: 'append' | 'snapshot';
+    ended: boolean;
+    needsInteractiveTerminal?: boolean;
+  }) => void;
   /** Hint WorkspaceReview about file mutations (external-safe tracking). */
   onFileMutationHint?: (hint: {
     path: string;
@@ -208,6 +220,9 @@ export class AcpTransport {
   private attachedReadAllowlist: string[] = [];
   /** Interactive+ explicit attachment allowlist (per-tab, absolute paths). */
   private explicitlyAllowedPaths = new Set<string>();
+  /** Allow for Session — aliased to the owning TabSession sets when bound. */
+  private sessionApprovedMcpTools = new Set<string>();
+  private sessionApprovedCommandPrefixes = new Set<string>();
   private reviewFsBridge: AcpFsBridge | undefined;
   /** Live subagent runs for the current ACP session/turn. */
   private readonly subagents = new SubagentTracker();
@@ -241,6 +256,33 @@ export class AcpTransport {
   addExplicitlyAllowedPath(filePath: string): void {
     const p = String(filePath || '').trim();
     if (p) this.explicitlyAllowedPaths.add(p);
+  }
+
+  /** Share the tab's session allowlists so a respawn keeps the same rules. */
+  bindSessionAllowlists(state: {
+    explicitlyAllowedPaths: Set<string>;
+    sessionApprovedMcpTools: Set<string>;
+    sessionApprovedCommandPrefixes: Set<string>;
+  }): void {
+    this.explicitlyAllowedPaths = state.explicitlyAllowedPaths;
+    this.sessionApprovedMcpTools = state.sessionApprovedMcpTools;
+    this.sessionApprovedCommandPrefixes = state.sessionApprovedCommandPrefixes;
+  }
+
+  clearSessionAllowlists(): void {
+    this.explicitlyAllowedPaths.clear();
+    this.sessionApprovedMcpTools.clear();
+    this.sessionApprovedCommandPrefixes.clear();
+  }
+
+  sealBackgroundAgent(
+    agentId: string,
+    status: 'completed' | 'failed',
+    now = Date.now(),
+  ): import('./subagentTracker').SubagentRun | undefined {
+    const updated = this.subagents.completeByBackgroundAgentId(agentId, status, now);
+    if (updated) this.handlers?.onSubagent?.(updated);
+    return updated;
   }
 
   get didReportUsageThisTurn(): boolean {
@@ -850,6 +892,7 @@ export class AcpTransport {
     bootstrap: SessionBootstrap = { mode: 'new' },
   ): Promise<Auggie> {
     try {
+      this.terminals?.setOwnerTab(this.options?.tabId);
       return await createAuggieWithPermissionHandler(
         createOptions,
         (request) => this.handlePermissionRequest(request),
@@ -890,6 +933,7 @@ export class AcpTransport {
       this.handlers?.onContextBreak?.(
         'Native session resume failed; started a fresh ACP session',
       );
+      this.terminals?.setOwnerTab(this.options?.tabId);
       return await createAuggieWithPermissionHandler(
         { ...createOptions, cliArgs },
         (request) => this.handlePermissionRequest(request),
@@ -1017,12 +1061,18 @@ export class AcpTransport {
     }
     this.pendingPermissions.delete(callId);
     this.handlers?.onPermissionResolved?.(callId);
+    const escalation =
+      decision === 'allow_for_session' ||
+      decision === 'allow_interactive_plus' ||
+      decision === 'allow_autopilot';
     const allow =
       decision === 'allow' ||
       decision === 'allow_session' ||
       decision === 'allow_workspace' ||
-      decision === 'allow_always';
-    if (allow && pending.toolName) {
+      decision === 'allow_always' ||
+      escalation;
+    // Narrow escalations approve once. They must not wildcard the tool name.
+    if (allow && pending.toolName && !escalation) {
       if (
         decision === 'allow_session' ||
         decision === 'allow_workspace' ||
@@ -1326,6 +1376,8 @@ export class AcpTransport {
           homeAllowed,
           attachedReadAllowlist: this.attachedReadAllowlist,
           explicitlyAllowedPaths: this.explicitlyAllowedPaths,
+          sessionApprovedMcpTools: this.sessionApprovedMcpTools,
+          sessionApprovedCommandPrefixes: this.sessionApprovedCommandPrefixes,
           command: command || undefined,
           mcpSessionMatch: mcpIdentity
             ? (set) => matchesMcpSessionAllow(set, mcpIdentity)
@@ -1753,16 +1805,22 @@ export class AcpTransport {
 
         if (command || output) {
           if (command) {
-            this.terminals?.announceCommand(callId, command, this.options?.tabTitle);
+            this.terminals?.announceCommand(
+              callId,
+              command,
+              this.options?.tabTitle,
+              this.options?.tabId,
+            );
           }
           this.terminals?.ensureTask({
             callId,
             command: command || undefined,
             status,
+            tabId: this.options?.tabId,
           });
         }
         if (output) {
-          this.terminals?.appendOutput(callId, output);
+          this.terminals?.appendOutput(callId, output, { echoLive: false });
         }
         if (terminal) {
           this.terminals?.markStatus(callId, status, status === 'error' ? 1 : 0);
@@ -1796,6 +1854,19 @@ export class AcpTransport {
         this.seenToolCalls.add(callId);
 
         const rawInput = cached?.rawInput ?? update.rawInput;
+        if (terminal) {
+          const result = parseSubagentResultCall({
+            name: toolName,
+            title,
+            rawInput,
+            rawOutput: update.rawOutput ?? output,
+            status: statusRaw,
+          });
+          if (result) {
+            const sealed = this.subagents.completeByBackgroundAgentId(result.agentId, result.status);
+            if (sealed) this.handlers?.onSubagent?.(sealed);
+          }
+        }
         const subagentRun = this.subagents.upsertFromToolCall({
           toolCallId: callId,
           name: toolName,
@@ -1824,13 +1895,17 @@ export class AcpTransport {
             subagent: {
               agentType: subagentRun.agentType,
               runStatus: subagentRun.status,
-              latestLine: subagentRun.latestLine,
+              latestLine: subagentRun.background?.description || subagentRun.latestLine,
+              description: subagentRun.background?.description,
               stepCount: outline.stepCount,
               elapsedMs: outline.elapsedMs,
               durationMs:
                 subagentRun.completedAt != null
                   ? Math.max(0, subagentRun.completedAt - subagentRun.startedAt)
                   : undefined,
+              startedAt: subagentRun.startedAt,
+              backgroundAgentId: subagentRun.background?.agentId,
+              outputFile: subagentRun.background?.outputFile,
             },
           });
           break;
@@ -1876,6 +1951,29 @@ export class AcpTransport {
               rawOutput: update.rawOutput ?? extractToolOutput(update),
             });
           }
+        }
+
+        if (!/pending_approval/i.test(statusRaw)) {
+          const activityKind: 'shell' | 'mcp' | 'tool' = command
+            ? 'shell'
+            : mcpIdentity
+              ? 'mcp'
+              : 'tool';
+          const fullCommand =
+            command ||
+            (mcpIdentity ? formatMcpStepPrimary(mcpIdentity) : '') ||
+            label;
+          this.handlers?.onToolActivity?.({
+            callId,
+            kind: activityKind,
+            fullCommand,
+            output: output || undefined,
+            outputMode: 'snapshot',
+            ended: terminal,
+            needsInteractiveTerminal: Boolean(
+              this.terminals?.getRecord(callId)?.needsInteractiveTerminal,
+            ),
+          });
         }
 
         this.handlers?.onStep({
