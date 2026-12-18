@@ -154,7 +154,7 @@ test('multi-image paste generates unique staged filenames and appends', () => {
   assert.ok(fs.existsSync(c.filePath));
   const names = new Set([a.name, b.name, c.name]);
   assert.equal(names.size, 3);
-  assert.ok(uniquePasteFilename('image/png').startsWith('paste-'));
+  assert.match(uniquePasteFilename('image/png'), /^\d+-\d+-file\.png$/);
   cleanupTabAttachments(tabId);
 });
 
