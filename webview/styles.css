@@ -1158,26 +1158,48 @@ button, select, textarea, input {
 .msg.user .msg-attach-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px;
   margin-top: 8px;
 }
 .msg.user .msg-attach-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  max-width: 180px;
-  padding: 2px 6px;
+  gap: 2px;
+  max-width: 220px;
+  padding: 0 2px 0 0;
   border: 1px solid var(--vscode-widget-border, rgba(255, 255, 255, 0.12));
   border-radius: 4px;
   background: transparent;
   color: var(--vscode-descriptionForeground);
   font-size: 11px;
+}
+.msg.user .msg-attach-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 2px 4px 2px 6px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
   cursor: pointer;
 }
 .msg.user .msg-attach-chip:hover {
   background: var(--vscode-toolbar-hoverBackground);
   color: var(--vscode-foreground);
 }
+.msg.user .msg-attach-remove {
+  background: none;
+  border: none;
+  color: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+  padding: 0 4px;
+  font-size: 12px;
+  line-height: 1;
+}
+.msg.user .msg-attach-remove:hover { opacity: 1; }
 .msg.user .msg-attach-icon {
   flex-shrink: 0;
   opacity: 0.75;
@@ -1694,13 +1716,16 @@ button, select, textarea, input {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  width: 100%;
+  min-width: 0;
 }
 .attach-strip.hidden { display: none; }
 .attach-chips {
-  display: inline-flex;
+  display: flex;
   flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
+  width: 100%;
 }
 .attach-chip {
   border: 1px dashed var(--border-subtle);
@@ -2767,6 +2792,14 @@ button, select, textarea, input {
   pointer-events: none;
 }
 .drop-overlay[hidden] { display: none !important; }
+.drop-overlay.drop-overlay-shift {
+  background: color-mix(in srgb, var(--vscode-editor-background) 72%, transparent);
+}
+.drop-overlay.drop-overlay-shift .drop-overlay-box {
+  border: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.35));
+  font-weight: 400;
+  box-shadow: none;
+}
 .drop-overlay-box {
   display: flex;
   flex-direction: column;

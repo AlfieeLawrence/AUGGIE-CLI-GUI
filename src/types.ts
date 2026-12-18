@@ -300,6 +300,15 @@ export type WebviewToHostMessage =
       type: 'turn:send';
       text: string;
       attachedFiles: string[];
+      /** Composer chips for this send (metadata + paths, never base64). */
+      attachments?: Array<{
+        id: string;
+        name: string;
+        filePath: string;
+        kind: 'image' | 'file';
+        ephemeral?: boolean;
+        mimeType?: string;
+      }>;
       manualModel?: string;
       thinkingEffort?: ThinkingEffort;
       /** Client submit id for host-side dedupe of rapid Enter races. */
@@ -532,6 +541,7 @@ export type HostToWebviewMessage =
         filePath: string;
         kind: 'image' | 'file';
         ephemeral: boolean;
+        mimeType?: string;
       };
     }
   | {
@@ -542,6 +552,7 @@ export type HostToWebviewMessage =
         filePath: string;
         kind: 'image' | 'file';
         ephemeral: boolean;
+        mimeType?: string;
       }>;
     }
   | {
