@@ -12,9 +12,14 @@ export interface StepSubagentMeta {
   agentType: string;
   runStatus: 'running' | 'completed' | 'failed';
   latestLine?: string;
+  /** Parsed background-agent description (never the boilerplate footer). */
+  description?: string;
   stepCount?: number;
   elapsedMs?: number;
   durationMs?: number;
+  startedAt?: number;
+  backgroundAgentId?: string;
+  outputFile?: string;
 }
 
 /**
@@ -122,6 +127,18 @@ export function sanitizeStepSummary(input: {
             : {}),
           ...(typeof input.subagent.durationMs === 'number'
             ? { durationMs: input.subagent.durationMs }
+            : {}),
+          ...(input.subagent.description
+            ? { description: clip(input.subagent.description, 160) }
+            : {}),
+          ...(typeof input.subagent.startedAt === 'number'
+            ? { startedAt: input.subagent.startedAt }
+            : {}),
+          ...(input.subagent.backgroundAgentId
+            ? { backgroundAgentId: String(input.subagent.backgroundAgentId).slice(0, 120) }
+            : {}),
+          ...(input.subagent.outputFile
+            ? { outputFile: String(input.subagent.outputFile).slice(0, 500) }
             : {}),
         }
       : undefined;

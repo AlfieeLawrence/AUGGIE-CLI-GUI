@@ -5,6 +5,7 @@
 import { AcpTransport, type AcpTransportHandlers, type AcpTransportOptions } from './acpTransport';
 import type { ChangedFileRecord } from './changeMonitor';
 import {
+  clearTabSessionScopedAllows,
   createTabSessionState,
   hibernateTab,
   markSpawned,
@@ -220,14 +221,19 @@ export class TabSessionManager {
   /** Attention flags for inactive tab pills. */
   attentionByTab(activeTabId: string | undefined): Record<
     string,
-    { streaming: boolean; approval: boolean; readOnly: boolean }
+    { streaming: boolean; approval: boolean; readOnly: boolean; backgroundAgents: number }
   > {
-    const out: Record<string, { streaming: boolean; approval: boolean; readOnly: boolean }> = {};
+    const out: Record<
+      string,
+      { streaming: boolean; approval: boolean; readOnly: boolean; backgroundAgents: number }
+    > = {};
     for (const s of this.states.values()) {
       out[s.tabId] = {
         streaming: s.isTurning && s.tabId !== activeTabId,
         approval: s.hasPendingApproval && s.tabId !== activeTabId,
         readOnly: s.isReadOnly,
+        backgroundAgents: [...s.backgroundAgents.values()].filter((a) => a.status === 'running')
+          .length,
       };
     }
     return out;
@@ -263,6 +269,8 @@ export class TabSessionManager {
   }
 
   async disposeTab(tabId: string): Promise<void> {
+    const state = this.states.get(tabId);
+    if (state) clearTabSessionScopedAllows(state);
     const t = this.transports.get(tabId);
     if (t) {
       await t.dispose();

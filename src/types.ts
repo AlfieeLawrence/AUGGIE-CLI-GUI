@@ -36,6 +36,12 @@ export interface SubagentRunView {
   childJsonlPath?: string;
   /** Assisted ask-user blocked write/shell inside a non-interactive subagent. */
   permissionHint?: string;
+  /** Set when the spawn returned immediately and the agent is still running. */
+  background?: {
+    agentId: string;
+    description: string;
+    outputFile?: string;
+  };
 }
 
 export type ReviewFileStatus = 'added' | 'modified' | 'deleted';
@@ -193,6 +199,8 @@ export interface TabAttentionFlags {
   streaming: boolean;
   approval: boolean;
   readOnly: boolean;
+  /** Running background sub-agents in this tab (0 when none). */
+  backgroundAgents?: number;
 }
 
 export interface ToolPermissionView {
@@ -460,6 +468,27 @@ export type WebviewToHostMessage =
       permissionPreset?: PermissionPreset;
       manualModel?: string;
       thinkingEffort?: ThinkingEffort;
+    }
+  | {
+      /** Live task drawer open/closed for the active tab. */
+      type: 'liveTask:expanded';
+      tabId?: string;
+      expanded: boolean;
+    }
+  | {
+      type: 'subscribeSubagentOutput';
+      tabId: string;
+      agentId: string;
+    }
+  | {
+      type: 'unsubscribeSubagentOutput';
+      tabId: string;
+      agentId?: string;
+    }
+  | {
+      /** Open the raw background-agent .output file in an editor tab. */
+      type: 'subagent:openFile';
+      filePath: string;
     };
 
 // ─── Host → Webview ──────────────────────────────────────────────────────────
@@ -541,6 +570,44 @@ export type HostToWebviewMessage =
     }
   | {
       type: 'approval:clear';
+    }
+  | {
+      /** Sync one tab's composer permission mode (escalation or dropdown). */
+      type: 'permission:mode';
+      tabId: string;
+      permissionPreset: PermissionPreset;
+    }
+  | {
+      type: 'liveTask:state';
+      tabId: string;
+      expanded?: boolean;
+      /** Ring-buffer snapshot. Omitted on incremental updates. */
+      output?: string;
+      task: {
+        id: string;
+        kind: 'shell' | 'mcp' | 'tool';
+        fullCommand: string;
+        displayLabel: string;
+        startedAt: number;
+        extraCount: number;
+        needsInteractiveTerminal?: boolean;
+        sticky?: boolean;
+      } | null;
+    }
+  | {
+      type: 'liveTask:chunk';
+      tabId: string;
+      taskId: string;
+      text: string;
+    }
+  | {
+      type: 'subagent:tail';
+      tabId: string;
+      agentId: string;
+      text: string;
+      mode: 'replace' | 'append';
+      status?: 'running' | 'completed' | 'failed';
+      finishedAt?: number;
     }
   | {
       /** Streaming / approval / read-only flags per tab (inactive-tab pills). */

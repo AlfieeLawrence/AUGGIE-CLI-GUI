@@ -77,7 +77,25 @@ import {
   toggleVendorExclusion,
 } from './routerExclusions';
 import { formatApprovalDisplay } from './approvalDisplay';
-import type { PermissionPreset, ToolDecision } from './permissions';
+import {
+  isAssistedFileOp,
+  isBashOrShellTool,
+  isMcpTool,
+  type PermissionPreset,
+  type ToolDecision,
+} from './permissions';
+import { mcpSessionToolId, recordSessionAllow } from './sessionEscalation';
+import {
+  collapsedTaskLabel,
+  finishActiveTask,
+  liveFlushEnabled,
+  mergeTaskOutput,
+  noteActiveTask,
+  selectLiveTask,
+  LiveOutputGate,
+} from './activeTasks';
+import { clearTabSessionScopedAllows } from './tabSession';
+import { isAllowedOutputPath, startSubagentOutputTail } from './subagentOutputTail';
 import { ThreadApprovalsRegistry } from './pendingApprovals';
 import {
   OpenTabPrefsStore,
@@ -112,7 +130,7 @@ import {
   readJsonlStat,
   readJsonlStatAsync,
 } from './sessionHistory';
-import { reconstructSubagentRunsFromJsonl } from './subagentTracker';
+import { reconstructSubagentRunsFromJsonl, type SubagentRun } from './subagentTracker';
 import {
   findSessionJsonlPath,
   formatContextLabel,
@@ -262,6 +280,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return this.tabSessions.listStates().find((s) => s.isTurning)?.tabId;
   }
   private readonly terminals = new TaskTerminalService();
+  private readonly liveGate = new LiveOutputGate();
+  private readonly subagentTails = new Map<string, { dispose: () => void }>();
   /** Ephemeral pasted/dropped attachments staged under os.tmpdir() (never base64 in session files). */
   private readonly stagedAttachments = new Map<string, StagedAttachment>();
   /** Interactive+ explicit attachment paths per tab. */
@@ -333,6 +353,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.router = new CrossVendorModelRouter(this.catalog, () => this.readRouterRuntimeConfig());
     this.terminals.setStopHandler(() => {
       void this.transport.stop();
+    });
+    this.terminals.setActivityHandler((ev) => {
+      if (!ev.tabId) return;
+      this.ingestTaskActivity(ev.tabId, {
+        callId: ev.callId,
+        kind: ev.kind,
+        fullCommand: ev.fullCommand,
+        cwd: ev.cwd,
+        output: ev.chunk,
+        outputMode: 'append',
+        ended: Boolean(ev.ended),
+        needsInteractiveTerminal: ev.needsInteractiveTerminal,
+      });
     });
     this.terminals.setStallHandler((info) => {
       this.post({
@@ -565,6 +598,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Drop per-tab composer prefs so History reopen / new draft reseeds from defaults.
     this.openTabPrefs.delete(threadId);
     this.cleanupAttachmentsForTab(threadId);
+    const closing = this.tabSessions.getState(threadId);
+    if (closing) clearTabSessionScopedAllows(closing);
+    this.explicitlyAllowedByTab.delete(threadId);
+    this.tabSessions.getTransport(threadId)?.clearSessionAllowlists();
+    this.disposeSubagentTails(threadId);
     // Free this tab's auggie --acp unless it is mid-turn (idle hibernation reclaims it later).
     if (!this.isTabBusy(threadId)) {
       this.tabStartPromises.delete(threadId);
@@ -1193,7 +1231,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       },
     });
     transport.setHandlers(this.buildTabHandlers(threadId));
-    transport.setExplicitlyAllowedPaths(this.explicitlyAllowedByTab.get(threadId));
+    const state = this.tabSessions.ensureState({
+      tabId: threadId,
+      workspaceRoot: this.workspaceRoot() || '',
+    });
+    const extraPaths = this.explicitlyAllowedByTab.get(threadId);
+    if (extraPaths) {
+      for (const p of extraPaths) state.explicitlyAllowedPaths.add(p);
+    }
+    transport.bindSessionAllowlists(state);
   }
 
   /** Handlers stamped with the owning threadId — chunks/steps/permissions never cross tabs. */
@@ -1217,6 +1263,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       },
       onStep: (event) => this.handleStepEvent(event, threadId),
       onSubagent: (run) => {
+        this.noteBackgroundFromRun(threadId, run);
         if (threadId !== this.activeThreadId) return;
         this.post({
           type: 'subagent:update',
@@ -1224,6 +1271,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           run,
           threadId,
         });
+      },
+      onToolActivity: (event) => {
+        this.ingestTaskActivity(threadId, event);
       },
       // Dedicated approval dock — never depend on step-card classification for Allow/Deny.
       onPermission: (approval) => {
@@ -1826,6 +1876,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             mcpSessionKey: msg.mcpSessionKey,
             mcpRuleName: msg.mcpRuleName,
           });
+          break;
+        case 'liveTask:expanded': {
+          const tabId = msg.tabId || this.activeThreadId;
+          if (!tabId) break;
+          const tab = this.tabSessions.getState(tabId);
+          if (tab) tab.liveTaskExpanded = Boolean(msg.expanded);
+          this.publishLiveTask(tabId, { snapshot: true });
+          break;
+        }
+        case 'subscribeSubagentOutput':
+          this.subscribeSubagentOutput(msg.tabId, msg.agentId);
+          break;
+        case 'unsubscribeSubagentOutput':
+          this.disposeSubagentTails(msg.tabId, msg.agentId);
+          break;
+        case 'subagent:openFile':
+          await this.openSubagentOutputFile(msg.filePath);
           break;
         case 'session:action':
           await this.handleSession(msg.op, msg.sessionId);
@@ -2567,6 +2634,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       !sessionKey
     ) {
       approvalTransport.resolvePermission(callId, 'allow');
+      return;
+    }
+
+    if (
+      decision === 'allow_for_session' ||
+      decision === 'allow_interactive_plus' ||
+      decision === 'allow_autopilot'
+    ) {
+      const threadId = pending?.threadId || this.activeThreadId;
+      if (decision === 'allow_for_session' && pending && threadId) {
+        this.recordNarrowSessionAllow(threadId, pending);
+      }
+      if (decision === 'allow_interactive_plus' && threadId) {
+        this.setTabPermissionMode(threadId, 'interactive_plus');
+      }
+      if (decision === 'allow_autopilot' && threadId) {
+        this.setTabPermissionMode(threadId, 'autopilot');
+      }
+      approvalTransport.resolvePermission(callId, decision);
+      if (decision === 'allow_autopilot' && threadId) {
+        this.approveQueuedPrompts(threadId, callId);
+      }
       return;
     }
 
@@ -3454,7 +3543,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     if (op === 'open') {
+      this.disposeSubagentTails();
       await this.resumeThreadOrSession(threadId);
+      this.publishLiveTask(threadId, { snapshot: true });
       void this.refreshStats().then(() => this.postTurnState('idle'));
       return;
     }
@@ -5198,8 +5289,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private syncExplicitPathsToTransport(tabId: string | undefined): void {
     const id = tabId || this.activeThreadId || 'tab';
-    const set = this.explicitlyAllowedByTab.get(id);
-    this.tabSessions.getTransport(id)?.setExplicitlyAllowedPaths(set);
+    const state = this.tabSessions.ensureState({
+      tabId: id,
+      workspaceRoot: this.workspaceRoot() || '',
+    });
+    const extra = this.explicitlyAllowedByTab.get(id);
+    if (extra) {
+      for (const p of extra) state.explicitlyAllowedPaths.add(p);
+    }
+    this.tabSessions.getTransport(id)?.bindSessionAllowlists(state);
   }
 
   private async handleOpenAttachment(filePath: string): Promise<void> {
@@ -5423,6 +5521,282 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
     cleanupTabAttachments(tabId);
+  }
+
+  private setTabPermissionMode(tabId: string, preset: PermissionPreset): void {
+    if (tabId === this.activeThreadId) {
+      this.setActiveTabPermissionMode(preset);
+    } else {
+      const existing = this.openTabPrefs.get(tabId);
+      if (existing) {
+        this.openTabPrefs.update(tabId, {
+          permissionMode: preset,
+          permissionModeOverridden: true,
+        });
+      }
+      this.tabSessions.setPermissionMode(tabId, preset);
+    }
+    this.post({ type: 'permission:mode', tabId, permissionPreset: preset });
+  }
+
+  private recordNarrowSessionAllow(
+    tabId: string,
+    pending: import('./types').PendingApproval,
+  ): void {
+    const tab = this.tabSessions.ensureState({
+      tabId,
+      workspaceRoot: this.workspaceRoot() || '',
+    });
+    const kind = pending.kind || '';
+    const toolName = pending.mcpTool || pending.toolName || '';
+    const title = pending.title || pending.headline || pending.label || '';
+    const mcpId = mcpSessionToolId(pending.mcpServer, pending.mcpTool || pending.toolName);
+    const mcp = Boolean(pending.mcpAllowActions || pending.mcpServer || pending.mcpTool) ||
+      isMcpTool(kind, toolName, title);
+    const shell = !mcp && (Boolean(pending.command) || isBashOrShellTool(kind, toolName, title));
+    const file =
+      !mcp && !shell && (Boolean(pending.path) || isAssistedFileOp(kind, toolName, title));
+    recordSessionAllow(tab, {
+      isFile: file,
+      isShell: shell,
+      isMcp: mcp,
+      path: pending.path,
+      command: pending.command,
+      mcpId,
+      cwd: tab.workspaceRoot || this.workspaceRoot(),
+    });
+    if (file && pending.path) {
+      let set = this.explicitlyAllowedByTab.get(tabId);
+      if (!set) {
+        set = new Set();
+        this.explicitlyAllowedByTab.set(tabId, set);
+      }
+      set.add(pending.path);
+    }
+    this.tabSessions.getTransport(tabId)?.bindSessionAllowlists(tab);
+  }
+
+  private approveQueuedPrompts(tabId: string, exceptCallId: string): void {
+    const transport = this.tabSessions.getTransport(tabId);
+    for (const approval of this.approvalsByThread.listForThread(tabId)) {
+      if (approval.callId === exceptCallId || approval.requestId === exceptCallId) continue;
+      transport?.resolvePermission(approval.callId, 'allow');
+    }
+  }
+
+  private ingestTaskActivity(
+    tabId: string,
+    ev: {
+      callId: string;
+      kind: 'shell' | 'mcp' | 'tool';
+      fullCommand: string;
+      cwd?: string;
+      output?: string;
+      outputMode?: 'append' | 'snapshot';
+      ended?: boolean;
+      needsInteractiveTerminal?: boolean;
+    },
+  ): void {
+    const tab = this.tabSessions.ensureState({
+      tabId,
+      workspaceRoot: this.workspaceRoot() || '',
+    });
+    const workspaceRoot = tab.workspaceRoot || this.workspaceRoot() || '';
+    const mode = ev.outputMode === 'snapshot' ? 'snapshot' : 'append';
+    if (ev.ended) {
+      const existing = tab.activeTasks.get(ev.callId);
+      if (existing && ev.output) {
+        existing.output = mergeTaskOutput(existing.output, ev.output, mode).output;
+      }
+      const removed = finishActiveTask(tab.activeTasks, ev.callId);
+      if (ev.needsInteractiveTerminal) {
+        const full = removed?.fullCommand || ev.fullCommand || ev.callId;
+        tab.interactiveHold = {
+          id: ev.callId,
+          fullCommand: full,
+          displayLabel: removed?.displayLabel || collapsedTaskLabel(full, workspaceRoot),
+          needsInteractiveTerminal: true,
+        };
+      } else if (tab.interactiveHold?.id === ev.callId) {
+        tab.interactiveHold = undefined;
+      }
+      if (tab.activeTasks.size === 0) tab.liveTaskExpanded = false;
+      this.publishLiveTask(tabId);
+      return;
+    }
+
+    const before = selectLiveTask(tab.activeTasks)?.task.id;
+    const task = noteActiveTask(tab.activeTasks, {
+      id: ev.callId,
+      kind: ev.kind,
+      fullCommand: ev.fullCommand,
+      cwd: ev.cwd,
+      workspaceRoot,
+    });
+    const merged = ev.output
+      ? mergeTaskOutput(task.output, ev.output, mode)
+      : { output: task.output, delta: '' };
+    task.output = merged.output;
+    const selected = selectLiveTask(tab.activeTasks);
+    const selectionChanged = selected?.task.id !== before;
+    if (selectionChanged) this.publishLiveTask(tabId, { snapshot: tab.liveTaskExpanded });
+    const flush = liveFlushEnabled({
+      tabActive: tabId === this.activeThreadId,
+      expanded: tab.liveTaskExpanded,
+    });
+    if (!merged.delta || selected?.task.id !== task.id) return;
+    if (!flush) {
+      this.liveGate.push(`${tabId}\0${task.id}`, merged.delta, { enabled: false, now: Date.now() });
+      return;
+    }
+    if (mode === 'snapshot') {
+      const due = this.liveGate.push(`${tabId}\0${task.id}`, '.', {
+        enabled: true,
+        now: Date.now(),
+      });
+      if (due && !selectionChanged) this.publishLiveTask(tabId, { snapshot: true });
+      return;
+    }
+    if (!selectionChanged) {
+      const flushed = this.liveGate.push(`${tabId}\0${task.id}`, merged.delta, {
+        enabled: true,
+        now: Date.now(),
+      });
+      if (flushed) {
+        this.post({ type: 'liveTask:chunk', tabId, taskId: task.id, text: flushed.text });
+      }
+    }
+  }
+
+  private publishLiveTask(tabId: string, opts?: { snapshot?: boolean }): void {
+    if (!tabId || tabId !== this.activeThreadId) return;
+    const tab = this.tabSessions.getState(tabId);
+    if (!tab) return;
+    const selected = selectLiveTask(tab.activeTasks);
+    if (!selected) {
+      if (tab.interactiveHold) {
+        this.post({
+          type: 'liveTask:state',
+          tabId,
+          expanded: false,
+          output: '',
+          task: {
+            id: tab.interactiveHold.id,
+            kind: 'shell',
+            fullCommand: tab.interactiveHold.fullCommand,
+            displayLabel: tab.interactiveHold.displayLabel,
+            startedAt: 0,
+            extraCount: 0,
+            needsInteractiveTerminal: true,
+            sticky: true,
+          },
+        });
+        return;
+      }
+      this.post({ type: 'liveTask:state', tabId, expanded: false, task: null });
+      return;
+    }
+    const expanded = tab.liveTaskExpanded;
+    this.post({
+      type: 'liveTask:state',
+      tabId,
+      expanded,
+      output: opts?.snapshot && expanded ? selected.task.output : undefined,
+      task: {
+        id: selected.task.id,
+        kind: selected.task.kind,
+        fullCommand: selected.task.fullCommand,
+        displayLabel: selected.task.displayLabel,
+        startedAt: selected.task.startedAt,
+        extraCount: selected.extra,
+        needsInteractiveTerminal: Boolean(selected.task.needsInteractiveTerminal),
+        sticky: false,
+      },
+    });
+  }
+
+  private noteBackgroundFromRun(tabId: string, run: SubagentRun): void {
+    const bg = run.background;
+    if (!bg?.agentId) return;
+    const tab = this.tabSessions.ensureState({
+      tabId,
+      workspaceRoot: this.workspaceRoot() || '',
+    });
+    const prev = tab.backgroundAgents.get(bg.agentId);
+    const status = run.status === 'failed' ? 'failed' : run.status === 'completed' ? 'completed' : 'running';
+    if (prev && prev.status !== 'running' && status === 'running') return;
+    tab.backgroundAgents.set(bg.agentId, {
+      id: bg.agentId,
+      description: bg.description || prev?.description || run.delegatedPrompt || 'Agent',
+      outputFile: bg.outputFile || prev?.outputFile,
+      startedAt: prev?.startedAt ?? run.startedAt,
+      finishedAt: status === 'running' ? undefined : run.completedAt ?? prev?.finishedAt ?? Date.now(),
+      status: prev && prev.status !== 'running' ? prev.status : status,
+    });
+    this.pushTabAttention(true);
+  }
+
+  private subscribeSubagentOutput(tabId: string, agentId: string): void {
+    this.disposeSubagentTails(tabId);
+    const tab = this.tabSessions.getState(tabId);
+    const outputFile = tab?.backgroundAgents.get(agentId)?.outputFile;
+    if (!outputFile) return;
+    const roots = [os.tmpdir(), this.workspaceRoot() || ''].filter(Boolean);
+    const tail = startSubagentOutputTail({
+      filePath: outputFile,
+      allowedRoots: roots,
+      onText: (text, mode) => {
+        if (!text || this.activeThreadId !== tabId) return;
+        this.post({ type: 'subagent:tail', tabId, agentId, text, mode });
+      },
+      onTerminal: (status) => {
+        const rec = this.tabSessions.getState(tabId)?.backgroundAgents.get(agentId);
+        const finishedAt = Date.now();
+        if (rec && rec.status === 'running') {
+          rec.status = status;
+          rec.finishedAt = finishedAt;
+        }
+        const run = this.tabSessions.getTransport(tabId)?.sealBackgroundAgent(agentId, status, finishedAt);
+        if (run) this.noteBackgroundFromRun(tabId, run);
+        else this.pushTabAttention(true);
+        if (this.activeThreadId === tabId) {
+          this.post({
+            type: 'subagent:tail',
+            tabId,
+            agentId,
+            text: '',
+            mode: 'append',
+            status,
+            finishedAt,
+          });
+        }
+      },
+    });
+    if (!tail.accepted) return;
+    this.subagentTails.set(`${tabId}\0${agentId}`, tail);
+  }
+
+  private disposeSubagentTails(tabId?: string, agentId?: string): void {
+    for (const [key, tail] of [...this.subagentTails]) {
+      const splitAt = key.indexOf('\0');
+      const tid = splitAt >= 0 ? key.slice(0, splitAt) : key;
+      const aid = splitAt >= 0 ? key.slice(splitAt + 1) : '';
+      if (tabId && tid !== tabId) continue;
+      if (agentId && aid !== agentId) continue;
+      tail.dispose();
+      this.subagentTails.delete(key);
+    }
+  }
+
+  private async openSubagentOutputFile(filePath: string): Promise<void> {
+    const roots = [os.tmpdir(), this.workspaceRoot() || ''].filter(Boolean);
+    if (!isAllowedOutputPath(filePath, roots)) return;
+    try {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(filePath));
+      await vscode.window.showTextDocument(doc, { preview: true, preserveFocus: false });
+    } catch {
+      void vscode.window.showWarningMessage('Output file is not available yet.');
+    }
   }
 
   private post(msg: HostToWebviewMessage): void {
