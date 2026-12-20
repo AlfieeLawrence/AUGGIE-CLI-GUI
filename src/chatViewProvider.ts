@@ -177,8 +177,30 @@ import {
 } from './contextProviders';
 import { approvePlan, enterPlanMode, isPlanMutationBlocked } from './planBuild';
 import { truncateSessionBeforeUserMessage } from './sessionForkPoint';
-import { matchWorktree, parseWorktreeList, realPathOrResolved } from './worktreeIsolation';
+import {
+  matchWorktree,
+  mergeHasConflicts,
+  mergeWorktreeGuard,
+  parseWorktreeList,
+  realPathOrResolved,
+  removeWorktreeAndRecover,
+  removeWorktreeGuard,
+  sameFilesystemPath,
+  type GitResult,
+} from './worktreeIsolation';
+import { selectRecentSessions, snippetPreview } from './agentsRail';
+import { readSessionUsageFromDisk } from './sessionUsageFile';
 import { planRestartSessionId, requestPlanRestart, shouldRunPendingPlanRestart } from './planRestart';
+import { ViewBridge } from './viewBridge';
+import { PlanEntryStore } from './planEntries';
+import { imageExtension } from './inlinePreview';
+import {
+  agentStatus,
+  backgroundNotificationText,
+  modeBadge,
+  normalizeBackgroundNotifyMode,
+  shouldNotifyBackgroundEvent,
+} from './backgroundNotifications';
 import {
   elicitationFields,
   serializeElicitationResponse,
@@ -344,6 +366,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private view?: vscode.WebviewView;
   private viewVisible = false;
+  private agentsPanel?: vscode.WebviewPanel;
+  private agentsPanelVisible = false;
+  private readonly viewBridge = new ViewBridge<vscode.Webview>();
+  private readonly planEntries = new PlanEntryStore();
+  private readonly notifiedApprovals = new Set<string>();
+  private imagePreviewCounter = 0;
   /** Per-tab ACP transports + lifecycle state (multi-session isolation). */
   private readonly tabSessions = new TabSessionManager();
   /** Inert fallback transport — never started; used when the active tab has no transport yet. */
@@ -1008,6 +1036,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   ): void {
     this.view = webviewView;
     this.viewVisible = webviewView.visible;
+    this.viewBridge.attach('sidebar', webviewView.webview);
     webviewView.onDidChangeVisibility(() => {
       this.viewVisible = webviewView.visible;
       if (webviewView.visible) {
@@ -1016,9 +1045,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     });
     webviewView.onDidDispose(() => {
-      // Closing the webview must never leave ACP wedged on requestPermission.
       this.view = undefined;
       this.viewVisible = false;
+      this.viewBridge.detach('sidebar');
+      // The full-screen panel shares these sessions, so keep them while it is open.
+      if (this.agentsPanel) return;
+      // Closing the webview must never leave ACP wedged on requestPermission.
       this.approvalsByThread.clearAll();
       this.cancelAllTabPermissions();
       this.stagedAttachments.clear();
@@ -1026,11 +1058,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
     webviewView.webview.options = {
       enableScripts: true,
-      localResourceRoots: [
-        vscode.Uri.joinPath(this.extensionUri, 'dist'),
-        vscode.Uri.joinPath(this.extensionUri, 'media'),
-        vscode.Uri.joinPath(this.extensionUri, 'webview'),
-      ],
+      localResourceRoots: this.webviewResourceRoots(),
     };
 
     // Register before HTML so early webview posts are never dropped.
@@ -1040,7 +1068,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }),
     );
 
-    webviewView.webview.html = this.getHtml(webviewView.webview);
+    webviewView.webview.html = this.getHtml(webviewView.webview, 'sidebar');
     this.pushThreads();
     this.pushReviewForActiveThread();
     this.syncApprovalsForActiveThread();
@@ -1176,6 +1204,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   dispose(): void {
+    this.agentsPanel?.dispose();
     setActivePermissionModeGetter(undefined);
     setElicitationHandler(undefined);
     for (const waiter of this.elicitationWaiters.values()) waiter.resolve({ action: 'cancel' });
@@ -1272,8 +1301,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.approvalsByThread.upsert(threadId, stamped);
     this.tabSessions.setPendingApproval(threadId, true);
     this.pushTabAttention();
-    if (threadId !== this.activeThreadId || !this.viewVisible) {
-      this.maybeNotifyBackground('permission');
+    const approvalKey = `${threadId}:${stamped.requestId || stamped.callId || ''}`;
+    if (!this.notifiedApprovals.has(approvalKey)) {
+      this.notifiedApprovals.add(approvalKey);
+      this.notifyBackgroundAgent('approval', threadId);
     }
     return stamped;
   }
@@ -1414,6 +1445,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
       },
       onStep: (event) => this.handleStepEvent(event, threadId),
+      onPlan: (entries) => {
+        this.planEntries.set(threadId, entries);
+        this.post({ type: 'plan:entries', tabId: threadId, entries: this.planEntries.get(threadId) });
+      },
       onSubagent: (run) => {
         this.noteBackgroundFromRun(threadId, run);
         if (threadId !== this.activeThreadId) return;
@@ -1575,6 +1610,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!force && sig === this.attentionSig) return;
     this.attentionSig = sig;
     this.post({ type: 'tabs:attention', attention });
+    this.pushAgentsState();
   }
 
   /** Restart the active tab's auggie process (+ its MCP servers); session id is retained. */
@@ -2062,6 +2098,53 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'worktree:new':
           await this.newWorktreeTab();
           break;
+        case 'view:ready':
+          this.hydrateView(this.agentsPanel && !this.view ? 'panel' : 'sidebar');
+          if (this.agentsPanel) this.hydrateView('panel');
+          break;
+        case 'agentsPanel:open':
+          this.openAgentsPanel();
+          break;
+        case 'agents:quickSwitch':
+          await this.quickSwitchAgent();
+          break;
+        case 'agents:new':
+          if (msg.kind === 'worktree') await this.newWorktreeTab();
+          else if (msg.kind === 'readonly') await this.newReadOnlyTask();
+          else await this.newTask();
+          break;
+        case 'agents:openSubagent':
+          await this.openSubagentFromRail(msg.tabId, msg.agentId);
+          break;
+        case 'agents:action':
+          await this.handleAgentRailAction(msg.tabId, msg.action);
+          break;
+        case 'agents:recent':
+          await this.pushRecentSessions();
+          break;
+        case 'agents:resume':
+          await this.resumeCliSessionInNewTab(msg.sessionId, msg.title);
+          this.pushAgentsState();
+          break;
+        case 'worktree:action':
+          await this.handleWorktreeAction(msg.tabId, msg.action);
+          break;
+        case 'preview:openDiff':
+          await this.handleReviewOpenDiff(msg.path, Boolean(msg.beside));
+          break;
+        case 'review:openDiffBeside':
+          await this.handleReviewOpenDiff(msg.path, true);
+          break;
+        case 'preview:openImage': {
+          const filePath = String(msg.filePath || '');
+          if (filePath && fs.existsSync(filePath)) {
+            await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(filePath), {
+              preview: true,
+              viewColumn: vscode.ViewColumn.Beside,
+            });
+          }
+          break;
+        }
         case 'history:browse':
           await this.browseCliSessions();
           break;
@@ -2712,6 +2795,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.lastAssistantTimestampMs = Date.now();
       }
       this.finalizeAssistantTurn(threadId);
+      if (!this.tabSessions.getState(threadId)?.wasInterrupted) {
+        this.notifyBackgroundAgent('finished', threadId, Date.now() - turn.startedAtMs);
+      }
       for (const edited of turn.editPaths) {
         if (this.isTrackedMcpConfig(edited)) {
           const editedState = this.tabSessions.getState(threadId);
@@ -3291,6 +3377,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private handleStepEvent(event: {
+    diffPreview?: import('./inlinePreview').InlineDiffPreview;
+    images?: import('./inlinePreview').ToolImageSource[];
     callId: string;
     status: import('./types').StepStatus;
     label: string;
@@ -3305,7 +3393,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }, ownerThreadId: string): void {
     const ctx = this.turnCtx(ownerThreadId);
     // Persist only the lightweight StepSummary — never args payloads / stdout.
-    const step = sanitizeStepSummary(event);
+    const imagePaths = this.storeToolImages(ownerThreadId, event.images);
+    const step = sanitizeStepSummary({
+      ...event,
+      ...(imagePaths.length ? { imagePaths } : {}),
+    });
     upsertStep(ctx.steps, step);
     if (step.kind === 'edit' && step.path) {
       this.trackEditedPath(step.path, ownerThreadId);
@@ -3354,6 +3446,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       terminalId: event.terminalId || step.terminalId,
       subagent: step.subagent,
     });
+    if (step.imagePaths?.length) {
+      const images = step.imagePaths
+        .map((filePath) => ({ filePath, uri: this.imageUri(filePath) || '' }))
+        .filter((image) => image.uri);
+      if (images.length) {
+        this.post({ type: 'preview:image', tabId: ownerThreadId, callId: step.callId, images });
+      }
+    }
     this.pushLiveTaskState(ownerThreadId);
   }
 
@@ -6071,6 +6171,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       threads,
     });
     this.pushTabAttention();
+    this.pushAgentsState();
   }
 
   private toThreadSummary(
@@ -7134,7 +7235,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
-  private async handleReviewOpenDiff(relOrAbs: string): Promise<void> {
+  private async handleReviewOpenDiff(relOrAbs: string, beside = false): Promise<void> {
     const root = this.workspaceRoot();
     const rel =
       (root ? toWorkspaceRel(root, relOrAbs) : undefined) ||
@@ -7155,10 +7256,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         beforeUri,
         afterUri,
         `${path.basename(rel)} (Auggie)`,
+        ...(beside ? [{ viewColumn: vscode.ViewColumn.Beside, preview: true }] : []),
       );
       return;
     }
-    await vscode.commands.executeCommand('vscode.open', afterUri, { preview: true });
+    await vscode.commands.executeCommand('vscode.open', afterUri, {
+      preview: true,
+      ...(beside ? { viewColumn: vscode.ViewColumn.Beside } : {}),
+    });
   }
 
   private async handleAttachQuick(
@@ -7647,10 +7752,555 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private post(msg: HostToWebviewMessage): void {
-    void this.view?.webview.postMessage(msg);
+    this.viewBridge.post(msg);
   }
 
-  private getHtml(webview: vscode.Webview): string {
+  private webviewResourceRoots(): vscode.Uri[] {
+    const roots = [
+      vscode.Uri.joinPath(this.extensionUri, 'dist'),
+      vscode.Uri.joinPath(this.extensionUri, 'media'),
+      vscode.Uri.joinPath(this.extensionUri, 'webview'),
+      vscode.Uri.file(this.context.globalStorageUri.fsPath),
+      vscode.Uri.file(os.tmpdir()),
+    ];
+    for (const folder of vscode.workspace.workspaceFolders ?? []) roots.push(folder.uri);
+    for (const state of this.tabSessions.listStates()) {
+      if (state.workspaceRoot) roots.push(vscode.Uri.file(state.workspaceRoot));
+    }
+    return roots;
+  }
+
+  /** Open the full-screen Agents Panel on the same TabSession manager as the sidebar. */
+  openAgentsPanel(): void {
+    if (this.agentsPanel) {
+      this.agentsPanel.reveal(vscode.ViewColumn.Active);
+      return;
+    }
+    const panel = vscode.window.createWebviewPanel(
+      'auggieChat.agentsPanel',
+      'Auggie Agents',
+      vscode.ViewColumn.Active,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: this.webviewResourceRoots(),
+      },
+    );
+    panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'media', 'icon.svg');
+    this.agentsPanel = panel;
+    this.agentsPanelVisible = panel.visible;
+    this.viewBridge.attach('panel', panel.webview);
+    panel.webview.onDidReceiveMessage((msg: WebviewToHostMessage) => {
+      void this.onMessage(msg);
+    });
+    panel.onDidChangeViewState(() => {
+      this.agentsPanelVisible = panel.visible;
+    });
+    panel.onDidDispose(() => {
+      this.viewBridge.detach('panel');
+      this.agentsPanel = undefined;
+      this.agentsPanelVisible = false;
+      if (!this.view) {
+        this.approvalsByThread.clearAll();
+        this.cancelAllTabPermissions();
+        this.stagedAttachments.clear();
+        cleanupAllAttachmentTemp();
+      }
+    });
+    panel.webview.html = this.getHtml(panel.webview, 'panel');
+  }
+
+  /** Send the current shared state to a view that has just loaded. */
+  private hydrateView(target: 'sidebar' | 'panel'): void {
+    const send = (msg: HostToWebviewMessage) => this.viewBridge.postTo(target, msg);
+    send({ type: 'view:layout', mode: target });
+    this.pushThreads();
+    const active = this.activeThreadId ? this.resolveThread(this.activeThreadId) : undefined;
+    if (active) {
+      send({ type: 'thread:show', thread: this.toThreadSummary(active), freshContext: this.freshContext });
+    }
+    this.pushReviewForActiveThread();
+    this.syncApprovalsForActiveThread();
+    send({ type: 'settings:state', settings: this.buildSettingsView() });
+    this.pushComposerPrefsToWebview();
+    if (this.activeThreadId) {
+      send({ type: 'plan:entries', tabId: this.activeThreadId, entries: this.planEntries.get(this.activeThreadId) });
+      this.publishLiveTask(this.activeThreadId, { snapshot: true });
+      this.replayElicitations(this.activeThreadId);
+    }
+    this.postTurnState(this.isTabTurning(this.activeThreadId) ? 'running' : 'idle');
+    this.pushAgentsState();
+  }
+
+  private pushAgentsState(): void {
+    const openIds = this.getOpenTabIds().filter(
+      (id) => Boolean(this.threads.get(id)) || this.draftThread?.id === id,
+    );
+    const attention = this.tabSessions.attentionByTab(this.activeThreadId);
+    const agents = openIds.map((id) => {
+      const state = this.tabSessions.getState(id);
+      const thread = this.resolveThread(id);
+      const flags = (attention as Record<string, { streaming?: boolean; approval?: boolean; backgroundAgents?: number }>)[id];
+      const subagents = [...(state?.backgroundAgents.values() ?? [])]
+        .filter((agent) => agent.status === 'running')
+        .map((agent) => ({
+          id: agent.id,
+          title: agent.description || 'Sub-agent',
+          status: 'Sub-Agent Running',
+        }));
+      return {
+        id,
+        title: thread?.title || state?.title || 'Chat',
+        status: agentStatus({
+          streaming: Boolean(flags?.streaming || state?.isTurning),
+          approval: Boolean(flags?.approval || state?.hasPendingApproval),
+          backgroundAgents: subagents.length || flags?.backgroundAgents || 0,
+          hibernated: Boolean(state?.hibernated),
+        }),
+        badge: modeBadge({
+          permissionMode: state?.worktreeUnresolved ? 'assisted' : this.permissionModeForTab(id),
+          readOnly: this.isTabReadOnly(id),
+          planMode: Boolean(state?.planMode),
+        }),
+        ...(state?.worktreeSlug !== undefined ? { worktree: state.worktreeSlug || 'worktree' } : {}),
+        active: id === this.activeThreadId,
+        subagents,
+        ...this.agentRailDetails(id),
+      };
+    });
+    this.post({ type: 'agents:state', activeTabId: this.activeThreadId, agents });
+  }
+
+  private static readonly PINNED_AGENTS_KEY = 'auggieChat.pinnedAgents.v1';
+  private readonly usageCostCache = new Map<string, { at: number; cost?: string }>();
+
+  private pinnedAgentIds(): Set<string> {
+    return new Set(this.context.workspaceState.get<string[]>(ChatViewProvider.PINNED_AGENTS_KEY, []).filter(Boolean));
+  }
+
+  private recordedCost(sessionId: string | undefined): string | undefined {
+    if (!sessionId) return undefined;
+    const cached = this.usageCostCache.get(sessionId);
+    if (cached && Date.now() - cached.at < 30_000) return cached.cost;
+    const cost = readSessionUsageFromDisk(sessionId)?.cost;
+    this.usageCostCache.set(sessionId, { at: Date.now(), cost });
+    return cost;
+  }
+
+  private agentRailDetails(id: string): Partial<import('./types').AgentRailItem> {
+    const state = this.tabSessions.getState(id);
+    const thread = this.resolveThread(id);
+    const files = [...(state?.changedFiles.values() ?? [])];
+    const additions = files.reduce((sum, file) => sum + (file.additions || 0), 0);
+    const deletions = files.reduce((sum, file) => sum + (file.deletions || 0), 0);
+    const messages = thread?.messages ?? [];
+    const lastMessage = [...messages].reverse().find((message) => message.text?.trim());
+    const modelFromMessage = [...messages].reverse().map((message) => (message as { model?: string }).model).find(Boolean);
+    const model = state?.lastModelId || this.openTabPrefs.get(id)?.model || modelFromMessage;
+    const sessionId = thread?.nativeSessionId || state?.sessionId;
+    const cost = this.recordedCost(sessionId);
+    const updated = thread?.updatedAt ? Date.parse(thread.updatedAt) : NaN;
+    const lastActivityAt = Math.max(state?.lastActivityAt ?? 0, Number.isFinite(updated) ? updated : 0);
+    const elicitation = [...this.elicitationWaiters.values()].some((waiter) => waiter.tabId === id);
+    const runningSub = [...(state?.backgroundAgents.values() ?? [])].find((agent) => agent.status === 'running');
+    const startedAt = state?.isTurning ? state.lastTurnAt : runningSub?.startedAt;
+    return {
+      pinned: this.pinnedAgentIds().has(id),
+      elicitation,
+      ...(model ? { model } : {}),
+      ...(cost ? { cost } : {}),
+      changedFiles: files.length,
+      additions,
+      deletions,
+      ...(lastActivityAt ? { lastActivityAt } : {}),
+      ...(startedAt ? { startedAt } : {}),
+      ...(lastMessage ? { snippet: snippetPreview(lastMessage.text) } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      worktreeVerified: state?.worktreeSlug !== undefined && !state.worktreeUnresolved && Boolean(state.workspaceRoot),
+    };
+  }
+
+  private async openSubagentFromRail(tabId: string, agentId: string): Promise<void> {
+    if (!tabId || !agentId) return;
+    if (this.activeThreadId !== tabId) {
+      this.disposeSubagentTails();
+      await this.resumeThreadOrSession(tabId);
+      this.publishLiveTask(tabId, { snapshot: true });
+    }
+    const record = this.tabSessions.getState(tabId)?.backgroundAgents.get(agentId);
+    this.post({
+      type: 'subagent:open',
+      tabId,
+      agentId,
+      title: record?.description || 'Sub-agent',
+      ...(record?.outputFile ? { outputFile: record.outputFile } : {}),
+      ...(record?.startedAt ? { startedAt: record.startedAt } : {}),
+      status: record?.status === 'failed' ? 'failed' : record?.status === 'completed' ? 'completed' : 'running',
+    });
+  }
+
+  private async setAgentPinned(tabId: string, pinned: boolean): Promise<void> {
+    const ids = this.pinnedAgentIds();
+    if (pinned) ids.add(tabId);
+    else ids.delete(tabId);
+    await this.context.workspaceState.update(ChatViewProvider.PINNED_AGENTS_KEY, [...ids]);
+    this.pushAgentsState();
+  }
+
+  private async handleAgentRailAction(
+    tabId: string,
+    action: 'pin' | 'unpin' | 'rename' | 'fork' | 'export' | 'close' | 'closeConfirm',
+  ): Promise<void> {
+    const thread = this.resolveThread(tabId);
+    const title = thread?.title || this.tabSessions.getState(tabId)?.title || 'Chat';
+    if (action === 'pin' || action === 'unpin') {
+      await this.setAgentPinned(tabId, action === 'pin');
+      return;
+    }
+    if (action === 'rename') {
+      await this.handleThreadAction('rename', tabId);
+      this.pushAgentsState();
+      return;
+    }
+    if (action === 'close') {
+      await this.handleThreadAction('closeTab', tabId);
+      this.pushAgentsState();
+      return;
+    }
+    if (action === 'closeConfirm') {
+      const choice = await vscode.window.showWarningMessage(
+        `Close “${title}”? The session stays in History.`,
+        { modal: true },
+        'Close Tab',
+      );
+      if (choice === 'Close Tab') {
+        await this.handleThreadAction('closeTab', tabId);
+        this.pushAgentsState();
+      }
+      return;
+    }
+    const sessionId = resumeTargetForThread(thread?.nativeSessionId || this.tabSessions.getState(tabId)?.sessionId);
+    if (!sessionId) {
+      void vscode.window.showInformationMessage(`“${title}” has no saved session to ${action === 'fork' ? 'fork' : 'export'} yet.`);
+      return;
+    }
+    try {
+      if (action === 'fork') await this.forkCliSessionInNewTab(sessionId, title);
+      else await this.exportSessionById(sessionId, title);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      void vscode.window.showErrorMessage(`Could not ${action} “${title}”: ${message}`);
+    }
+    this.pushAgentsState();
+  }
+
+  private async pushRecentSessions(): Promise<void> {
+    try {
+      const sessions = await this.listCliSessions(false);
+      const openSessionIds = this.getOpenTabIds()
+        .map((id) => this.resolveThread(id)?.nativeSessionId || this.tabSessions.getState(id)?.sessionId || '')
+        .filter(Boolean);
+      this.post({ type: 'agents:recent', sessions: selectRecentSessions(sessions, openSessionIds, 10) });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'agents:recent', sessions: [], error: message });
+    }
+  }
+
+  private async runGitCommand(args: string[], cwd: string): Promise<GitResult> {
+    const { execFile } = await import('child_process');
+    return new Promise((resolve) => {
+      execFile('git', args, { cwd, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+        const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1) : 0;
+        resolve({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') || (err ? err.message : '') });
+      });
+    });
+  }
+
+  private async verifiedWorktree(tabId: string): Promise<{ path: string; branch: string; primary: string } | undefined> {
+    const state = this.tabSessions.getState(tabId);
+    const primary = this.workspaceRoot() || '';
+    if (!state || state.worktreeSlug === undefined || state.worktreeUnresolved || !state.workspaceRoot || !primary) {
+      return undefined;
+    }
+    if (sameFilesystemPath(state.workspaceRoot, primary) || !fs.existsSync(state.workspaceRoot)) return undefined;
+    const entries = await this.listWorktrees(primary);
+    const entry = entries.find((item) => sameFilesystemPath(item.path, state.workspaceRoot));
+    if (!entry) return undefined;
+    return { path: entry.path, branch: entry.branch, primary };
+  }
+
+  private async handleWorktreeAction(
+    tabId: string,
+    action: 'copyBranch' | 'openFolder' | 'merge' | 'remove',
+  ): Promise<void> {
+    const worktree = await this.verifiedWorktree(tabId);
+    if (!worktree) {
+      void vscode.window.showWarningMessage('This tab is not a verified worktree.');
+      return;
+    }
+    if (action === 'copyBranch') {
+      if (!worktree.branch) {
+        void vscode.window.showWarningMessage('The worktree has no branch checked out.');
+        return;
+      }
+      await vscode.env.clipboard.writeText(worktree.branch);
+      void vscode.window.showInformationMessage(`Copied branch name “${worktree.branch}”.`);
+      return;
+    }
+    if (action === 'openFolder') {
+      await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(worktree.path), { forceNewWindow: true });
+      return;
+    }
+    if (action === 'merge') {
+      const status = await this.runGitCommand(['status', '--porcelain'], worktree.primary);
+      if (status.code !== 0) {
+        void vscode.window.showErrorMessage(`Could not read the primary checkout status: ${status.stderr.trim()}`);
+        return;
+      }
+      const guard = mergeWorktreeGuard({
+        primaryStatus: status.stdout,
+        branch: worktree.branch,
+        worktreePath: worktree.path,
+        primaryRoot: worktree.primary,
+        verified: true,
+      });
+      if (!guard.ok) {
+        void vscode.window.showWarningMessage(guard.reason);
+        return;
+      }
+      const base = await this.runGitCommand(['rev-parse', '--abbrev-ref', 'HEAD'], worktree.primary);
+      const baseBranch = base.stdout.trim() || 'the current branch';
+      const confirm = await vscode.window.showWarningMessage(
+        `Merge “${worktree.branch}” into “${baseBranch}” in the primary checkout?`,
+        { modal: true },
+        'Merge',
+      );
+      if (confirm !== 'Merge') return;
+      const result = await this.runGitCommand(['merge', '--no-edit', worktree.branch], worktree.primary);
+      if (result.code === 0) {
+        void vscode.window.showInformationMessage(`Merged “${worktree.branch}” into “${baseBranch}”.`);
+        return;
+      }
+      if (mergeHasConflicts(result)) {
+        await vscode.commands.executeCommand('workbench.view.scm');
+        void vscode.window.showWarningMessage(
+          `Merging “${worktree.branch}” produced conflicts. Resolve them in Source Control.`,
+        );
+        return;
+      }
+      void vscode.window.showErrorMessage(`Merge failed: ${(result.stderr || result.stdout).trim()}`);
+      return;
+    }
+
+    const status = await this.runGitCommand(['status', '--porcelain'], worktree.path);
+    if (status.code !== 0) {
+      void vscode.window.showErrorMessage(`Could not read the worktree status: ${status.stderr.trim()}`);
+      return;
+    }
+    let guard = removeWorktreeGuard({
+      worktreeStatus: status.stdout,
+      worktreePath: worktree.path,
+      primaryRoot: worktree.primary,
+      verified: true,
+      confirmedDirty: false,
+    });
+    const dirty = !guard.ok && guard.needsConfirmation;
+    const prompt = dirty
+      ? `The worktree “${worktree.branch || path.basename(worktree.path)}” has uncommitted changes. Removing it permanently discards those changes.`
+      : `Remove the worktree “${worktree.branch || path.basename(worktree.path)}” and close its tab?`;
+    const confirmLabel = dirty ? 'Discard Changes and Remove' : 'Remove Worktree';
+    const confirm = await vscode.window.showWarningMessage(prompt, { modal: true }, confirmLabel);
+    if (confirm !== confirmLabel) return;
+    if (dirty) {
+      guard = removeWorktreeGuard({
+        worktreeStatus: status.stdout,
+        worktreePath: worktree.path,
+        primaryRoot: worktree.primary,
+        verified: true,
+        confirmedDirty: true,
+      });
+    }
+    if (!guard.ok) {
+      void vscode.window.showWarningMessage(guard.reason);
+      return;
+    }
+    const label = worktree.branch || path.basename(worktree.path);
+    const sessionId = this.tabSessions.getState(tabId)?.sessionId || this.resolveThread(tabId)?.nativeSessionId;
+    const outcome = await removeWorktreeAndRecover({
+      // Stop the tab's process so it no longer holds files in the worktree, keeping its session state.
+      stopProcess: () => this.tabSessions.shutdownTransport(tabId),
+      remove: () =>
+        this.runGitCommand(['worktree', 'remove', ...(guard.force ? ['--force'] : []), worktree.path], worktree.primary),
+      isActive: tabId === this.activeThreadId,
+      hibernate: () => this.tabSessions.shutdownTransport(tabId, { hibernate: true }),
+      respawn: async () => {
+        if (sessionId) this.tabSessions.setSessionId(tabId, sessionId);
+        const state = this.tabSessions.getState(tabId);
+        if (state) state.hibernated = true;
+        this.tabStartPromises.delete(tabId);
+        await this.ensureTabTransport(tabId);
+      },
+    });
+    if (!outcome.removed) {
+      this.pushTabAttention(true);
+      this.pushAgentsState();
+      if (tabId === this.activeThreadId) this.postTurnState(this.isTabTurning(tabId) ? 'running' : 'idle');
+      const recovery =
+        outcome.recovery === 'respawned'
+          ? 'The tab’s agent was restarted and you can keep working or try again.'
+          : 'The tab is hibernated and will restart its agent, attached to the same session, the next time you use it.';
+      const respawnNote = outcome.respawnError ? ` Restarting the agent also failed: ${outcome.respawnError}` : '';
+      void vscode.window.showErrorMessage(`Could not remove the worktree “${label}”: ${outcome.error} ${recovery}${respawnNote}`);
+      return;
+    }
+    const saved = this.context.workspaceState.get<Record<string, { slug: string; root: string }>>('auggieChat.worktreeTabs.v1', {});
+    delete saved[tabId];
+    await this.context.workspaceState.update('auggieChat.worktreeTabs.v1', saved);
+    await this.handleThreadAction('closeTab', tabId);
+    this.pushAgentsState();
+    void vscode.window.showInformationMessage(`Removed worktree “${worktree.branch || path.basename(worktree.path)}”.`);
+  }
+
+  async quickSwitchAgent(): Promise<void> {
+    type Item = vscode.QuickPickItem & { threadId: string };
+    const openIds = this.getOpenTabIds().filter(
+      (id) => Boolean(this.threads.get(id)) || this.draftThread?.id === id,
+    );
+    const items: Item[] = [];
+    for (const id of openIds) {
+      const state = this.tabSessions.getState(id);
+      const title = this.resolveThread(id)?.title || state?.title || 'Chat';
+      const subagents = [...(state?.backgroundAgents.values() ?? [])].filter((agent) => agent.status === 'running');
+      items.push({
+        label: `${id === this.activeThreadId ? '$(check) ' : ''}${title}`,
+        description: agentStatus({
+          streaming: Boolean(state?.isTurning),
+          approval: Boolean(state?.hasPendingApproval),
+          backgroundAgents: subagents.length,
+          hibernated: Boolean(state?.hibernated),
+        }),
+        detail: modeBadge({
+          permissionMode: this.permissionModeForTab(id),
+          readOnly: this.isTabReadOnly(id),
+          planMode: Boolean(state?.planMode),
+        }) + (state?.worktreeSlug !== undefined ? ` · ${state.worktreeSlug || 'worktree'}` : ''),
+        threadId: id,
+      });
+      for (const agent of subagents) {
+        items.push({
+          label: `    ↳ ${agent.description || 'Sub-agent'}`,
+          description: 'Sub-Agent Running',
+          detail: `in ${title}`,
+          threadId: id,
+        });
+      }
+    }
+    if (!items.length) {
+      void vscode.window.showInformationMessage('Auggie: no open agents.');
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(items, {
+      title: 'Auggie: Quick Switch Agent',
+      placeHolder: 'Choose an agent or background sub-agent',
+    });
+    if (!picked) return;
+    await this.focusAgentTab(picked.threadId);
+  }
+
+  async focusAgentTab(threadId: string): Promise<void> {
+    if (this.agentsPanel) this.agentsPanel.reveal(this.agentsPanel.viewColumn ?? vscode.ViewColumn.Active);
+    else await vscode.commands.executeCommand('auggieChat.sidebarView.focus');
+    await this.handleThreadAction('open', threadId);
+    this.replayElicitations(threadId);
+  }
+
+  private backgroundNotifyMode() {
+    const config = vscode.workspace.getConfiguration('auggie');
+    const next = config.inspect<string>('notifyOnBackgroundEvents');
+    const legacy = vscode.workspace.getConfiguration('auggieChat').get<boolean>('notifyOnBackgroundEvent', true);
+    const configured =
+      next?.workspaceFolderValue ?? next?.workspaceValue ?? next?.globalValue ?? next?.defaultValue;
+    return normalizeBackgroundNotifyMode(configured, legacy);
+  }
+
+  private notifyBackgroundAgent(
+    kind: 'approval' | 'finished',
+    threadId: string,
+    durationMs?: number,
+  ): void {
+    const visible = this.viewVisible || this.agentsPanelVisible;
+    if (
+      !shouldNotifyBackgroundEvent({
+        mode: this.backgroundNotifyMode(),
+        kind,
+        backgroundTab: threadId !== this.activeThreadId,
+        windowUnfocused: !vscode.window.state.focused,
+        viewHidden: !visible,
+        durationMs,
+      })
+    ) {
+      return;
+    }
+    const title = this.resolveThread(threadId)?.title || this.tabSessions.getState(threadId)?.title || 'Chat';
+    void vscode.window
+      .showInformationMessage(backgroundNotificationText(kind, title), 'Focus Tab')
+      .then((choice) => {
+        if (choice === 'Focus Tab') void this.focusAgentTab(threadId);
+      });
+  }
+
+  private storeToolImages(
+    threadId: string,
+    images: Array<{ data?: string; mimeType?: string; filePath?: string }> | undefined,
+  ): string[] {
+    if (!images?.length) return [];
+    const saved: string[] = [];
+    const roots = [
+      this.workspaceRoot(),
+      os.tmpdir(),
+      this.context.globalStorageUri.fsPath,
+      ...this.tabSessions.listStates().map((state) => state.workspaceRoot),
+    ].filter((root): root is string => Boolean(root));
+    const inside = (candidate: string) =>
+      roots.some((root) => {
+        const rel = path.relative(realPathOrResolved(root), realPathOrResolved(candidate));
+        return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+      });
+    for (const image of images) {
+      try {
+        if (image.data) {
+          const dir = path.join(this.context.globalStorageUri.fsPath, 'tool-images');
+          fs.mkdirSync(dir, { recursive: true });
+          this.imagePreviewCounter += 1;
+          const file = path.join(dir, `${Date.now()}-${this.imagePreviewCounter}${imageExtension(image.mimeType)}`);
+          const data = image.data.replace(/^data:[^;]+;base64,/, '');
+          fs.writeFileSync(file, Buffer.from(data, 'base64'));
+          saved.push(file);
+          continue;
+        }
+        if (image.filePath) {
+          const absolute = path.isAbsolute(image.filePath)
+            ? image.filePath
+            : path.resolve(this.tabSessions.getState(threadId)?.workspaceRoot || this.workspaceRoot() || '', image.filePath);
+          if (inside(absolute) && fs.existsSync(absolute) && /\.(png|jpe?g|gif|webp|bmp)$/i.test(absolute)) {
+            saved.push(absolute);
+          }
+        }
+      } catch {
+        // A missing preview must not interrupt the turn.
+      }
+    }
+    return saved;
+  }
+
+  private imageUri(filePath: string): string | undefined {
+    const webview = this.view?.webview ?? this.agentsPanel?.webview;
+    if (!webview) return undefined;
+    return webview.asWebviewUri(vscode.Uri.file(filePath)).toString();
+  }
+
+  private getHtml(webview: vscode.Webview, mode: 'sidebar' | 'panel' = 'sidebar'): string {
     const version = this.context.extension.packageJSON.version ?? 'dev';
     const scriptUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview.js'),
@@ -7674,7 +8324,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   <link rel="stylesheet" href="${styleSrc}" nonce="${nonce}" />
   <title>Auggie</title>
 </head>
-<body>
+<body class="view-${mode}">
   <div class="chrome" aria-label="Chat toolbar"></div>
   <div id="app"></div>
   <script nonce="${nonce}" src="${scriptSrc}"></script>

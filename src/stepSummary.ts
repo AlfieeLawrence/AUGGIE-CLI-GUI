@@ -44,6 +44,10 @@ export interface StepSummary {
   diffCounts?: StepDiffCounts;
   /** Present when this step is an ACP subagent (`agent` / Task) invocation. */
   subagent?: StepSubagentMeta;
+  /** Capped inline diff for completed edit/write rows. */
+  diffPreview?: import('./inlinePreview').InlineDiffPreview;
+  /** Local image files returned by a tool, shown as thumbnails. */
+  imagePaths?: string[];
 }
 
 const MAX_LABEL_CHARS = 240;
@@ -79,6 +83,8 @@ export function sanitizeStepSummary(input: {
   additions?: number;
   deletions?: number;
   subagent?: StepSubagentMeta;
+  diffPreview?: import('./inlinePreview').InlineDiffPreview;
+  imagePaths?: string[];
 }): StepSummary {
   const command = clip(input.command, MAX_COMMAND_CHARS);
   const path = clip(input.path, MAX_PATH_CHARS);
@@ -156,6 +162,22 @@ export function sanitizeStepSummary(input: {
     ...(input.needsInteractiveTerminal ? { needsInteractiveTerminal: true } : {}),
     ...(diffCounts && Object.keys(diffCounts).length ? { diffCounts } : {}),
     ...(subagent ? { subagent } : {}),
+    ...(input.diffPreview?.lines?.length
+      ? {
+          diffPreview: {
+            path: String(input.diffPreview.path || '').slice(0, 500),
+            lines: input.diffPreview.lines.slice(0, 40).map((line) => ({
+              kind: line.kind,
+              text: String(line.text).slice(0, 400),
+            })),
+            truncated: Boolean(input.diffPreview.truncated),
+            totalLines: input.diffPreview.totalLines,
+          },
+        }
+      : {}),
+    ...(input.imagePaths?.length
+      ? { imagePaths: input.imagePaths.slice(0, 4).map((item) => String(item).slice(0, 1000)) }
+      : {}),
   };
 }
 
@@ -339,6 +361,8 @@ export function upsertStep(
         Boolean(prev?.needsInteractiveTerminal),
       diffCounts: sanitized.diffCounts ?? prev?.diffCounts,
       subagent: sanitized.subagent ?? prev?.subagent,
+      diffPreview: sanitized.diffPreview ?? prev?.diffPreview,
+      imagePaths: sanitized.imagePaths ?? prev?.imagePaths,
     }),
   );
   return steps;

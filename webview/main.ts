@@ -26,6 +26,17 @@ import {
   type QueueState,
 } from '../src/queueState';
 import { formatModelEffortBadge } from '../src/defaults';
+import { planSummary } from '../src/planEntries';
+import {
+  filterRailAgents,
+  filterRecentSessions,
+  formatRelativeTime,
+  groupRailAgents,
+  moveRailFocus,
+  railRowMeta,
+  subagentOpenTarget,
+  type RailFilter,
+} from '../src/agentsRail';
 import {
   CHAT_FONT_SIZE_DEFAULT,
   CHAT_FONT_SIZE_STEP,
@@ -397,6 +408,9 @@ const state = {
 const app = document.getElementById('app')!;
 const chromeEl = document.querySelector('.chrome') as HTMLElement;
 
+// Declared before the initial review render, which reads the rail items in the full-screen panel.
+let agentsRailItems: import('../src/types').AgentRailItem[] = [];
+
 /** Sticky-bottom transcript scroll pin (global transcript). */
 let scrollPin: ScrollPinState = createScrollPinState(true);
 
@@ -475,11 +489,17 @@ btnRestart.classList.add('flat-icon');
 btnRestart.addEventListener('click', () => post({ type: 'agent:restart' }));
 const btnHistory = iconBtn('Session History', ICONS.history, 'chrome-history');
 const btnSettings = iconBtn('Settings', ICONS.gearStroke, 'chrome-settings');
+const btnExpand = iconBtn(
+  'Open Full-Screen Agents Panel',
+  '<svg viewBox="0 0 16 16"><path d="M9.5 2.5h4v4"/><path d="M13.5 2.5 9 7"/><path d="M6.5 13.5h-4v-4"/><path d="M2.5 13.5 7 9"/></svg>',
+  'chrome-expand',
+);
+btnExpand.addEventListener('click', () => post({ type: 'agentsPanel:open' }));
 const settingsUpdateDot = el('span', 'update-dot');
 settingsUpdateDot.hidden = true;
 settingsUpdateDot.setAttribute('aria-hidden', 'true');
 btnSettings.appendChild(settingsUpdateDot);
-actions.append(btnTerminal, btnRestart, btnHistory, btnSettings);
+actions.append(btnTerminal, btnRestart, btnHistory, btnSettings, btnExpand);
 chromeEl.append(freshPill, actions);
 
 btnTerminal.title = 'Focus Auggie: Log';
@@ -1034,7 +1054,12 @@ subagentDrawer.id = 'subagent-drawer';
 subagentDrawer.setAttribute('role', 'dialog');
 subagentDrawer.setAttribute('aria-label', 'Subagent history');
 
+const agentsRail = el('aside', 'agents-rail') as HTMLElement;
+agentsRail.setAttribute('aria-label', 'Agents and sub-agents');
+const planStrip = el('div', 'plan-strip hidden');
+planStrip.id = 'plan-strip';
 app.append(
+  agentsRail,
   tabBar,
   historyPanel,
   mcpPanel,
@@ -1042,6 +1067,7 @@ app.append(
   bannerHost,
   busyBanner,
   transcript,
+  planStrip,
   liveTaskHost,
   reviewDock,
   approvalDock,
@@ -2197,6 +2223,7 @@ function renderStepRow(row: StepRowView): HTMLElement {
     block.classList.toggle('open');
   });
   block.append(btn, detail);
+  appendStepPreviews(detail, row);
   return block;
 }
 
@@ -2917,6 +2944,38 @@ function openSubagentDrawer(subagentId: string): void {
   renderSubagentDrawer();
 }
 
+function openSubagentFromRailMessage(msg: Extract<HostToWebviewMessage, { type: 'subagent:open' }>): void {
+  const target = subagentOpenTarget(msg.agentId, [...state.subagentRuns.values()]);
+  if (target && !state.subagentRuns.has(target)) {
+    state.subagentRuns.set(target, {
+      subagentId: target,
+      agentType: 'background',
+      delegatedPrompt: msg.title,
+      status: msg.status,
+      startedAt: msg.startedAt ?? Date.now(),
+      streamLines: [],
+      subSteps: [],
+      outputMarkdown: '',
+      background: {
+        agentId: msg.agentId,
+        description: msg.title,
+        ...(msg.outputFile ? { outputFile: msg.outputFile } : {}),
+      },
+    });
+  }
+  if (!target) return;
+  unsubscribeSubagentOutput();
+  openSubagentDrawer(target);
+  const run = state.subagentRuns.get(target);
+  // Subscribe even when the output file is not known yet; the host ignores missing files.
+  if (run && !state.subscribedAgent && state.activeThreadId) {
+    const agentId = run.background?.agentId || msg.agentId;
+    state.subscribedAgent = { tabId: state.activeThreadId, agentId };
+    state.subagentTailStick = true;
+    post({ type: 'subscribeSubagentOutput', tabId: state.activeThreadId, agentId });
+  }
+}
+
 function unsubscribeSubagentOutput(): void {
   const sub = state.subscribedAgent;
   if (!sub) return;
@@ -3197,8 +3256,527 @@ function renderEditCard(step: StepState): HTMLElement {
   return card;
 }
 
+const planEntriesByTab = new Map<string, import('../src/planEntries').PlanEntry[]>();
+const planExpandedByTab = new Set<string>();
+const toolImagesByCall = new Map<string, Array<{ filePath: string; uri: string }>>();
+let agentsRailCollapsed = false;
+let reviewSideCollapsed = false;
+
+function renderPlanStrip(): void {
+  const tabId = state.activeThreadId || '';
+  const entries = planEntriesByTab.get(tabId) ?? [];
+  planStrip.innerHTML = '';
+  if (!entries.length) {
+    planStrip.classList.add('hidden');
+    return;
+  }
+  planStrip.classList.remove('hidden');
+  const summary = planSummary(entries);
+  const expanded = planExpandedByTab.has(tabId);
+  const header = el('button', 'plan-strip-header') as HTMLButtonElement;
+  header.type = 'button';
+  header.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+  const title = el('span', 'plan-strip-title');
+  title.appendChild(el('span', 'plan-strip-prefix', 'Plan · '));
+  title.appendChild(el('span', 'plan-strip-count', `${summary.completed} / ${summary.total} completed`));
+  title.appendChild(el('span', 'plan-strip-count-short', `${summary.completed}/${summary.total}`));
+  header.appendChild(title);
+  header.title = [summary.label, !expanded && summary.current ? summary.current : ''].filter(Boolean).join(' · ');
+  if (!expanded && summary.current) {
+    header.appendChild(el('span', 'plan-strip-current', summary.current));
+  }
+  header.appendChild(el('span', 'plan-strip-chevron', expanded ? '▾' : '▸'));
+  header.addEventListener('click', () => {
+    if (planExpandedByTab.has(tabId)) planExpandedByTab.delete(tabId);
+    else planExpandedByTab.add(tabId);
+    renderPlanStrip();
+  });
+  planStrip.appendChild(header);
+  if (expanded) {
+    const list = el('ul', 'plan-strip-list');
+    for (const entry of entries) {
+      const item = el('li', `plan-entry ${entry.status}`);
+      const mark =
+        entry.status === 'completed' ? '✓' : entry.status === 'in_progress' ? '◐' : entry.status === 'failed' ? '✕' : '○';
+      item.appendChild(el('span', 'plan-entry-mark', mark));
+      item.appendChild(el('span', 'plan-entry-text', entry.content));
+      list.appendChild(item);
+    }
+    planStrip.appendChild(list);
+  }
+}
+
+let agentsRailQuery = '';
+let agentsRailFilter: RailFilter = 'all';
+const agentsRailCollapsedGroups = new Set<string>(['recent']);
+let agentsRecentSessions: import('../src/agentsRail').RecentSession[] = [];
+let agentsRecentLoaded = false;
+let agentsRecentError = '';
+let agentsRailFocusKey = '';
+let agentsRailMenu: HTMLElement | undefined;
+let pendingSubagentOpen: Extract<HostToWebviewMessage, { type: 'subagent:open' }> | undefined;
+
+function closeAgentsRailMenu(): void {
+  agentsRailMenu?.remove();
+  agentsRailMenu = undefined;
+}
+
+function openAgentsRailMenu(
+  anchor: HTMLElement,
+  items: Array<{ label: string; run: () => void; heading?: boolean }>,
+): void {
+  closeAgentsRailMenu();
+  const menu = el('div', 'agents-rail-menu');
+  menu.setAttribute('role', 'menu');
+  for (const item of items) {
+    if (item.heading) {
+      menu.appendChild(el('div', 'agents-rail-menu-heading', item.label));
+      continue;
+    }
+    const button = el('button', 'agents-rail-menu-item', item.label) as HTMLButtonElement;
+    button.type = 'button';
+    button.setAttribute('role', 'menuitem');
+    button.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeAgentsRailMenu();
+      item.run();
+    });
+    menu.appendChild(button);
+  }
+  document.body.appendChild(menu);
+  placePopoverNear(menu, anchor, {
+    preferUp: false,
+    width: 220,
+    height: Math.max(menu.offsetHeight, 32 * items.length),
+  });
+  agentsRailMenu = menu;
+  menu.querySelector<HTMLButtonElement>('button')?.focus();
+  const dismiss = (event: MouseEvent) => {
+    if (menu.contains(event.target as Node) || anchor.contains(event.target as Node)) return;
+    closeAgentsRailMenu();
+    document.removeEventListener('mousedown', dismiss);
+  };
+  setTimeout(() => document.addEventListener('mousedown', dismiss), 0);
+  menu.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeAgentsRailMenu();
+      anchor.focus();
+      return;
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    const buttons = [...menu.querySelectorAll<HTMLButtonElement>('button')];
+    const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const next = moveRailFocus(index, event.key === 'ArrowDown' ? 1 : -1, buttons.length);
+    buttons[next]?.focus();
+  });
+}
+
+function worktreeMenuItems(tabId: string): Array<{ label: string; run: () => void; heading?: boolean }> {
+  const send = (action: 'copyBranch' | 'openFolder' | 'merge' | 'remove') => () =>
+    post({ type: 'worktree:action', tabId, action });
+  return [
+    { label: 'Worktree', run: () => undefined, heading: true },
+    { label: 'Copy Branch Name', run: send('copyBranch') },
+    { label: 'Open Worktree Folder', run: send('openFolder') },
+    { label: 'Merge Worktree into Base Branch', run: send('merge') },
+    { label: 'Remove Worktree', run: send('remove') },
+  ];
+}
+
+function agentMenuItems(agent: import('../src/types').AgentRailItem): Array<{ label: string; run: () => void; heading?: boolean }> {
+  const act = (action: 'pin' | 'unpin' | 'rename' | 'fork' | 'export' | 'close') => () =>
+    post({ type: 'agents:action', tabId: agent.id, action });
+  const items: Array<{ label: string; run: () => void; heading?: boolean }> = [
+    { label: agent.pinned ? 'Unpin' : 'Pin', run: act(agent.pinned ? 'unpin' : 'pin') },
+    { label: 'Rename', run: act('rename') },
+    { label: 'Fork Session', run: act('fork') },
+    { label: 'Export Session', run: act('export') },
+    { label: 'Close Tab', run: act('close') },
+  ];
+  if (agent.worktreeVerified) items.push(...worktreeMenuItems(agent.id));
+  return items;
+}
+
+function railNavigableRows(): HTMLElement[] {
+  return [...agentsRail.querySelectorAll<HTMLElement>('.agents-rail-item[data-rail-key]')].filter(
+    (row) => row.offsetParent !== null,
+  );
+}
+
+function focusRailRow(key: string): void {
+  const rows = railNavigableRows();
+  const target = rows.find((row) => row.dataset.railKey === key) ?? rows[0];
+  for (const row of rows) row.tabIndex = row === target ? 0 : -1;
+  agentsRailFocusKey = target?.dataset.railKey || '';
+}
+
+function renderAgentsRail(): void {
+  const active = document.activeElement as HTMLElement | null;
+  const searchFocused = Boolean(active?.classList.contains('agents-rail-search'));
+  const searchSelection = searchFocused ? (active as HTMLInputElement).selectionStart : null;
+  const focusedKey = active?.closest<HTMLElement>('.agents-rail-item[data-rail-key]')?.dataset.railKey;
+
+  agentsRail.innerHTML = '';
+  agentsRail.classList.toggle('collapsed', agentsRailCollapsed);
+  const head = el('div', 'agents-rail-head');
+  head.appendChild(el('span', 'agents-rail-title', agentsRailCollapsed ? '' : 'Agents and sub-agents'));
+  const collapse = el('button', 'agents-rail-toggle', agentsRailCollapsed ? '›' : '‹') as HTMLButtonElement;
+  collapse.type = 'button';
+  collapse.title = agentsRailCollapsed ? 'Expand agents list' : 'Collapse agents list';
+  collapse.setAttribute('aria-label', collapse.title);
+  collapse.addEventListener('click', () => {
+    agentsRailCollapsed = !agentsRailCollapsed;
+    renderAgentsRail();
+  });
+  head.appendChild(collapse);
+  agentsRail.appendChild(head);
+  if (agentsRailCollapsed) return;
+
+  const searchWrap = el('div', 'agents-rail-filter');
+  const search = el('input', 'agents-rail-search') as HTMLInputElement;
+  search.type = 'search';
+  search.placeholder = 'Filter agents';
+  search.setAttribute('aria-label', 'Filter agents by title, worktree, or model');
+  search.value = agentsRailQuery;
+  search.addEventListener('input', () => {
+    agentsRailQuery = search.value;
+    renderAgentsRail();
+  });
+  search.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      const rows = railNavigableRows();
+      focusRailRow(rows[0]?.dataset.railKey || '');
+      rows[0]?.focus();
+    }
+  });
+  searchWrap.appendChild(search);
+  const pills = el('div', 'agents-rail-pills');
+  pills.setAttribute('role', 'group');
+  pills.setAttribute('aria-label', 'Agent status filter');
+  for (const option of [
+    { id: 'all' as const, label: 'All' },
+    { id: 'attention' as const, label: 'Attention' },
+    { id: 'running' as const, label: 'Running' },
+  ]) {
+    const pill = el('button', `agents-rail-pill${agentsRailFilter === option.id ? ' selected' : ''}`, option.label) as HTMLButtonElement;
+    pill.type = 'button';
+    pill.setAttribute('aria-pressed', agentsRailFilter === option.id ? 'true' : 'false');
+    pill.addEventListener('click', () => {
+      agentsRailFilter = option.id;
+      renderAgentsRail();
+    });
+    pills.appendChild(pill);
+  }
+  searchWrap.appendChild(pills);
+  agentsRail.appendChild(searchWrap);
+
+  const list = el('div', 'agents-rail-list');
+  list.setAttribute('role', 'list');
+  const now = Date.now();
+  const visibleAgents = filterRailAgents(agentsRailItems, agentsRailQuery, agentsRailFilter);
+  const recentCollapsed = agentsRailCollapsedGroups.has('recent') && !agentsRailQuery.trim();
+  const visibleRecent = recentCollapsed
+    ? agentsRecentSessions
+    : filterRecentSessions(agentsRecentSessions, agentsRailQuery, agentsRailFilter);
+  const groups = groupRailAgents(visibleAgents, agentsRecentLoaded || !recentCollapsed ? visibleRecent : []);
+  if (!agentsRecentLoaded && agentsRailFilter === 'all' && !groups.some((group) => group.id === 'recent')) {
+    groups.push({ id: 'recent', label: 'Recent', agents: [], recent: [] });
+  }
+
+  for (const group of groups) {
+    const section = el('div', `agents-rail-group group-${group.id}`);
+    const collapsed = agentsRailCollapsedGroups.has(group.id) && !(group.id === 'recent' && agentsRailQuery.trim());
+    const count = group.id === 'recent' ? group.recent.length : group.agents.length;
+    const header = el('button', 'agents-rail-group-title') as HTMLButtonElement;
+    header.type = 'button';
+    header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    header.appendChild(el('span', 'agents-rail-group-chevron', collapsed ? '▸' : '▾'));
+    header.appendChild(el('span', '', group.label));
+    if (group.id !== 'recent' || agentsRecentLoaded) header.appendChild(el('span', 'agents-rail-group-count', String(count)));
+    header.addEventListener('click', () => {
+      if (agentsRailCollapsedGroups.has(group.id)) {
+        agentsRailCollapsedGroups.delete(group.id);
+        if (group.id === 'recent' && !agentsRecentLoaded) post({ type: 'agents:recent' });
+      } else {
+        agentsRailCollapsedGroups.add(group.id);
+      }
+      renderAgentsRail();
+    });
+    section.appendChild(header);
+    if (!collapsed) {
+      if (group.id === 'recent') {
+        if (agentsRecentError) section.appendChild(el('div', 'agents-rail-empty', agentsRecentError));
+        else if (!agentsRecentLoaded) section.appendChild(el('div', 'agents-rail-empty', 'Loading recent sessions'));
+        else if (!group.recent.length) section.appendChild(el('div', 'agents-rail-empty', 'No other recent sessions'));
+        for (const session of group.recent) {
+          const row = el('div', 'agents-rail-item recent');
+          row.dataset.railKey = `recent:${session.id}`;
+          row.tabIndex = -1;
+          row.setAttribute('role', 'listitem');
+          const open = el('button', 'agents-rail-open') as HTMLButtonElement;
+          open.type = 'button';
+          open.tabIndex = -1;
+          open.appendChild(el('span', 'agents-status-dot'));
+          const text = el('span', 'agents-rail-text');
+          text.appendChild(el('span', 'agents-rail-name', session.title));
+          const updated = Date.parse(session.updatedAt);
+          if (Number.isFinite(updated)) {
+            text.appendChild(el('span', 'agents-rail-meta', formatRelativeTime(updated, now)));
+          }
+          open.appendChild(text);
+          const resume = () => post({ type: 'agents:resume', sessionId: session.id, title: session.title });
+          open.title = `Resume ${session.title}`;
+          open.addEventListener('click', resume);
+          row.appendChild(open);
+          const resumeButton = el('button', 'agents-rail-row-action agents-rail-resume', 'Resume') as HTMLButtonElement;
+          resumeButton.type = 'button';
+          resumeButton.tabIndex = -1;
+          resumeButton.addEventListener('click', (e) => {
+            e.stopPropagation();
+            resume();
+          });
+          row.appendChild(resumeButton);
+          row.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' && event.target === row) {
+              event.preventDefault();
+              resume();
+            }
+          });
+          section.appendChild(row);
+        }
+      }
+      for (const agent of group.agents) {
+        const row = el('div', `agents-rail-item${agent.active ? ' active' : ''}`);
+        row.dataset.railKey = `agent:${agent.id}`;
+        row.dataset.agentId = agent.id;
+        row.tabIndex = -1;
+        row.setAttribute('role', 'listitem');
+        const open = el('button', 'agents-rail-open') as HTMLButtonElement;
+        open.type = 'button';
+        open.tabIndex = -1;
+        const metaParts = railRowMeta(agent, now);
+        if (!metaParts.length) metaParts.push(agent.status);
+        const tooltip = [`${agent.title} · ${agent.status}`, metaParts.join(' · ')];
+        if (agent.snippet) tooltip.push(agent.snippet);
+        open.title = tooltip.join('\n');
+        const line1 = el('span', 'agents-rail-line');
+        line1.appendChild(el('span', `agents-status-dot status-${agent.status.toLowerCase().replace(/[^a-z]+/g, '-')}`));
+        line1.appendChild(el('span', 'agents-rail-name', agent.title));
+        line1.appendChild(el('span', 'agents-mode-badge', agent.badge));
+        open.appendChild(line1);
+        const meta = el('span', 'agents-rail-meta');
+        metaParts.forEach((part, index) => {
+          if (index > 0) meta.appendChild(el('span', 'agents-rail-sep', '·'));
+          meta.appendChild(el('span', index === 0 ? 'agents-rail-status' : 'agents-rail-meta-part', part));
+        });
+        open.appendChild(meta);
+        const openAgent = () => {
+          unsubscribeSubagentOutput();
+          state.inspectingSubagentId = undefined;
+          renderSubagentDrawer();
+          post({ type: 'thread:action', op: 'open', threadId: agent.id });
+        };
+        open.addEventListener('click', openAgent);
+        row.appendChild(open);
+
+        const actions = el('span', 'agents-rail-row-actions');
+        const more = el('button', 'agents-rail-row-action', '⋯') as HTMLButtonElement;
+        more.type = 'button';
+        more.tabIndex = -1;
+        more.title = `Actions for ${agent.title}`;
+        more.setAttribute('aria-label', more.title);
+        more.setAttribute('aria-haspopup', 'menu');
+        more.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (agentsRailMenu) closeAgentsRailMenu();
+          else openAgentsRailMenu(more, agentMenuItems(agent));
+        });
+        const close = el('button', 'agents-rail-row-action', '×') as HTMLButtonElement;
+        close.type = 'button';
+        close.tabIndex = -1;
+        close.title = `Close ${agent.title}`;
+        close.setAttribute('aria-label', close.title);
+        close.addEventListener('click', (e) => {
+          e.stopPropagation();
+          post({ type: 'agents:action', tabId: agent.id, action: 'close' });
+        });
+        actions.append(more, close);
+        row.appendChild(actions);
+        row.addEventListener('keydown', (event) => {
+          if (event.target !== row) return;
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            openAgent();
+          } else if (event.key === 'Delete' || event.key === 'Backspace') {
+            event.preventDefault();
+            post({ type: 'agents:action', tabId: agent.id, action: 'closeConfirm' });
+          } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+            event.preventDefault();
+            openAgentsRailMenu(more, agentMenuItems(agent));
+          }
+        });
+        section.appendChild(row);
+
+        for (const sub of agent.subagents) {
+          const child = el('div', 'agents-rail-item subagent');
+          child.dataset.railKey = `sub:${agent.id}:${sub.id}`;
+          child.tabIndex = -1;
+          child.setAttribute('role', 'listitem');
+          const childOpen = el('button', 'agents-rail-open') as HTMLButtonElement;
+          childOpen.type = 'button';
+          childOpen.tabIndex = -1;
+          childOpen.title = `Open output for ${sub.title}`;
+          childOpen.appendChild(el('span', 'agents-status-dot status-sub-agent-running'));
+          const childText = el('span', 'agents-rail-text');
+          childText.appendChild(el('span', 'agents-rail-name', sub.title));
+          childText.appendChild(el('span', 'agents-rail-status', sub.status));
+          childOpen.appendChild(childText);
+          const openSub = () => {
+            post({ type: 'agents:openSubagent', tabId: agent.id, agentId: sub.id });
+          };
+          childOpen.addEventListener('click', openSub);
+          child.appendChild(childOpen);
+          child.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' && event.target === child) {
+              event.preventDefault();
+              openSub();
+            }
+          });
+          section.appendChild(child);
+        }
+      }
+    }
+    list.appendChild(section);
+  }
+  if (!visibleAgents.length && agentsRailItems.length && (agentsRailQuery.trim() || agentsRailFilter !== 'all')) {
+    list.appendChild(el('div', 'agents-rail-empty', 'No agents match'));
+  }
+
+  list.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') return;
+    const target = (event.target as HTMLElement).closest<HTMLElement>('.agents-rail-item[data-rail-key]');
+    if (!target) return;
+    event.preventDefault();
+    const rows = railNavigableRows();
+    const index = rows.indexOf(target);
+    let next = index;
+    if (event.key === 'ArrowDown') next = moveRailFocus(index, 1, rows.length);
+    else if (event.key === 'ArrowUp') next = moveRailFocus(index, -1, rows.length);
+    else if (event.key === 'Home') next = 0;
+    else next = rows.length - 1;
+    const row = rows[next];
+    if (!row) return;
+    focusRailRow(row.dataset.railKey || '');
+    row.focus();
+  });
+  list.addEventListener('focusin', (event) => {
+    const row = (event.target as HTMLElement).closest<HTMLElement>('.agents-rail-item[data-rail-key]');
+    if (row) focusRailRow(row.dataset.railKey || '');
+  });
+  agentsRail.appendChild(list);
+  focusRailRow(focusedKey || agentsRailFocusKey);
+
+  const actionsRow = el('div', 'agents-rail-actions');
+  for (const action of [
+    { label: '+ New Agent', kind: 'agent' as const },
+    { label: '+ New Worktree', kind: 'worktree' as const },
+    { label: '+ Read-Only', kind: 'readonly' as const },
+  ]) {
+    const button = el('button', 'agents-rail-action', action.label) as HTMLButtonElement;
+    button.type = 'button';
+    button.addEventListener('click', () => post({ type: 'agents:new', kind: action.kind }));
+    actionsRow.appendChild(button);
+  }
+  agentsRail.appendChild(actionsRow);
+
+  if (searchFocused) {
+    const input = agentsRail.querySelector<HTMLInputElement>('.agents-rail-search');
+    input?.focus();
+    if (input && searchSelection != null) input.setSelectionRange(searchSelection, searchSelection);
+  } else if (focusedKey) {
+    agentsRail.querySelector<HTMLElement>(`.agents-rail-item[data-rail-key="${CSS.escape(focusedKey)}"]`)?.focus();
+  }
+}
+
+window.setInterval(() => {
+  if (!document.body.classList.contains('view-panel') || agentsRailCollapsed || agentsRailMenu) return;
+  if (document.activeElement?.closest('.agents-rail-menu')) return;
+  renderAgentsRail();
+}, 15_000);
+
+function appendStepPreviews(detail: HTMLElement, row: StepRowView): void {
+  if (row.kind === 'edit' && row.status !== 'running' && row.diffPreview?.lines.length) {
+    const preview = el('div', 'inline-diff');
+    if (detail.textContent?.trim() !== row.diffPreview.path) {
+      preview.appendChild(el('div', 'inline-diff-path', row.diffPreview.path));
+    }
+    for (const line of row.diffPreview.lines) {
+      const sign = line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' ';
+      preview.appendChild(el('div', `inline-diff-line ${line.kind}`, `${sign} ${line.text}`));
+    }
+    if (row.diffPreview.truncated) {
+      preview.appendChild(el('div', 'inline-diff-line ctx', `… ${row.diffPreview.totalLines - row.diffPreview.lines.length} more lines`));
+    }
+    const open = el('button', 'inline-diff-open', 'Open Full Diff') as HTMLButtonElement;
+    open.type = 'button';
+    const diffPath = row.diffPreview.path;
+    open.addEventListener('click', (e) => {
+      e.stopPropagation();
+      post({ type: 'preview:openDiff', path: diffPath, tabId: state.activeThreadId, beside: true });
+    });
+    preview.appendChild(open);
+    detail.appendChild(preview);
+  }
+  const images = row.callIds.flatMap((id) => toolImagesByCall.get(id) ?? []);
+  const paths = row.imagePaths ?? [];
+  const shown = images.length ? images : [];
+  if (shown.length || (paths.length && !images.length && row.callIds.some((id) => toolImagesByCall.has(id)))) {
+    const gallery = el('div', 'tool-image-previews');
+    for (const image of shown) {
+      const button = el('button', 'tool-image-thumb') as HTMLButtonElement;
+      button.type = 'button';
+      button.title = 'Open image';
+      const img = el('img') as HTMLImageElement;
+      img.src = image.uri;
+      img.alt = basename(image.filePath);
+      button.appendChild(img);
+      button.addEventListener('click', (e) => {
+        e.stopPropagation();
+        post({ type: 'preview:openImage', filePath: image.filePath });
+      });
+      gallery.appendChild(button);
+    }
+    if (shown.length) detail.appendChild(gallery);
+  }
+}
+
 function renderReview(): void {
   reviewDock.innerHTML = '';
+  reviewDock.classList.toggle('side-collapsed', reviewSideCollapsed);
+  const worktreeAgent = document.body.classList.contains('view-panel')
+    ? agentsRailItems.find((agent) => agent.id === state.activeThreadId && agent.worktreeVerified)
+    : undefined;
+  if (!state.review.length && worktreeAgent) {
+    reviewDock.classList.remove('hidden', 'collapsed');
+    const bar = el('div', 'review-bar');
+    bar.appendChild(el('span', 'label', `Worktree ${worktreeAgent.worktree || ''}`.trim()));
+    const actionsRow = el('div', 'actions');
+    const menuButton = el('button', 'pill-btn muted', 'Worktree ⋯') as HTMLButtonElement;
+    menuButton.type = 'button';
+    menuButton.setAttribute('aria-haspopup', 'menu');
+    menuButton.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openAgentsRailMenu(menuButton, worktreeMenuItems(worktreeAgent.id).filter((item) => !item.heading));
+    });
+    actionsRow.appendChild(menuButton);
+    bar.appendChild(actionsRow);
+    reviewDock.appendChild(bar);
+    return;
+  }
   if (!state.review.length) {
     reviewDock.classList.add('hidden');
     reviewDock.classList.remove('collapsed');
@@ -3253,6 +3831,26 @@ function renderReview(): void {
     post({ type: 'review:action', op: 'keep' });
   });
   actionsRow.append(undoAll, keepAll);
+  const sideToggle = el('button', 'review-side-toggle', reviewSideCollapsed ? '‹' : '›') as HTMLButtonElement;
+  sideToggle.type = 'button';
+  sideToggle.title = reviewSideCollapsed ? 'Expand changed files' : 'Collapse changed files';
+  sideToggle.addEventListener('click', (e) => {
+    e.stopPropagation();
+    reviewSideCollapsed = !reviewSideCollapsed;
+    renderReview();
+  });
+  if (worktreeAgent) {
+    const worktreeButton = el('button', 'pill-btn muted', 'Worktree ⋯') as HTMLButtonElement;
+    worktreeButton.type = 'button';
+    worktreeButton.title = 'Worktree actions';
+    worktreeButton.setAttribute('aria-haspopup', 'menu');
+    worktreeButton.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openAgentsRailMenu(worktreeButton, worktreeMenuItems(worktreeAgent.id).filter((item) => !item.heading));
+    });
+    actionsRow.appendChild(worktreeButton);
+  }
+  actionsRow.appendChild(sideToggle);
   bar.append(toggle, actionsRow);
 
   const body = el('div', 'review-body');
@@ -3262,7 +3860,11 @@ function renderReview(): void {
     const pathBtn = el('span', 'path', label);
     pathBtn.title = file.absPath || file.path;
     pathBtn.addEventListener('click', () =>
-      post({ type: 'review:openDiff', path: file.path }),
+      post(
+        window.innerWidth >= 720 && document.body.classList.contains('view-panel')
+          ? { type: 'review:openDiffBeside', path: file.path }
+          : { type: 'review:openDiff', path: file.path },
+      ),
     );
     if (file.external) {
       pathBtn.appendChild(el('span', 'suggest-badge', 'External'));
@@ -3299,10 +3901,37 @@ function resolveOpenThreadIds(): string[] {
   return [];
 }
 
+let tabStripScrollLeft = 0;
+let tabStripActiveId = '';
+
+function updateTabOverflow(tabsRow: HTMLElement): void {
+  const maxScroll = Math.max(0, tabsRow.scrollWidth - tabsRow.clientWidth);
+  const left = tabsRow.scrollLeft;
+  tabBar.classList.toggle('overflow-left', left > 1);
+  tabBar.classList.toggle('overflow-right', left < maxScroll - 1);
+}
+
 function renderTabs(): void {
+  const previousRow = tabBar.querySelector<HTMLElement>('.tab-bar-scroll');
+  if (previousRow) tabStripScrollLeft = previousRow.scrollLeft;
   tabBar.innerHTML = '';
   const openIds = resolveOpenThreadIds();
   const tabsRow = el('div', 'tab-bar-scroll');
+  tabsRow.addEventListener('scroll', () => {
+    tabStripScrollLeft = tabsRow.scrollLeft;
+    updateTabOverflow(tabsRow);
+  });
+  tabsRow.addEventListener(
+    'wheel',
+    (event) => {
+      if (tabsRow.scrollWidth <= tabsRow.clientWidth) return;
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (!delta) return;
+      event.preventDefault();
+      tabsRow.scrollLeft += delta;
+    },
+    { passive: false },
+  );
   // Tabs stay clickable while another tab streams / awaits approval.
 
   for (const threadId of openIds) {
@@ -3445,9 +4074,42 @@ function renderTabs(): void {
   });
   addTab.title = 'New chat (right-click: read-only or worktree)';
 
-  tabBar.append(tabsRow, addTab);
+  const overflowButton = (direction: -1 | 1) => {
+    const button = el('button', `tab-overflow tab-overflow-${direction < 0 ? 'left' : 'right'}`, direction < 0 ? '‹' : '›') as HTMLButtonElement;
+    button.type = 'button';
+    button.title = direction < 0 ? 'Show earlier tabs' : 'Show more tabs';
+    button.setAttribute('aria-label', button.title);
+    button.addEventListener('click', () => {
+      tabsRow.scrollBy({ left: direction * Math.max(80, tabsRow.clientWidth * 0.6), behavior: 'smooth' });
+    });
+    return button;
+  };
+  tabBar.append(overflowButton(-1), tabsRow, overflowButton(1), addTab);
+
+  tabsRow.scrollLeft = tabStripScrollLeft;
+  const activeChanged = tabStripActiveId !== state.activeThreadId;
+  tabStripActiveId = state.activeThreadId;
+  requestAnimationFrame(() => {
+    if (activeChanged || tabStripScrollLeft === 0) {
+      const activeTab = tabsRow.querySelector<HTMLElement>('.tab.active');
+      activeTab?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+      // A tab wider than the visible strip cannot fit, so keep its start (title) in view.
+      if (activeTab && activeTab.offsetWidth > tabsRow.clientWidth) {
+        tabsRow.scrollLeft = Math.max(
+          0,
+          tabsRow.scrollLeft + activeTab.getBoundingClientRect().left - tabsRow.getBoundingClientRect().left,
+        );
+      }
+    }
+    updateTabOverflow(tabsRow);
+  });
   renderBusyElsewhereBanner();
 }
+
+window.addEventListener('resize', () => {
+  const row = tabBar.querySelector<HTMLElement>('.tab-bar-scroll');
+  if (row) updateTabOverflow(row);
+});
 
 function captureSettingsScroll(): void {
   const form = settingsPanel.querySelector('.settings-form') as HTMLElement | null;
@@ -4839,6 +5501,51 @@ function renderSuggest(
 }
 
 window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) => {
+  const incoming = event.data;
+  if (incoming?.type === 'plan:entries') {
+    planEntriesByTab.set(incoming.tabId, incoming.entries);
+    if (incoming.tabId === state.activeThreadId) renderPlanStrip();
+    return;
+  }
+  if (incoming?.type === 'agents:state') {
+    agentsRailItems = incoming.agents;
+    renderAgentsRail();
+    renderReview();
+    return;
+  }
+  if (incoming?.type === 'agents:recent') {
+    agentsRecentSessions = incoming.sessions;
+    agentsRecentLoaded = true;
+    agentsRecentError = incoming.error ? `Could not load recent sessions: ${incoming.error}` : '';
+    renderAgentsRail();
+    return;
+  }
+  if (incoming?.type === 'subagent:open') {
+    if (incoming.tabId !== state.activeThreadId) {
+      pendingSubagentOpen = incoming;
+      return;
+    }
+    pendingSubagentOpen = undefined;
+    openSubagentFromRailMessage(incoming);
+    return;
+  }
+  if (incoming?.type === 'view:layout') {
+    document.body.classList.toggle('view-panel', incoming.mode === 'panel');
+    document.body.classList.toggle('view-sidebar', incoming.mode === 'sidebar');
+    btnExpand.hidden = incoming.mode === 'panel';
+    return;
+  }
+  if (incoming?.type === 'preview:image') {
+    if (incoming.tabId && state.activeThreadId && incoming.tabId !== state.activeThreadId) return;
+    toolImagesByCall.set(incoming.callId, incoming.images);
+    document.querySelectorAll<HTMLElement>(`.step-row-block[data-tool-call-id="${CSS.escape(incoming.callId)}"]`).forEach((block) => {
+      const detail = block.querySelector<HTMLElement>('.step-row-detail');
+      if (!detail) return;
+      detail.querySelector('.tool-image-previews')?.remove();
+      appendStepPreviews(detail, { kind: 'other', verb: 'MCP', primary: '', callIds: [incoming.callId], status: 'done', imagePaths: incoming.images.map((image) => image.filePath) });
+    });
+    return;
+  }
   const msg = event.data;
   switch (msg.type) {
     case 'stream:chunk':
@@ -5001,9 +5708,16 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     }
     case 'subagent:sync': {
+      // A background sub-agent opened from the rail may be absent from the transcript snapshot.
+      const inspected = state.inspectingSubagentId
+        ? state.subagentRuns.get(state.inspectingSubagentId)
+        : undefined;
       state.subagentRuns.clear();
       for (const run of msg.runs || []) {
         state.subagentRuns.set(run.subagentId, run);
+      }
+      if (inspected?.background && !state.subagentRuns.has(inspected.subagentId)) {
+        state.subagentRuns.set(inspected.subagentId, inspected);
       }
       if (state.inspectingSubagentId && !state.subagentRuns.has(state.inspectingSubagentId)) {
         closeSubagentDrawer();
@@ -5241,6 +5955,11 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       }
       state.activeThreadId = msg.thread.id;
       paintThread(msg.thread, msg.freshContext);
+      if (pendingSubagentOpen) {
+        const pending = pendingSubagentOpen;
+        pendingSubagentOpen = undefined;
+        if (pending.tabId === msg.thread.id) openSubagentFromRailMessage(pending);
+      }
       break;
     case 'models:catalog':
       state.models = msg.models;
@@ -5616,3 +6335,14 @@ window.addEventListener(
 
 post({ type: 'session:action', op: 'list' });
 post({ type: 'slash:list' });
+post({ type: 'view:ready' });
+renderAgentsRail();
+renderPlanStrip();
+
+const planTabObserver = window.setInterval(() => {
+  const current = state.activeThreadId || '';
+  if (planStrip.dataset.tabId !== current) {
+    planStrip.dataset.tabId = current;
+    renderPlanStrip();
+  }
+}, 400);

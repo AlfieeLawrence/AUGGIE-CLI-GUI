@@ -97,6 +97,12 @@ export function activate(context: vscode.ExtensionContext): void {
       await vscode.commands.executeCommand('auggieChat.sidebarView.focus');
       await provider?.newWorktreeTab();
     }),
+    vscode.commands.registerCommand('auggieChat.openAgentsPanel', () => {
+      provider?.openAgentsPanel();
+    }),
+    vscode.commands.registerCommand('auggieChat.quickSwitchAgent', async () => {
+      await provider?.quickSwitchAgent();
+    }),
     vscode.commands.registerCommand('auggieChat.browseCliSessions', async () => {
       await provider?.browseCliSessions();
     }),
