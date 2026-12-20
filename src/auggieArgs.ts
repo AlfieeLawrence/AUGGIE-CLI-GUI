@@ -18,6 +18,10 @@ export interface AuggieArgsInput {
   enableToolSearch?: boolean;
   discoverWorkspaces?: DiscoverWorkspacesMode;
   extraRules?: string[];
+  /** Plan mode loads the bundled read-only planning rule. */
+  planMode?: boolean;
+  /** Absolute path to resources/rules/plan-mode.md. */
+  planRulePath?: string;
   extraSkills?: string[];
   pluginDirs?: string[];
   /** Primary workspace (`--workspace-root`). */
@@ -79,6 +83,12 @@ export function buildAuggieAcpArgs(input: AuggieArgsInput = {}): string[] {
   }
 
   pushRepeatable(args, '--rule', input.extraRules);
+  if (input.planMode && input.planRulePath?.trim()) {
+    const planRule = input.planRulePath.trim();
+    if (!(input.extraRules ?? []).some((rule) => rule.trim() === planRule)) {
+      args.push('--rule', planRule);
+    }
+  }
   pushRepeatable(args, '--skill', input.extraSkills);
   pushRepeatable(args, '--plugin-dir', input.pluginDirs);
 

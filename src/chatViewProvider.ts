@@ -178,8 +178,8 @@ import {
 } from './contextProviders';
 import { approvePlan, enterPlanMode, isPlanMutationBlocked } from './planBuild';
 import { truncateSessionBeforeUserMessage } from './sessionForkPoint';
-import { matchWorktree, parseWorktreeList } from './worktreeIsolation';
-import { requestPlanRestart, shouldRunPendingPlanRestart } from './planRestart';
+import { matchWorktree, parseWorktreeList, realPathOrResolved } from './worktreeIsolation';
+import { planRestartSessionId, requestPlanRestart, shouldRunPendingPlanRestart } from './planRestart';
 import {
   elicitationFields,
   serializeElicitationResponse,
@@ -1335,6 +1335,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       enableToolSearch: cfg.get<boolean>('enableToolSearch') ?? false,
       discoverWorkspaces: cfg.get<string>('discoverWorkspaces') === 'auto' ? 'auto' : 'off',
       extraRules: strList('extraRules'),
+      planRulePath: this.context.asAbsolutePath('resources/rules/plan-mode.md'),
       extraSkills: strList('extraSkills'),
       pluginDirs: strList('pluginDirs'),
       additionalWorkspaces: (vscode.workspace.workspaceFolders ?? [])
@@ -3533,17 +3534,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         resolve(err ? '' : String(out));
       });
     });
-    const entries: Array<{ path: string; branch: string }> = [];
-    let current: { path: string; branch: string } | undefined;
-    for (const line of stdout.split(/\r?\n/)) {
-      if (line.startsWith('worktree ')) {
-        current = { path: line.slice('worktree '.length).trim(), branch: '' };
-        entries.push(current);
-      } else if (line.startsWith('branch ') && current) {
-        current.branch = line.slice('branch '.length).replace(/^refs\/heads\//, '').trim();
-      }
-    }
-    return entries;
+    return parseWorktreeList(stdout).map((entry) => ({
+      ...entry,
+      path: realPathOrResolved(entry.path),
+    }));
   }
 
   async newWorktreeTab(slugInput?: string): Promise<void> {
@@ -3941,7 +3935,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const options = this.buildTabTransportOptions(threadId);
     await this.tabSessions.softRestart(threadId, {
       ...options,
-      sessionId: state.sessionId || options.sessionId,
+      sessionId: planRestartSessionId(state.sessionId, options.sessionId),
     });
   }
 
@@ -3952,7 +3946,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const options = this.buildTabTransportOptions(threadId);
     await this.tabSessions.softRestart(threadId, {
       ...options,
-      sessionId: state.sessionId || options.sessionId,
+      sessionId: planRestartSessionId(state.sessionId, options.sessionId),
     });
   }
 

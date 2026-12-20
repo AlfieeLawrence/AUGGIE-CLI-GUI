@@ -130,7 +130,9 @@ export function stageDroppedPath(input: {
   ensureDir(dir);
   const id = nextPasteId();
   const rawName = (input.name?.trim() || id).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
-  const filePath = path.join(dir, rawName.includes('.') ? rawName : `${rawName}.bin`);
+  const safeName = rawName.includes('.') ? rawName : `${rawName}.bin`;
+  const uniqueName = uniquePasteFilename(mime, safeName);
+  const filePath = path.join(dir, uniqueName);
   fs.writeFileSync(filePath, Buffer.from(input.base64, 'base64'));
   return {
     id,

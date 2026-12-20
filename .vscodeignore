@@ -1,4 +1,5 @@
 .vscode/**
+.cursor/**
 .github/**
 .git/**
 .gitignore

@@ -29,8 +29,8 @@ export function realPathOrResolved(target: string): string {
 }
 
 export function sameFilesystemPath(a: string, b: string): boolean {
-  const left = realPathOrResolved(a).replace(/[\\/]+$/, '');
-  const right = realPathOrResolved(b).replace(/[\\/]+$/, '');
+  const left = realPathOrResolved(a).replace(/\\/g, '/').replace(/\/+$/, '');
+  const right = realPathOrResolved(b).replace(/\\/g, '/').replace(/\/+$/, '');
   return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
@@ -62,7 +62,7 @@ export function matchWorktree(input: {
     const named = candidates.find(
       (item) =>
         item.branch.toLowerCase() === wanted ||
-        path.basename(item.path.replace(/[\\/]+$/, '')).toLowerCase() === wanted ||
+        path.basename(item.path.replace(/\\/g, '/').replace(/\/+$/, '')).toLowerCase() === wanted ||
         item.branch.toLowerCase().endsWith(`/${wanted}`),
     );
     if (named) return named;
