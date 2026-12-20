@@ -355,6 +355,7 @@ export type WebviewToHostMessage =
   | {
       type: 'mcp:restartContinue';
       tabId?: string;
+      external?: boolean;
     }
   | {
       /** Restart the active tab's auggie --acp process + MCP servers (session retained). */
@@ -825,6 +826,8 @@ export type HostToWebviewMessage =
       tabId: string;
       message: string;
       canRestart: boolean;
+      /** External edit: manual restart only, without sending Continue. */
+      external?: boolean;
     }
   | {
       type: 'queue:drain';

@@ -72,6 +72,11 @@ export interface TabSessionState {
   /** Local shell-task ledger, including toolCallId/terminalId aliases and child processes. */
   liveTaskLedger: LiveTaskLedger;
   worktreeSlug?: string;
+  /** Worktree tab whose isolated path could not be verified. */
+  worktreeUnresolved?: boolean;
+  pendingPlanRestart?: boolean;
+  mcpChangeFromTab?: boolean;
+  mcpExternalChange?: boolean;
   planMode?: boolean;
   priorPermissionMode?: PermissionPreset;
   mcpConfigDirty: boolean;

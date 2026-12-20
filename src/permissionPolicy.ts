@@ -135,7 +135,20 @@ export function canonicalizePath(targetPath: string, cwd: string): string {
   try {
     return fs.realpathSync(resolved);
   } catch {
-    return resolved;
+    // A path that does not exist yet can still sit below a symlinked directory.
+    let current = resolved;
+    const missing: string[] = [];
+    while (!fs.existsSync(current)) {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      missing.unshift(path.basename(current));
+      current = parent;
+    }
+    try {
+      return path.join(fs.realpathSync(current), ...missing);
+    } catch {
+      return resolved;
+    }
   }
 }
 

@@ -54,7 +54,7 @@ export function uniquePasteFilename(mimeType: string, filename?: string): string
   if (filename?.trim()) {
     const base = path.basename(filename.trim()).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
     const stem = base.replace(/\.[^.]+$/, '') || id;
-    return `${stem}-${pasteCounter}${ext}`;
+    return `${Date.now()}-${pasteCounter}-${stem}${ext}`;
   }
   return `${id}${ext}`;
 }

@@ -6,6 +6,10 @@ export interface McpRestartState {
   mcpConfigDirty: boolean;
   consecutiveAutoRestarts: number;
   invalidConfig?: string;
+  /** Change came from a tab's own tool call or shell command. */
+  mcpChangeFromTab?: boolean;
+  /** Change came from a manual or external edit. */
+  mcpExternalChange?: boolean;
 }
 
 export function createMcpRestartState(): McpRestartState {
@@ -43,6 +47,7 @@ export type McpRestartDecision =
   | { action: 'invalid'; error: string }
   | { action: 'auto-restart' }
   | { action: 'banner' }
+  | { action: 'external-banner' }
   | { action: 'circuit-open' }
   | { action: 'wait' };
 
@@ -56,6 +61,9 @@ export function decideMcpRestart(input: {
   jsonError?: string;
 }): McpRestartDecision {
   if (!input.state.mcpConfigDirty) return { action: 'none' };
+  if (input.state.mcpExternalChange && !input.state.mcpChangeFromTab) {
+    return { action: 'external-banner' };
+  }
   if (!input.turnEnded || input.shellChildrenRunning) return { action: 'wait' };
   if (input.jsonValid === false) {
     return { action: 'invalid', error: input.jsonError || 'MCP config JSON is invalid.' };
