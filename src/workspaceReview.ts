@@ -89,13 +89,13 @@ const nodeFs: ReviewTrackerFs = {
  * Keep/Undo diff tracker, data-engineering ignore list, ephemeral filtering, @file search.
  */
 export class WorkspaceReview {
-  private readonly workspaceRoot: string;
-  private readonly workspaceFolder: vscode.WorkspaceFolder | undefined;
+  private workspaceRoot: string;
+  private workspaceFolder: vscode.WorkspaceFolder | undefined;
   private watcher: vscode.FileSystemWatcher | undefined;
   private tracking = false;
   /** True only between startTurn() and endTurn() — watchers may create NEW pending entries. */
   private activeTurn = false;
-  private readonly tracker: ReviewTracker;
+  private tracker: ReviewTracker;
   private onChange: ((files: ReviewFile[]) => void) | undefined;
   /**
    * Watcher saw a path that is NOT already in this tracker.
@@ -135,6 +135,21 @@ export class WorkspaceReview {
       (f) => path.resolve(f.uri.fsPath) === this.workspaceRoot,
     );
     this.tracker = new ReviewTracker(this.workspaceRoot, fsImpl, path.join);
+  }
+
+  /** Point path resolution and git baselines at a tab's workspace, including a git worktree. */
+  setWorkspaceRoot(root: string): void {
+    const next = path.resolve(root);
+    if (next === this.workspaceRoot) return;
+    this.workspaceRoot = next;
+    this.workspaceFolder = vscode.workspace.workspaceFolders?.find(
+      (folder) => path.resolve(folder.uri.fsPath) === this.workspaceRoot,
+    );
+    this.tracker = new ReviewTracker(this.workspaceRoot, this.fsImpl, path.join);
+  }
+
+  getWorkspaceRoot(): string {
+    return this.workspaceRoot;
   }
 
   setOnChange(handler: (files: ReviewFile[]) => void): void {

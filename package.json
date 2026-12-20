@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Fast, credit-efficient Cursor/Copilot-style GUI wrapper for the Auggie CLI 1.x. The extension owns UI + warm ACP transport; Auggie owns sessions, history, indexing, rules, and MCP.",
-  "version": "2.7.1",
+  "version": "2.8.1",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -128,8 +128,26 @@
       },
       {
         "command": "auggie.sendSelectionToChat",
-        "title": "Auggie: Send Selection to Chat",
+        "title": "Auggie: Send Selection to Auggie",
         "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "auggieChat.newWorktreeTab",
+        "title": "Auggie: New Worktree Tab",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "auggieChat.browseCliSessions",
+        "title": "Auggie: Browse CLI Sessions",
+        "icon": "$(history)"
+      },
+      {
+        "command": "auggieChat.fixDiagnostic",
+        "title": "Fix Diagnostic with Auggie"
+      },
+      {
+        "command": "auggieChat.explainTerminalError",
+        "title": "Auggie: Explain / Fix Last Terminal Error"
       }
     ],
     "keybindings": [
@@ -193,6 +211,17 @@
           "command": "auggie.undoFile",
           "group": "auggieReview@6",
           "when": "auggie.hasPendingReview && editorTextFocus"
+        },
+        {
+          "command": "auggie.sendSelectionToChat",
+          "group": "auggie@1",
+          "when": "editorHasSelection"
+        }
+      ],
+      "terminal/context": [
+        {
+          "command": "auggieChat.explainTerminalError",
+          "group": "auggie@1"
         }
       ]
     },

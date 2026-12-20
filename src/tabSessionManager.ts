@@ -39,7 +39,7 @@ export class TabSessionManager {
       if (input.title) s.title = input.title;
       if (input.sessionId) s.sessionId = input.sessionId;
       if (input.isReadOnly != null) s.isReadOnly = input.isReadOnly;
-      if (input.workspaceRoot) s.workspaceRoot = input.workspaceRoot;
+      if (input.workspaceRoot && s.worktreeSlug === undefined) s.workspaceRoot = input.workspaceRoot;
       if (input.permissionMode) s.permissionMode = input.permissionMode;
     }
     return s;

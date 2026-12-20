@@ -159,7 +159,30 @@ import {
 } from './mcpRestart';
 import { clearTabSessionScopedAllows, ensureTabLogDir, tabScopedLogPaths } from './tabSession';
 import { flattenSelectValues, resolveConfigTargets } from './configOptions';
-import { getLastSessionConfigOptions } from './sdkPermissionBridge';
+import { getLastSessionConfigOptions, setElicitationHandler } from './sdkPermissionBridge';
+import {
+  commandWatchDirectories,
+  discoverCommandsFromDisk,
+  expandDiscoveredInvocation,
+  oneTurnModelOverride,
+  type DiscoveredCommand,
+} from './commandDiscovery';
+import {
+  formatGitContext,
+  formatProblemsContext,
+  formatTerminalContext,
+  formatUrlContext,
+  extractContextTokens,
+  type DiagnosticInput,
+} from './contextProviders';
+import { approvePlan, enterPlanMode, isPlanMutationBlocked } from './planBuild';
+import { truncateSessionBeforeUserMessage } from './sessionForkPoint';
+import {
+  elicitationFields,
+  serializeElicitationResponse,
+  validateElicitationContent,
+  type ElicitationRequest,
+} from './elicitation';
 import {
   checkAuggieCliUpdate,
   statusFromCache,
@@ -461,10 +484,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.terminals.setLifecycleHandler((event) => this.handleTerminalLifecycle(event));
     this.tabSessions.setOnHibernated((tabId) => this.sweepAndPushLiveTasks(tabId));
     this.watchModelGuidesAndMcpConfig();
+    this.watchCommandDirectories();
+    setElicitationHandler((params, tabId) => this.handleElicitationRequest(params, tabId));
     this.legacyTransport.setTerminalService(this.terminals);
     this.readOnlyTabIds = new Set(
       context.workspaceState.get<string[]>(READ_ONLY_TABS_KEY, []).filter(Boolean),
     );
+    const savedWorktrees = context.workspaceState.get<Record<string, { slug: string; root: string }>>(
+      'auggieChat.worktreeTabs.v1',
+      {},
+    );
+    for (const [tabId, saved] of Object.entries(savedWorktrees)) {
+      if (!saved?.root || !fs.existsSync(saved.root)) continue;
+      const state = this.tabSessions.ensureState({ tabId, workspaceRoot: saved.root });
+      state.worktreeSlug = saved.slug;
+      state.workspaceRoot = saved.root;
+    }
     // Every transport shell (first start, soft restart, post-hibernation) gets handlers.
     this.tabSessions.setOnTransportCreated((tabId, t) => this.configureTabTransport(tabId, t));
     this.tabSessions.startHibernateWatcher({
@@ -1289,7 +1324,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const model = (prefs?.model ?? (threadId === this.activeThreadId ? this.activeModel : '')) || '';
     const effort = prefs?.effort ?? (threadId === this.activeThreadId ? this.activeEffort : undefined);
     return {
-      workspaceRoot: root,
+      workspaceRoot: state?.worktreeSlug !== undefined && state.workspaceRoot ? state.workspaceRoot : root,
+      worktree:
+        state?.worktreeSlug !== undefined &&
+        path.resolve(state.workspaceRoot || root).toLowerCase() === path.resolve(root).toLowerCase()
+          ? state.worktreeSlug
+          : undefined,
+      planMode: () => Boolean(this.tabSessions.getState(threadId)?.planMode),
       auggiePath: cfg.get<string>('auggiePath') || 'auggie',
       enableToolSearch: cfg.get<boolean>('enableToolSearch') ?? false,
       discoverWorkspaces: cfg.get<string>('discoverWorkspaces') === 'auto' ? 'auto' : 'off',
@@ -1299,7 +1340,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       additionalWorkspaces: (vscode.workspace.workspaceFolders ?? [])
         .slice(1)
         .map((f) => f.uri.fsPath),
-      tools: this.isTabReadOnly(threadId) ? readOnlyToolsArg().split(',') : undefined,
+      tools: this.isTabReadOnly(threadId) || state?.planMode ? readOnlyToolsArg().split(',') : undefined,
       model: model && !isVirtualAutoModel(model) ? model : undefined,
       thinking: effort || undefined,
       permissionPreset: prefs?.permissionMode ?? this.permissionPreset,
@@ -1322,6 +1363,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       readTextFile: (params) =>
         this.review?.handleFsReadTextFile(params) ?? Promise.resolve({ content: '' }),
       writeTextFile: async (params) => {
+        if (this.tabSessions.getState(threadId)?.planMode) {
+          throw new Error('Plan mode is read-only. Approve the plan before writing files.');
+        }
         await this.attributeReview(threadId, async () => {
           await this.review?.handleFsWriteTextFile(params.path, params.content);
         });
@@ -1994,6 +2038,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'thread:newReadOnly':
           await this.newReadOnlyTask();
           break;
+        case 'worktree:new':
+          await this.newWorktreeTab();
+          break;
+        case 'history:browse':
+          await this.browseCliSessions();
+          break;
+        case 'bubble:editFork':
+          await this.editAndFork(msg.text, msg.threadId, msg.userIndex);
+          break;
+        case 'plan:toggle':
+          await this.setPlanMode(msg.tabId || this.activeThreadId, msg.enabled);
+          break;
+        case 'plan:approve':
+          await this.approvePlanForTab(msg.tabId || this.activeThreadId);
+          break;
+        case 'context:insert':
+          await this.insertContextProvider(msg.provider);
+          break;
+        case 'elicitation:respond':
+          this.respondElicitation(msg.requestId, msg.action, msg.content);
+          break;
         case 'tool:approve':
           await this.handleToolApprove(msg.callId, msg.decision, msg.toolName, {
             mcpSessionKey: msg.mcpSessionKey,
@@ -2022,6 +2087,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'thread:action':
           await this.handleThreadAction(msg.op, msg.threadId, msg.title);
+          if (msg.op === 'open') this.replayElicitations(msg.threadId);
           break;
         case 'settings:action':
           await this.handleSettingsAction(msg);
@@ -2099,6 +2165,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.tabSessions.touch(msg.threadId);
           this.pushTabAttention();
           this.pushLiveTaskState(msg.threadId);
+          this.replayElicitations(msg.threadId);
           void this.refreshStats().then(() =>
             this.postTurnState(this.isTabTurning(this.activeThreadId) ? 'running' : 'idle'),
           );
@@ -2133,6 +2200,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.refreshModelsGuide(leading.rest);
       return;
     }
+    if (leading && leading.name.toLowerCase() === 'worktree') {
+      await this.newWorktreeTab(leading.rest);
+      return;
+    }
     if (leading && isLocalSlashAction(leading.name)) {
       const action = routeLocalSlash(leading.name);
       if (action === 'restart-mcp') {
@@ -2160,6 +2231,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (first) this.recentSubmitIds.delete(first);
       }
     }
+
+    const discovered = expandDiscoveredInvocation(
+      msg.text || '',
+      discoverCommandsFromDisk(this.workspaceRoot()),
+    );
+    this.oneTurnModel = discovered.matched
+      ? oneTurnModelOverride(discovered.model, this.catalog.models.map((model) => model.id))
+      : undefined;
+    if (discovered.matched) {
+      msg = { ...msg, text: discovered.text };
+    }
+    msg = { ...msg, text: await this.expandContextProviders(msg.text || '') };
 
     // Sending in a tab clears that tab's Terminal handoff banner.
     this.clearTerminalHandoffForTab(this.activeThreadId);
@@ -2286,11 +2369,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const selectionBlocks = selectionAtts.map(formatSelectionPromptBlock);
     const routePrompt = [msg.text, ...selectionBlocks].filter(Boolean).join('\n\n');
 
+    const commandModel = this.oneTurnModel;
+    this.oneTurnModel = undefined;
+    const overrideModel = commandModel
+      ? this.catalog.models.find(
+          (model) =>
+            model.id.replace(/^augment\//i, '').toLowerCase() ===
+            commandModel.replace(/^augment\//i, '').toLowerCase(),
+        )?.id
+      : undefined;
     let decision = this.router.resolveBeforeTurn({
       prompt: routePrompt,
       attachedFiles: routerAttached,
-      currentModel: this.activeModel,
-      manualModel: selection,
+      currentModel: overrideModel || this.activeModel,
+      manualModel: overrideModel || selection,
       // Router may advise effort; composer stored effort stays untouched on Auto tabs.
       thinkingEffort: autoProfile ? undefined : effort,
       contextPercent: this.contextPct ?? 0,
@@ -2320,6 +2412,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     );
     decision = adaptive.decision;
     msg = { ...msg, text: adaptive.promptText };
+
+    if (overrideModel && decision.model !== overrideModel) {
+      decision = {
+        ...decision,
+        model: overrideModel,
+        reason: `${decision.reason || ''} · command model override`.trim(),
+      };
+    }
 
     const gate = evaluateSendRouteDecision(decision);
     if (gate.abort) {
@@ -3283,6 +3383,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         });
       }
     }
+    if (this.tabSessions.getState(threadId)?.planMode && ctx.assistant.trim()) {
+      this.post({ type: 'plan:state', tabId: threadId, enabled: true, showApprove: true });
+    }
   }
 
   private async handleSession(
@@ -3342,6 +3445,527 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       default:
         break;
     }
+  }
+
+  private oneTurnModel: string | undefined;
+  private discoveredCommands: DiscoveredCommand[] = [];
+  private readonly elicitationWaiters = new Map<
+    string,
+    {
+      request: ElicitationRequest;
+      resolve: (value: unknown) => void;
+      tabId?: string;
+      message: Extract<import('./types').HostToWebviewMessage, { type: 'elicitation:request' }>;
+    }
+  >();
+
+  private replayElicitations(tabId: string | undefined): void {
+    if (!tabId) return;
+    for (const waiter of this.elicitationWaiters.values()) {
+      if (waiter.tabId === tabId) this.post(waiter.message);
+    }
+  }
+
+  private watchCommandDirectories(): void {
+    for (const dir of commandWatchDirectories(this.workspaceRoot())) {
+      const watcher = vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(dir, '**/*.md'),
+      );
+      const refresh = () => {
+        this.discoveredCommands = discoverCommandsFromDisk(this.workspaceRoot());
+        void this.pushSlashCommands();
+      };
+      watcher.onDidCreate(refresh);
+      watcher.onDidChange(refresh);
+      watcher.onDidDelete(refresh);
+      this.context.subscriptions.push(watcher);
+    }
+  }
+
+  private async listWorktrees(root: string): Promise<Array<{ path: string; branch: string }>> {
+    const { execFile } = await import('child_process');
+    const stdout = await new Promise<string>((resolve) => {
+      execFile('git', ['worktree', 'list', '--porcelain'], { cwd: root, windowsHide: true }, (err, out) => {
+        resolve(err ? '' : String(out));
+      });
+    });
+    const entries: Array<{ path: string; branch: string }> = [];
+    let current: { path: string; branch: string } | undefined;
+    for (const line of stdout.split(/\r?\n/)) {
+      if (line.startsWith('worktree ')) {
+        current = { path: line.slice('worktree '.length).trim(), branch: '' };
+        entries.push(current);
+      } else if (line.startsWith('branch ') && current) {
+        current.branch = line.slice('branch '.length).replace(/^refs\/heads\//, '').trim();
+      }
+    }
+    return entries;
+  }
+
+  async newWorktreeTab(slugInput?: string): Promise<void> {
+    let slug = slugInput?.trim();
+    if (slug === undefined) {
+      const entered = await vscode.window.showInputBox({
+        title: 'New Worktree Tab',
+        prompt: 'Optional branch or worktree slug. Leave blank to auto-generate.',
+        placeHolder: 'feature-name',
+      });
+      if (entered === undefined) return;
+      slug = entered.trim();
+    }
+    if (slug && !/^[A-Za-z0-9._/-]+$/.test(slug)) {
+      void vscode.window.showWarningMessage('Worktree slug can contain letters, numbers, dots, slashes, underscores, and hyphens.');
+      return;
+    }
+    const root = this.workspaceRoot() || '';
+    const before = root ? await this.listWorktrees(root) : [];
+    this.persistActiveReview();
+    const thread = this.threads.create(slug ? `Worktree ${slug}` : 'Worktree');
+    this.activeThreadId = thread.id;
+    this.ensureTabOpen(thread.id);
+    const state = this.tabSessions.ensureState({
+      tabId: thread.id,
+      workspaceRoot: root,
+      title: thread.title,
+      permissionMode: this.permissionPreset,
+    });
+    state.worktreeSlug = slug;
+    this.tabSessions.clearChangedFiles(thread.id);
+    await this.ensureStarted();
+    const options = this.buildTabTransportOptions(thread.id);
+    try {
+      await this.tabSessions.startTab(thread.id, { ...options, sessionId: undefined, worktree: slug });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'error:banner', message: `Could not start worktree tab: ${message}`, recoverable: true });
+    }
+    const after = root ? await this.listWorktrees(root) : [];
+    const beforePaths = new Set(before.map((item) => path.resolve(item.path).toLowerCase()));
+    const match =
+      after.find((item) => slug && (item.branch === slug || path.basename(item.path).toLowerCase() === slug.toLowerCase())) ||
+      after.find((item) => !beforePaths.has(path.resolve(item.path).toLowerCase()));
+    if (match) {
+      state.workspaceRoot = path.resolve(match.path);
+      if (!slug) state.worktreeSlug = match.branch || path.basename(match.path);
+      this.tabSessions.getTransport(thread.id)?.setWorkspaceRoot(state.workspaceRoot);
+      const saved = this.context.workspaceState.get<Record<string, { slug: string; root: string }>>('auggieChat.worktreeTabs.v1', {});
+      saved[thread.id] = { slug: state.worktreeSlug || 'worktree', root: state.workspaceRoot };
+      void this.context.workspaceState.update('auggieChat.worktreeTabs.v1', saved);
+    } else {
+      this.post({
+        type: 'error:banner',
+        message: 'The worktree was started, but its folder could not be matched in git worktree list. Permissions and diffs may still use the primary checkout.',
+        recoverable: true,
+      });
+    }
+    this.pushThreads();
+    this.post({ type: 'thread:show', thread: this.toThreadSummary(thread), freshContext: true });
+    this.post({ type: 'composer:prefill', text: '' });
+  }
+
+  private async listCliSessions(all: boolean): Promise<Array<{ id: string; title: string; updatedAt: string }>> {
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    const args = ['session', 'list', '--json', '-n', '50'];
+    if (all) args.push('--all');
+    const result = await runAuggie(args, {
+      cwd: this.workspaceRoot(),
+      auggiePath: cfg.get<string>('auggiePath') || 'auggie',
+      timeoutMs: 20_000,
+    });
+    if (result.code !== 0) throw new Error(result.stderr.trim() || 'auggie session list failed');
+    const parsed = JSON.parse(result.stdout || '[]') as unknown;
+    const rows = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray((parsed as { sessions?: unknown }).sessions)
+        ? (parsed as { sessions: unknown[] }).sessions
+        : [];
+    return rows.map((entry) => {
+      const row = entry as Record<string, unknown>;
+      const id = String(row.sessionId ?? row.id ?? '');
+      return {
+        id,
+        title: String(row.title ?? row.name ?? row.firstMessage ?? '').trim() || `Session ${id.slice(0, 8)}`,
+        updatedAt: String(row.modified ?? row.updatedAt ?? row.created ?? ''),
+      };
+    }).filter((row) => row.id);
+  }
+
+  async browseCliSessions(): Promise<void> {
+    let all = false;
+    for (;;) {
+      const sessions = await this.listCliSessions(all);
+      type Item = vscode.QuickPickItem & { sessionId?: string; toggle?: boolean };
+      const items: Item[] = [
+        {
+          label: all ? '$(folder) Show current workspace sessions' : '$(globe) Show all sessions',
+          toggle: true,
+        },
+        ...sessions.map((session) => ({
+          label: session.title,
+          description: session.id.slice(0, 8),
+          detail: session.updatedAt,
+          sessionId: session.id,
+          buttons: [
+            { iconPath: new vscode.ThemeIcon('play'), tooltip: 'Resume' },
+            { iconPath: new vscode.ThemeIcon('git-branch'), tooltip: 'Fork' },
+            { iconPath: new vscode.ThemeIcon('export'), tooltip: 'Export' },
+          ],
+        })),
+      ];
+      const picker = vscode.window.createQuickPick<Item>();
+      picker.title = all ? 'Auggie CLI Sessions · All' : 'Auggie CLI Sessions · Current workspace';
+      picker.placeholder = 'Select a session to resume, or use Resume, Fork, and Export';
+      picker.items = items;
+      const choice = await new Promise<{ item: Item; action: 'resume' | 'fork' | 'export' } | undefined>((resolve) => {
+        let done = false;
+        const finish = (value: { item: Item; action: 'resume' | 'fork' | 'export' } | undefined) => {
+          if (done) return;
+          done = true;
+          picker.hide();
+          resolve(value);
+        };
+        picker.onDidAccept(() => {
+          const item = picker.selectedItems[0];
+          if (item) finish({ item, action: 'resume' });
+        });
+        picker.onDidTriggerItemButton((event) => {
+          const tip = event.button.tooltip || 'Resume';
+          finish({
+            item: event.item,
+            action: tip === 'Fork' ? 'fork' : tip === 'Export' ? 'export' : 'resume',
+          });
+        });
+        picker.onDidHide(() => finish(undefined));
+        picker.show();
+      });
+      picker.dispose();
+      if (!choice) return;
+      if (choice.item.toggle) {
+        all = !all;
+        continue;
+      }
+      const id = choice.item.sessionId;
+      if (!id) return;
+      if (choice.action === 'resume') await this.resumeCliSessionInNewTab(id, choice.item.label);
+      else if (choice.action === 'fork') await this.forkCliSessionInNewTab(id, choice.item.label);
+      else await this.exportSessionById(id, choice.item.label);
+      return;
+    }
+  }
+
+  private async resumeCliSessionInNewTab(sessionId: string, title: string): Promise<void> {
+    const existing = this.threads.listHistory().find((thread) => thread.nativeSessionId === sessionId);
+    if (existing) {
+      await this.resumeThreadOrSession(existing.id);
+      return;
+    }
+    this.persistActiveReview();
+    const thread = this.threads.create(title || 'Session');
+    this.threads.bindNativeSession(thread.id, sessionId);
+    this.activeThreadId = thread.id;
+    this.ensureTabOpen(thread.id);
+    this.tabSessions.ensureState({
+      tabId: thread.id,
+      workspaceRoot: this.workspaceRoot() || '',
+      title: thread.title,
+      sessionId,
+    });
+    await this.ensureStarted();
+    await this.tabSessions.startTab(thread.id, {
+      ...this.buildTabTransportOptions(thread.id),
+      sessionId,
+      forkFrom: undefined,
+    });
+    await this.syncTabFromDisk(thread.id, { recycleAcp: false, reason: 'cli_session_resume', clearHandoffBanner: true }).catch(() => undefined);
+    this.pushThreads();
+    const shown = this.resolveThread(thread.id);
+    if (shown) this.post({ type: 'thread:show', thread: this.toThreadSummary(shown), freshContext: false });
+  }
+
+  private async forkCliSessionInNewTab(sessionId: string, title: string, prefill?: string): Promise<void> {
+    this.persistActiveReview();
+    const thread = this.threads.create(`${title || 'Session'} (fork)`);
+    this.activeThreadId = thread.id;
+    this.ensureTabOpen(thread.id);
+    this.tabSessions.ensureState({
+      tabId: thread.id,
+      workspaceRoot: this.workspaceRoot() || '',
+      title: thread.title,
+    });
+    await this.ensureStarted();
+    const transport = await this.tabSessions.startTab(thread.id, {
+      ...this.buildTabTransportOptions(thread.id),
+      sessionId: undefined,
+      forkFrom: sessionId,
+    });
+    this.threads.bindNativeSession(thread.id, transport.nativeSessionId);
+    this.pushThreads();
+    this.post({ type: 'thread:show', thread: this.toThreadSummary(thread), freshContext: false });
+    if (prefill !== undefined) this.post({ type: 'composer:prefill', text: prefill });
+  }
+
+  private async exportSessionById(sessionId: string, title: string): Promise<void> {
+    const target = await vscode.window.showSaveDialog({
+      saveLabel: 'Export',
+      filters: { HTML: ['html'], JSONL: ['jsonl'] },
+      defaultUri: vscode.Uri.file(path.join(
+        this.workspaceRoot() || os.homedir(),
+        `${(title || 'auggie-session').replace(/[<>:"/\\|?*]/g, '_').slice(0, 48)}.html`,
+      )),
+    });
+    if (!target) return;
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    const result = await runAuggie(['--export', target.fsPath, '--session', sessionId], {
+      auggiePath: cfg.get<string>('auggiePath') || 'auggie',
+      cwd: this.workspaceRoot(),
+      timeoutMs: 60_000,
+    });
+    if (result.code !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || 'auggie --export failed');
+    const doc = await vscode.workspace.openTextDocument(target);
+    await vscode.window.showTextDocument(doc, { preview: false });
+  }
+
+  private async editAndFork(text: string, threadId?: string, userIndex?: number): Promise<void> {
+    const sourceId = threadId || this.activeThreadId;
+    const source = sourceId ? this.resolveThread(sourceId) : undefined;
+    const sessionId = resumeTargetForThread(source?.nativeSessionId);
+    if (!sessionId) {
+      this.post({ type: 'error:banner', message: 'This message has no session to fork yet.', recoverable: true });
+      return;
+    }
+    let forkSource = sessionId;
+    const jsonlPath = findSessionJsonlPath(sessionId);
+    if (jsonlPath && fs.existsSync(jsonlPath)) {
+      const truncated = truncateSessionBeforeUserMessage(
+        fs.readFileSync(jsonlPath, 'utf8'),
+        text,
+        userIndex,
+      );
+      if (truncated) {
+        const dir = path.join(this.context.globalStorageUri.fsPath, 'fork-points');
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, `fork-${Date.now()}.jsonl`);
+        fs.writeFileSync(file, truncated, 'utf8');
+        forkSource = file;
+      } else if (userIndex === 0) {
+        await this.newTask();
+        this.post({ type: 'composer:prefill', text });
+        return;
+      }
+    }
+    await this.forkCliSessionInNewTab(forkSource, source?.title || 'Chat', text);
+    const forked = this.activeThreadId ? this.resolveThread(this.activeThreadId) : undefined;
+    if (forked && source) {
+      const usersBefore = source.messages.filter((message) => message.role === 'user');
+      const index = userIndex ?? usersBefore.findIndex((message) => message.text.trim() === text.trim());
+      if (index >= 0) {
+        let seen = 0;
+        const cut = source.messages.findIndex((message) => {
+          if (message.role !== 'user') return false;
+          const match = seen === index;
+          seen += 1;
+          return match;
+        });
+        if (cut >= 0) {
+          forked.messages = source.messages.slice(0, cut).map((message) => ({ ...message }));
+          this.post({ type: 'thread:show', thread: this.toThreadSummary(forked), freshContext: false });
+        }
+      }
+    }
+  }
+
+  private async runGit(args: string[], cwd: string): Promise<string> {
+    const { execFile } = await import('child_process');
+    return new Promise((resolve) => {
+      execFile('git', args, { cwd, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+        resolve(err && !stdout ? '' : String(stdout));
+      });
+    });
+  }
+
+  private async contextProviderText(provider: 'problems' | 'git' | 'git:log' | 'terminal' | 'url', url?: string): Promise<string> {
+    if (provider === 'problems') {
+      const root = this.tabSessions.getState(this.activeThreadId || '')?.workspaceRoot || this.workspaceRoot() || '';
+      const items: DiagnosticInput[] = [];
+      const severity = ['error', 'warning', 'info', 'hint'] as const;
+      for (const [uri, diagnostics] of vscode.languages.getDiagnostics()) {
+        for (const diagnostic of diagnostics) {
+          items.push({
+            file: root ? path.relative(root, uri.fsPath) || uri.fsPath : uri.fsPath,
+            line: diagnostic.range.start.line + 1,
+            severity: severity[diagnostic.severity] || 'info',
+            message: diagnostic.message,
+          });
+        }
+      }
+      return formatProblemsContext(items);
+    }
+    if (provider === 'git' || provider === 'git:log') {
+      const cwd = this.tabSessions.getState(this.activeThreadId || '')?.workspaceRoot || this.workspaceRoot() || process.cwd();
+      if (provider === 'git:log') {
+        return formatGitContext({ status: '', diffStat: '', log: await this.runGit(['log', '--oneline', '-15'], cwd), logOnly: true });
+      }
+      const status = await this.runGit(['status', '--short'], cwd);
+      const unstaged = await this.runGit(['diff', '--stat'], cwd);
+      const staged = await this.runGit(['diff', '--cached', '--stat'], cwd);
+      return formatGitContext({
+        status,
+        diffStat: [staged.trim() && `Staged:\n${staged.trim()}`, unstaged.trim() && `Unstaged:\n${unstaged.trim()}`].filter(Boolean).join('\n'),
+      });
+    }
+    if (provider === 'terminal') return formatTerminalContext(this.terminals.recentOutput());
+    if (url) return formatUrlContext(url) || '';
+    const entered = await vscode.window.showInputBox({ title: 'URL context', prompt: 'Paste an http or https URL', placeHolder: 'https://' });
+    return entered ? formatUrlContext(entered) || '' : '';
+  }
+
+  private async insertContextProvider(provider: 'problems' | 'git' | 'git:log' | 'terminal' | 'url'): Promise<void> {
+    const text = await this.contextProviderText(provider);
+    if (!text) return;
+    this.post({ type: 'composer:prefill', text, append: true });
+  }
+
+  private async expandContextProviders(text: string): Promise<string> {
+    const tokens = extractContextTokens(text);
+    if (!tokens.length && !/(^|\s)@url\s+https?:\/\//i.test(text)) return text;
+    let next = text;
+    for (const token of tokens) {
+      if (token === 'url') {
+        const match = next.match(/@url\s+(https?:\/\/\S+)/i);
+        const formatted = match ? formatUrlContext(match[1]!) : undefined;
+        if (formatted && match) next = next.replace(match[0], formatted);
+        continue;
+      }
+      const block = await this.contextProviderText(token as 'problems' | 'git' | 'git:log' | 'terminal');
+      const pattern = new RegExp(`(^|\\s)@${token.replace(':', '\\:')}(?=\\s|$)`, 'i');
+      next = next.replace(pattern, (whole, prefix: string) => `${prefix}${block}`);
+    }
+    return next;
+  }
+
+  private async setPlanMode(threadId: string | undefined, enabled: boolean): Promise<void> {
+    if (!threadId) return;
+    const state = this.tabSessions.ensureState({
+      tabId: threadId,
+      workspaceRoot: this.workspaceRoot() || '',
+      permissionMode: this.permissionModeForTab(threadId),
+    });
+    if (enabled) {
+      const next = enterPlanMode(
+        { planMode: Boolean(state.planMode), priorPermissionMode: state.priorPermissionMode },
+        state.permissionMode,
+      );
+      state.planMode = next.planMode;
+      state.priorPermissionMode = next.priorPermissionMode as typeof state.permissionMode;
+    } else {
+      state.planMode = false;
+    }
+    await this.restartTabForToolMode(threadId);
+    this.post({ type: 'plan:state', tabId: threadId, enabled: Boolean(state.planMode), showApprove: false });
+    this.pushThreads();
+  }
+
+  /** Restart an idle tab so its process starts with the tool set for Plan mode or normal mode. */
+  private async restartTabForToolMode(threadId: string): Promise<void> {
+    const state = this.tabSessions.getState(threadId);
+    if (!state?.everSpawned || state.hibernated || this.isTabBusy(threadId)) return;
+    const options = this.buildTabTransportOptions(threadId);
+    await this.tabSessions.softRestart(threadId, {
+      ...options,
+      sessionId: state.sessionId || options.sessionId,
+    });
+  }
+
+  private async approvePlanForTab(threadId: string | undefined): Promise<void> {
+    if (!threadId) return;
+    const state = this.tabSessions.getState(threadId);
+    if (!state?.planMode) return;
+    const approved = approvePlan({
+      planMode: true,
+      priorPermissionMode: state.priorPermissionMode,
+    });
+    state.planMode = false;
+    const mode = approved.permissionMode as typeof state.permissionMode;
+    state.permissionMode = mode;
+    const prefs = this.openTabPrefs.get(threadId);
+    if (prefs) this.openTabPrefs.set(threadId, { ...prefs, permissionMode: mode });
+    if (threadId === this.activeThreadId) this.permissionPreset = mode;
+    await this.restartTabForToolMode(threadId);
+    this.post({ type: 'plan:state', tabId: threadId, enabled: false, showApprove: false });
+    this.pushThreads();
+    if (threadId !== this.activeThreadId) this.syncActiveTabId(threadId);
+    await this.handleSend({
+      type: 'turn:send',
+      text: approved.prompt,
+      attachedFiles: [],
+      continuation: true,
+    });
+  }
+
+  private handleElicitationRequest(params: unknown, tabId: string | undefined): Promise<unknown> {
+    const request = (params && typeof params === 'object' ? params : {}) as ElicitationRequest & { mode?: string };
+    if (request.mode && request.mode !== 'form') return Promise.resolve({ action: 'cancel' });
+    const requestId = `elicit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    return new Promise((resolve) => {
+      const owner = tabId || this.activeThreadId;
+      const message: Extract<import('./types').HostToWebviewMessage, { type: 'elicitation:request' }> = {
+        type: 'elicitation:request',
+        requestId,
+        tabId: owner,
+        message: request.message || 'Auggie needs more information',
+        fields: elicitationFields(request),
+      };
+      this.elicitationWaiters.set(requestId, { request, resolve, tabId: owner, message });
+      if (!owner || owner === this.activeThreadId) this.post(message);
+    });
+  }
+
+  private respondElicitation(
+    requestId: string,
+    action: 'accept' | 'decline' | 'cancel',
+    content: Record<string, unknown> = {},
+  ): void {
+    const waiter = this.elicitationWaiters.get(requestId);
+    if (!waiter) return;
+    if (action === 'accept') {
+      const checked = validateElicitationContent(waiter.request, content);
+      if (!checked.ok) {
+        this.post({ type: 'error:banner', message: checked.errors.join('; '), recoverable: true });
+        return;
+      }
+    }
+    this.elicitationWaiters.delete(requestId);
+    waiter.resolve(serializeElicitationResponse(action, waiter.request, content));
+    this.post({ type: 'elicitation:clear', requestId });
+  }
+
+  async prefillDiagnosticFix(uri?: vscode.Uri, diagnostics?: vscode.Diagnostic[]): Promise<void> {
+    await vscode.commands.executeCommand('auggieChat.sidebarView.focus');
+    const target = uri || vscode.window.activeTextEditor?.document.uri;
+    const list = diagnostics?.length
+      ? diagnostics
+      : target
+        ? vscode.languages.getDiagnostics(target)
+        : [];
+    const diagnostic = list[0];
+    const file = target ? vscode.workspace.asRelativePath(target) : '';
+    const line = diagnostic ? diagnostic.range.start.line + 1 : 1;
+    const message = diagnostic?.message || 'Fix the diagnostic in this file.';
+    this.post({
+      type: 'composer:prefill',
+      text: `Fix this diagnostic in @${file}:${line}\n${message}`,
+    });
+  }
+
+  async prefillLastTerminalError(): Promise<void> {
+    await vscode.commands.executeCommand('auggieChat.sidebarView.focus');
+    const failed = this.terminals.lastFailedOutput();
+    this.post({
+      type: 'composer:prefill',
+      text: failed
+        ? `Explain and fix the last terminal error.\n\n${failed}`
+        : 'Explain and fix the last terminal error.',
+    });
   }
 
   private readonly orgDisabledKey = 'auggieChat.orgDisabledModels';
@@ -3779,6 +4403,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       case 'refresh-models':
         await this.refreshModelsGuide();
         break;
+      case 'worktree':
+        await this.newWorktreeTab();
+        break;
+      case 'ro':
+        await this.newReadOnlyTask();
+        break;
       case 'models':
         await this.inspectAutoTiers();
         break;
@@ -3864,7 +4494,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const commands = await discoverSlashCommands({
       workspaceRoot: root,
       auggiePath,
+      force: true,
     });
+    this.discoveredCommands = discoverCommandsFromDisk(root);
     this.post({
       type: 'slash:commands',
       commands: commands.map(toSlashCommandView),
@@ -4067,13 +4699,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (result.code !== 0) {
       throw new Error(result.stderr.trim() || result.stdout.trim() || 'auggie --export failed');
     }
-    const open = await vscode.window.showInformationMessage(
-      `Exported transcript to ${outPath}`,
-      'Open',
-    );
-    if (open === 'Open') {
-      await vscode.env.openExternal(target);
-    }
+    const doc = await vscode.workspace.openTextDocument(target);
+    await vscode.window.showTextDocument(doc, { preview: false });
   }
 
   private async handleTerminalHandoff(activeTabId?: string): Promise<void> {
@@ -4112,7 +4739,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       auggiePath,
       sessionPath,
       tabTitle: thread?.title || 'Chat',
-      cwd: root,
+      cwd: this.tabSessions.getState(threadId)?.workspaceRoot || root,
       permissionPreset: prefs?.permissionMode || this.permissionPreset,
     });
     acpLog.info('terminal.handoff', {
@@ -5354,6 +5981,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       messages: thread.messages as ThreadSummary['messages'],
       ...('isDraft' in thread && thread.isDraft ? { isDraft: true } : {}),
       ...(this.isTabReadOnly(thread.id) ? { isReadOnly: true } : {}),
+      ...(this.tabSessions.getState(thread.id)?.worktreeSlug !== undefined
+        ? { worktreeSlug: this.tabSessions.getState(thread.id)?.worktreeSlug || 'worktree' }
+        : {}),
+      ...(this.tabSessions.getState(thread.id)?.planMode ? { planMode: true } : {}),
     };
   }
 
@@ -6155,6 +6786,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       workspaceRoot: this.workspaceRoot() || '',
     });
     this.reviewOwnerTabId = tabId;
+    const tabRoot = this.tabSessions.getState(tabId)?.workspaceRoot;
+    if (tabRoot && this.tabSessions.getState(tabId)?.worktreeSlug !== undefined) {
+      this.review?.setWorkspaceRoot(tabRoot);
+    } else if (this.workspaceRoot()) {
+      this.review?.setWorkspaceRoot(this.workspaceRoot()!);
+    }
     this.review?.setActiveThreadId(tabId);
     this.review?.importSnapshots(
       changedFilesToSnapshots(this.tabSessions.getState(tabId)?.changedFiles),

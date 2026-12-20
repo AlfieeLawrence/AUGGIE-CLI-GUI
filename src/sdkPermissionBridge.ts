@@ -158,6 +158,17 @@ type RuntimePrototype = {
 let handlerForNextClient: PermissionHandler | undefined;
 let terminalServiceForNextClient: TaskTerminalService | undefined;
 let tabIdForNextClient: string | undefined;
+
+export type ElicitationHandler = (
+  params: unknown,
+  tabId: string | undefined,
+) => Promise<unknown>;
+
+let elicitationHandler: ElicitationHandler | undefined;
+
+export function setElicitationHandler(handler: ElicitationHandler | undefined): void {
+  elicitationHandler = handler;
+}
 let fsBridgeForNextClient: AcpFsBridge | undefined;
 let pendingBootstrap: SessionBootstrap = { mode: 'new' };
 let lastConfigOptions: SessionConfigOption[] = [];
@@ -222,6 +233,10 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
       client.killTerminal = async (params) => terminals.killAcpTerminal(params.terminalId);
       client.releaseTerminal = async (params) => terminals.releaseAcpTerminal(params.terminalId);
     }
+    client.unstable_createElicitation = async (params: unknown) => {
+      if (!elicitationHandler) return { action: 'cancel' };
+      return elicitationHandler(params, tabId);
+    };
     if (fsBridge) {
       client.readTextFile = (params) => fsBridge.readTextFile(params);
       client.writeTextFile = async (params) => fsBridge.writeTextFile(params);
@@ -244,6 +259,7 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
           : {};
       caps.terminal = true;
       caps.fs = { readTextFile: true, writeTextFile: true };
+      caps.elicitation = { form: {} };
       const next = {
         ...base,
         protocolVersion: base.protocolVersion ?? PROTOCOL_VERSION,

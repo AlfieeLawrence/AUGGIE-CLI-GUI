@@ -74,6 +74,9 @@ export interface TabSessionState {
   hasPendingApproval: boolean;
   /** Local shell-task ledger, including toolCallId/terminalId aliases and child processes. */
   liveTaskLedger: LiveTaskLedger;
+  worktreeSlug?: string;
+  planMode?: boolean;
+  priorPermissionMode?: PermissionPreset;
   mcpConfigDirty: boolean;
   consecutiveAutoRestarts: number;
   lastModelId?: string;

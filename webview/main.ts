@@ -21,6 +21,7 @@ import {
   enqueueWhileStreaming,
   pauseQueueOnStop,
   removeQueueItem,
+  moveQueueItem,
   shouldShowQueueTray,
   type QueueState,
 } from '../src/queueState';
@@ -485,16 +486,9 @@ btnTerminal.title = 'Focus Auggie: Log';
 btnTerminal.addEventListener('click', () => {
   post({ type: 'terminal:showLog' });
 });
+btnHistory.title = 'Auggie: Browse CLI Sessions';
 btnHistory.addEventListener('click', () => {
-  state.historyOpen = !state.historyOpen;
-  state.mcpOpen = false;
-  state.settingsOpen = false;
-  state.ctxOpen = false;
-  state.slashOpen = false;
-  renderPanels();
-  renderCtxPopover();
-  renderSlashMenu();
-  if (state.historyOpen) post({ type: 'session:action', op: 'list' });
+  post({ type: 'history:browse' });
 });
 btnSettings.addEventListener('click', () => {
   state.settingsOpen = !state.settingsOpen;
@@ -1005,7 +999,25 @@ costReadout.addEventListener('click', (e) => {
 });
 const ctxBtn = costReadout; // reuse ctx popover trigger
 const statusDividerMcp = el('span', 'status-div', '|');
-statusStrip.append(permSelect, statusDivider1, costReadout, statusDividerMcp, mcpStatusLabel);
+const planToggle = el('button', 'flat-select plan-toggle', 'Plan') as HTMLButtonElement;
+planToggle.type = 'button';
+planToggle.title = 'Plan mode: read-only until you approve the plan';
+planToggle.setAttribute('aria-pressed', 'false');
+let planModeEnabled = false;
+planToggle.addEventListener('click', () => {
+  planModeEnabled = !planModeEnabled;
+  planToggle.classList.toggle('active', planModeEnabled);
+  planToggle.setAttribute('aria-pressed', planModeEnabled ? 'true' : 'false');
+  post({ type: 'plan:toggle', enabled: planModeEnabled, tabId: state.activeThreadId });
+});
+const approvePlanBtn = el('button', 'plan-approve', 'Approve & Build') as HTMLButtonElement;
+approvePlanBtn.type = 'button';
+approvePlanBtn.hidden = true;
+approvePlanBtn.addEventListener('click', () => {
+  approvePlanBtn.hidden = true;
+  post({ type: 'plan:approve', tabId: state.activeThreadId });
+});
+statusStrip.append(permSelect, planToggle, statusDivider1, costReadout, statusDividerMcp, mcpStatusLabel);
 
 const ctxPopover = el('div', 'ctx-popover');
 ctxPopover.id = 'ctx-popover';
@@ -1052,6 +1064,80 @@ function scrollTranscriptToBottom(): void {
   requestAnimationFrame(() => {
     scrollPin = endProgrammaticScroll(scrollPin);
   });
+}
+
+function renderElicitationCard(
+  msg: Extract<import('../src/types').HostToWebviewMessage, { type: 'elicitation:request' }>,
+): void {
+  if (msg.tabId && msg.tabId !== state.activeThreadId) return;
+  if (document.querySelector(`[data-elicitation-id="${msg.requestId}"]`)) return;
+  const card = el('form', 'elicitation-card') as HTMLFormElement;
+  card.dataset.elicitationId = msg.requestId;
+  card.appendChild(el('div', 'elicitation-title', msg.message));
+  const inputs = new Map<string, () => unknown>();
+  for (const field of msg.fields) {
+    const wrap = el('label', 'elicitation-field');
+    wrap.appendChild(el('span', 'elicitation-label', field.title + (field.required ? ' *' : '')));
+    if (field.description) wrap.appendChild(el('span', 'elicitation-desc', field.description));
+    if (field.type === 'enum') {
+      const group = el('div', 'elicitation-options');
+      const name = `${msg.requestId}-${field.key}`;
+      for (const option of field.options || []) {
+        const choice = el('label', 'elicitation-choice');
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = name;
+        radio.value = option;
+        radio.checked = field.default === option;
+        choice.append(radio, document.createTextNode(option));
+        group.appendChild(choice);
+      }
+      inputs.set(field.key, () => {
+        const checked = group.querySelector('input:checked') as HTMLInputElement | null;
+        return checked?.value;
+      });
+      wrap.appendChild(group);
+    } else if (field.type === 'boolean') {
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.checked = field.default === true;
+      wrap.appendChild(box);
+      inputs.set(field.key, () => box.checked);
+    } else {
+      const input = document.createElement('input');
+      input.type = field.type === 'number' ? 'number' : 'text';
+      if (field.default !== undefined) input.value = String(field.default);
+      wrap.appendChild(input);
+      inputs.set(field.key, () => input.value);
+    }
+    card.appendChild(wrap);
+  }
+  const actions = el('div', 'elicitation-actions');
+  const submit = el('button', 'elicitation-btn', 'Submit') as HTMLButtonElement;
+  submit.type = 'submit';
+  const decline = el('button', 'elicitation-btn', 'Decline') as HTMLButtonElement;
+  decline.type = 'button';
+  const cancel = el('button', 'elicitation-btn', 'Cancel') as HTMLButtonElement;
+  cancel.type = 'button';
+  const respond = (action: 'accept' | 'decline' | 'cancel') => {
+    const content: Record<string, unknown> = {};
+    for (const [key, read] of inputs) {
+      const value = read();
+      if (value !== undefined && value !== '') content[key] = value;
+    }
+    post({ type: 'elicitation:respond', requestId: msg.requestId, action, content });
+  };
+  card.addEventListener('submit', (event) => {
+    event.preventDefault();
+    respond('accept');
+  });
+  decline.addEventListener('click', () => respond('decline'));
+  cancel.addEventListener('click', () => respond('cancel'));
+  actions.append(submit, decline, cancel);
+  card.appendChild(actions);
+  hideEmptyState();
+  transcript.appendChild(card);
+  maybeAutoScrollTranscript();
 }
 
 function maybeAutoScrollTranscript(): void {
@@ -1445,7 +1531,23 @@ function renderQueueTray(): void {
       }
       renderQueueTray();
     });
-    actions.append(editBtn, sendNowBtn, removeBtn);
+    const upBtn = el('button', 'icon-btn-muted', '↑') as HTMLButtonElement;
+    upBtn.type = 'button';
+    upBtn.title = 'Move up';
+    upBtn.disabled = index === 0;
+    upBtn.addEventListener('click', () => {
+      state.pendingQueue = moveQueueItem(queueControllerState(), item.id, 'up').items;
+      renderQueueTray();
+    });
+    const downBtn = el('button', 'icon-btn-muted', '↓') as HTMLButtonElement;
+    downBtn.type = 'button';
+    downBtn.title = 'Move down';
+    downBtn.disabled = index === state.pendingQueue.length - 1;
+    downBtn.addEventListener('click', () => {
+      state.pendingQueue = moveQueueItem(queueControllerState(), item.id, 'down').items;
+      renderQueueTray();
+    });
+    actions.append(editBtn, upBtn, downBtn, sendNowBtn, removeBtn);
     row.appendChild(actions);
     queueList.appendChild(row);
   });
@@ -1545,6 +1647,10 @@ function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
   }
   renderChrome();
   renderTabs();
+  planModeEnabled = Boolean(thread.planMode);
+  planToggle.classList.toggle('active', planModeEnabled);
+  planToggle.setAttribute('aria-pressed', planModeEnabled ? 'true' : 'false');
+  if (!planModeEnabled) approvePlanBtn.remove();
   renderPanels();
   renderTerminalBanner();
   pinAndScrollToBottom();
@@ -1581,7 +1687,20 @@ function appendUserMessage(
     autosize();
     textarea.focus();
   });
-  actionsRow.append(copy, revert);
+  const editFork = iconBtn('Edit & Fork', ICONS.pencil);
+  editFork.classList.add('msg-edit-fork');
+  editFork.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const userBubbles = [...transcript.querySelectorAll('.msg.user')];
+    const userIndex = userBubbles.indexOf(node);
+    post({
+      type: 'bubble:editFork',
+      text,
+      threadId: state.activeThreadId,
+      userIndex: userIndex >= 0 ? userIndex : undefined,
+    });
+  });
+  actionsRow.append(copy, revert, editFork);
   node.append(body, actionsRow);
   const visible = visibleAttachmentChips(attachments);
   if (visible.length) {
@@ -3241,6 +3360,12 @@ function renderTabs(): void {
       tab.appendChild(bg);
     }
 
+    if (thread?.worktreeSlug) {
+      const badge = el('span', 'tab-worktree-badge', `⎇ ${thread.worktreeSlug}`);
+      badge.title = `Worktree: ${thread.worktreeSlug}`;
+      tab.appendChild(badge);
+    }
+
     const isRo = Boolean(thread?.isReadOnly || attention?.readOnly);
     if (isRo) {
       const ro = el('span', 'tab-ro-badge', 'RO');
@@ -3294,9 +3419,31 @@ function renderTabs(): void {
   });
   addTab.addEventListener('contextmenu', (e) => {
     e.preventDefault();
-    post({ type: 'thread:newReadOnly' });
+    const menu = el('div', 'tab-add-menu');
+    menu.style.position = 'fixed';
+    menu.style.left = `${e.clientX}px`;
+    menu.style.top = `${e.clientY}px`;
+    const ro = el('button', 'tab-add-menu-item', 'New Read-Only Tab') as HTMLButtonElement;
+    ro.type = 'button';
+    ro.addEventListener('click', () => {
+      menu.remove();
+      post({ type: 'thread:newReadOnly' });
+    });
+    const wt = el('button', 'tab-add-menu-item', 'New Worktree Tab') as HTMLButtonElement;
+    wt.type = 'button';
+    wt.addEventListener('click', () => {
+      menu.remove();
+      post({ type: 'worktree:new' });
+    });
+    menu.append(ro, wt);
+    document.body.appendChild(menu);
+    const close = () => {
+      menu.remove();
+      document.removeEventListener('mousedown', close);
+    };
+    setTimeout(() => document.addEventListener('mousedown', close), 0);
   });
-  addTab.title = 'New chat (right-click: read-only)';
+  addTab.title = 'New chat (right-click: read-only or worktree)';
 
   tabBar.append(tabsRow, addTab);
   renderBusyElsewhereBanner();
@@ -4427,6 +4574,12 @@ function selectSlashCommand(cmd: import('../src/types').SlashCommandView): void 
     textarea.focus();
     return;
   }
+  if (cmd.action === 'worktree') {
+    textarea.value = '/worktree ';
+    autosize();
+    textarea.focus();
+    return;
+  }
   if (cmd.action) {
     textarea.value = '';
     autosize();
@@ -4615,6 +4768,28 @@ function renderSuggest(
       closeSuggest();
       resetComposerTriggerDismissal();
       post({ type: 'attach:quick', op: localOpt.op, tabId: state.activeThreadId });
+    });
+    local.appendChild(item);
+  }
+  for (const provider of [
+    { label: '@problems', detail: 'Workspace errors and warnings', provider: 'problems' as const },
+    { label: '@git', detail: 'Git status and diff summary', provider: 'git' as const },
+    { label: '@git:log', detail: 'Recent commits', provider: 'git:log' as const },
+    { label: '@terminal', detail: 'Recent task terminal output', provider: 'terminal' as const },
+    { label: '@url', detail: 'URL for the agent to fetch', provider: 'url' as const },
+  ]) {
+    const item = el('button', 'suggest-item') as HTMLButtonElement;
+    item.type = 'button';
+    item.title = provider.detail;
+    const meta = el('div', 'suggest-meta');
+    meta.appendChild(el('span', 'suggest-text', provider.label));
+    meta.appendChild(el('span', 'suggest-detail', provider.detail));
+    item.appendChild(meta);
+    item.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      closeSuggest();
+      resetComposerTriggerDismissal();
+      post({ type: 'context:insert', provider: provider.provider });
     });
     local.appendChild(item);
   }
@@ -5129,9 +5304,30 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     }
     case 'composer:prefill':
-      textarea.value = msg.text;
+      textarea.value = msg.append && textarea.value.trim()
+        ? `${textarea.value.trimEnd()}\n\n${msg.text}`
+        : msg.text;
       autosize();
       textarea.focus();
+      break;
+    case 'plan:state':
+      if (!msg.tabId || msg.tabId === state.activeThreadId) {
+        planToggle.classList.toggle('active', msg.enabled);
+        planToggle.setAttribute('aria-pressed', msg.enabled ? 'true' : 'false');
+        planModeEnabled = msg.enabled;
+        approvePlanBtn.remove();
+        if (msg.enabled && msg.showApprove) {
+          approvePlanBtn.hidden = false;
+          transcript.appendChild(approvePlanBtn);
+          maybeAutoScrollTranscript();
+        }
+      }
+      break;
+    case 'elicitation:request':
+      renderElicitationCard(msg);
+      break;
+    case 'elicitation:clear':
+      document.querySelector(`[data-elicitation-id="${msg.requestId}"]`)?.remove();
       break;
     case 'session:statsCard': {
       const card = el('div', 'msg system-card');

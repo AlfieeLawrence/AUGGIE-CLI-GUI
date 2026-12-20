@@ -93,6 +93,41 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   context.subscriptions.push(
+    vscode.commands.registerCommand('auggieChat.newWorktreeTab', async () => {
+      await vscode.commands.executeCommand('auggieChat.sidebarView.focus');
+      await provider?.newWorktreeTab();
+    }),
+    vscode.commands.registerCommand('auggieChat.browseCliSessions', async () => {
+      await provider?.browseCliSessions();
+    }),
+    vscode.commands.registerCommand('auggieChat.explainTerminalError', async () => {
+      await provider?.prefillLastTerminalError();
+    }),
+    vscode.commands.registerCommand(
+      'auggieChat.fixDiagnostic',
+      async (uri?: vscode.Uri, diagnostic?: vscode.Diagnostic) => {
+        await provider?.prefillDiagnosticFix(uri, diagnostic ? [diagnostic] : undefined);
+      },
+    ),
+    vscode.languages.registerCodeActionsProvider(
+      { scheme: 'file' },
+      {
+        provideCodeActions(document, _range, context) {
+          if (!context.diagnostics.length) return [];
+          return context.diagnostics.slice(0, 3).map((diagnostic) => {
+            const action = new vscode.CodeAction('Fix Diagnostic with Auggie', vscode.CodeActionKind.QuickFix);
+            action.diagnostics = [diagnostic];
+            action.command = {
+              command: 'auggieChat.fixDiagnostic',
+              title: 'Fix Diagnostic with Auggie',
+              arguments: [document.uri, diagnostic],
+            };
+            return action;
+          });
+        },
+      },
+      { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] },
+    ),
     vscode.commands.registerCommand('auggie.sendSelectionToChat', async () => {
       if (!provider) {
         void vscode.window.showErrorMessage('Auggie is not active yet.');

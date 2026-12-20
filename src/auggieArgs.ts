@@ -29,6 +29,8 @@ export interface AuggieArgsInput {
   /** Pin or resume a session file path (`--session`). UUID resumes prefer ACP bootstrap. */
   sessionPath?: string;
   forkFrom?: string;
+  /** Git worktree slug. Empty string requests `--worktree` with an auto-generated slug. */
+  worktree?: string;
   thinking?: string;
   /** Extra `--permission tool:policy` pairs already expanded as argv fragments. */
   permissionArgs?: string[];
@@ -105,6 +107,12 @@ export function buildAuggieAcpArgs(input: AuggieArgsInput = {}): string[] {
     }
   } else if (sessionPath) {
     args.push('--session', sessionPath);
+  }
+
+  if (input.worktree !== undefined) {
+    const slug = input.worktree.trim();
+    if (slug) args.push('--worktree', slug);
+    else args.push('--worktree');
   }
 
   const thinking = (input.thinking || '').trim();

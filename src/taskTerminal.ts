@@ -663,6 +663,20 @@ export class TaskTerminalService {
     return terminal;
   }
 
+  recentOutput(limit = 6000): string {
+    const text = [...this.records.values()].map((rec) => rec.chunks.join('')).filter(Boolean).join('\n');
+    return text.length > limit ? text.slice(text.length - limit) : text;
+  }
+
+  lastFailedOutput(): string | undefined {
+    const failed = [...this.records.values()].reverse().find((rec) => typeof rec.exitCode === 'number' && rec.exitCode !== 0);
+    if (!failed) return undefined;
+    const command = String((failed as { command?: string }).command || '').trim();
+    const output = failed.chunks.join('').trim();
+    const tail = output.length > 4000 ? output.slice(output.length - 4000) : output;
+    return [command ? `Command: ${command}` : '', tail].filter(Boolean).join('\n');
+  }
+
   isStalled(terminalId: string): boolean {
     return Boolean(this.records.get(terminalId)?.stall?.stalledOnInput);
   }

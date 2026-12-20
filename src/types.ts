@@ -105,7 +105,9 @@ export type LocalSlashAction =
   | 'stats'
   | 'diagnostics'
   | 'open-config'
-  | 'refresh-models';
+  | 'refresh-models'
+  | 'worktree'
+  | 'ro';
 
 export type McpOp = 'refresh' | 'openConfig' | 'reloadSession';
 
@@ -223,6 +225,8 @@ export interface ThreadSummary {
   lastContextPct?: number;
   /** Read-only task tab (auggie --tools read,grep,find,ls). */
   isReadOnly?: boolean;
+  worktreeSlug?: string;
+  planMode?: boolean;
 }
 
 /** Per-tab attention flags for inactive tab pills. */
@@ -543,6 +547,18 @@ export type WebviewToHostMessage =
       /** Open the raw background-agent .output file in an editor tab. */
       type: 'subagent:openFile';
       filePath: string;
+    }
+  | { type: 'worktree:new' }
+  | { type: 'history:browse' }
+  | { type: 'bubble:editFork'; text: string; threadId?: string; userIndex?: number }
+  | { type: 'plan:toggle'; enabled: boolean; tabId?: string }
+  | { type: 'plan:approve'; tabId?: string }
+  | { type: 'context:insert'; provider: 'problems' | 'git' | 'git:log' | 'terminal' | 'url' }
+  | {
+      type: 'elicitation:respond';
+      requestId: string;
+      action: 'accept' | 'decline' | 'cancel';
+      content?: Record<string, unknown>;
     };
 
 // ─── Host → Webview ──────────────────────────────────────────────────────────
@@ -787,11 +803,34 @@ export type HostToWebviewMessage =
   | {
       type: 'composer:prefill';
       text: string;
+      append?: boolean;
     }
   | {
       type: 'session:statsCard';
       text: string;
     }
+  | {
+      type: 'plan:state';
+      tabId: string;
+      enabled: boolean;
+      showApprove: boolean;
+    }
+  | {
+      type: 'elicitation:request';
+      requestId: string;
+      tabId?: string;
+      message: string;
+      fields: Array<{
+        key: string;
+        type: 'enum' | 'boolean' | 'number' | 'string';
+        title: string;
+        description?: string;
+        options?: string[];
+        required: boolean;
+        default?: unknown;
+      }>;
+    }
+  | { type: 'elicitation:clear'; requestId: string }
   | {
       type: 'mcp:restartBanner';
       tabId: string;
