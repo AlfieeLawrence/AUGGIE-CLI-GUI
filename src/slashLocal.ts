@@ -20,6 +20,8 @@ export const LOCAL_SLASH_ACTIONS = new Set([
   'open-config',
   'refresh-models',
   'update-models',
+  'worktree',
+  'ro',
 ]);
 
 /** Map a typed slash name onto a GUI action. `/restart-auggie` aliases `/restart-mcp`. */
@@ -41,7 +43,9 @@ export function routeLocalSlash(name: string | undefined): LocalSlashAction | un
     n === 'stats' ||
     n === 'diagnostics' ||
     n === 'open-config' ||
-    n === 'refresh-models'
+    n === 'refresh-models' ||
+    n === 'worktree' ||
+    n === 'ro'
   ) {
     return n;
   }

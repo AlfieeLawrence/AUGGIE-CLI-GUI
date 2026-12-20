@@ -25,6 +25,7 @@ import {
   type SessionBootstrap,
 } from './sdkPermissionBridge';
 import { parseSubagentResultCall } from './backgroundAgent';
+import { isPlanMutationBlocked } from './planBuild';
 import { isSessionFilePath, isSessionUuid, sessionFileHasContent } from './sessionFiles';
 import { formatToolArgsPreview, isExecuteToolMeta, redactSecrets } from './mcpGuardrails';
 import {
@@ -86,6 +87,10 @@ export interface AcpTransportOptions {
   sessionId?: string;
   /** Fork from session id/path (`--fork`). */
   forkFrom?: string;
+  /** Git worktree slug for `--worktree`. Empty string uses an auto-generated slug. */
+  worktree?: string;
+  /** Plan mode rejects writes and mutating commands. */
+  planMode?: () => boolean;
   /** CLI-native --permission preset. */
   permissionPreset?: PermissionPreset;
   /** `"off" | "auto"` → `--discover-workspaces` when auto. */
@@ -320,6 +325,10 @@ export class AcpTransport {
 
   setHandlers(handlers: AcpTransportHandlers): void {
     this.handlers = handlers;
+  }
+
+  setWorkspaceRoot(root: string): void {
+    if (this.options && root) this.options = { ...this.options, workspaceRoot: root };
   }
 
   setTerminalService(service: TaskTerminalService): void {
@@ -814,6 +823,7 @@ export class AcpTransport {
       tools: options.tools,
       permissionArgs,
       forkFrom: forkFrom || undefined,
+      worktree: options.worktree,
       sessionPath: sessionPathForCli,
       thinking: options.thinking?.trim() || undefined,
     });
@@ -1352,6 +1362,17 @@ export class AcpTransport {
       display,
       stepKind,
     } = built;
+
+    if (
+      isPlanMutationBlocked({
+        planMode: Boolean(this.options?.planMode?.()),
+        toolKind: String(kind || toolName || ''),
+        command: command || undefined,
+      })
+    ) {
+      if (deny) return { outcome: { outcome: 'selected', optionId: deny.optionId } };
+      return { outcome: { outcome: 'cancelled' } };
+    }
 
     // Per-transport permission: this tab's preset owns concurrent multi-session
     // policy. Global getter is only a fallback for legacy single-transport use.

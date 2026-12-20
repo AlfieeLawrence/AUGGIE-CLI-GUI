@@ -33,6 +33,26 @@ export type SlashCommand = {
 
 export const BUILTIN_SLASH_ACTIONS: SlashCommand[] = [
   {
+    id: 'action:worktree',
+    name: 'worktree',
+    description: 'Open a new tab in a git worktree',
+    group: 'actions',
+    action: 'worktree',
+    source: 'builtin',
+    creditTag: 'local',
+    takesArgs: true,
+    argumentHint: '[slug]',
+  },
+  {
+    id: 'action:ro',
+    name: 'ro',
+    description: 'Open a Read-Only tab',
+    group: 'actions',
+    action: 'ro',
+    source: 'builtin',
+    creditTag: 'local',
+  },
+  {
     id: 'action:new',
     name: 'new',
     description: 'Open a fresh session tab',
@@ -375,6 +395,8 @@ export function scanSkills(
   const roots = [
     workspaceRoot ? path.join(workspaceRoot, '.augment', 'skills') : '',
     path.join(homeDir, '.augment', 'skills'),
+    workspaceRoot ? path.join(workspaceRoot, '.agents', 'skills') : '',
+    path.join(homeDir, '.agents', 'skills'),
   ].filter(Boolean);
   const out: SlashCommand[] = [];
   for (const root of roots) {

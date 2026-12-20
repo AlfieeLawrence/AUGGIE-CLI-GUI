@@ -64,6 +64,32 @@ export function shiftQueueItem<T>(state: QueueState<T>): {
   };
 }
 
+export function editQueueItem<T extends { id: string; text: string }>(
+  state: QueueState<T>,
+  id: string,
+  text: string,
+): QueueState<T> {
+  return {
+    ...state,
+    items: state.items.map((item) => (item.id === id ? { ...item, text } : item)),
+  };
+}
+
+export function moveQueueItem<T extends { id: string }>(
+  state: QueueState<T>,
+  id: string,
+  direction: 'up' | 'down',
+): QueueState<T> {
+  const index = state.items.findIndex((item) => item.id === id);
+  if (index < 0) return state;
+  const target = direction === 'up' ? index - 1 : index + 1;
+  if (target < 0 || target >= state.items.length) return state;
+  const items = [...state.items];
+  const [item] = items.splice(index, 1);
+  items.splice(target, 0, item!);
+  return { ...state, items };
+}
+
 /** Queue tray is visible only when there is at least one queued item. */
 export function shouldShowQueueTray(state: QueueState<unknown>): boolean {
   return state.items.length > 0;
