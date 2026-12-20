@@ -26,6 +26,8 @@ import {
 } from './sdkPermissionBridge';
 import { parseSubagentResultCall } from './backgroundAgent';
 import { isPlanMutationBlocked } from './planBuild';
+import { buildInlineDiff, findToolImages } from './inlinePreview';
+import { parsePlanUpdate } from './planEntries';
 import { isSessionFilePath, isSessionUuid, sessionFileHasContent } from './sessionFiles';
 import { formatToolArgsPreview, isExecuteToolMeta, redactSecrets } from './mcpGuardrails';
 import {
@@ -129,6 +131,9 @@ export interface AcpStepEvent {
   output?: string;
   /** Present for ACP subagent (`agent` / Task) tool calls. */
   subagent?: import('./stepSummary').StepSubagentMeta;
+  diffPreview?: import('./inlinePreview').InlineDiffPreview;
+  /** Image sources from tool results; the host turns them into local files. */
+  images?: import('./inlinePreview').ToolImageSource[];
 }
 
 export type AcpSubagentEvent = import('./subagentTracker').SubagentRun;
@@ -183,6 +188,8 @@ export interface AcpTransportHandlers {
     oldText?: string | null;
     newText?: string | null;
   }) => void;
+  /** Native ACP plan / todo checklist update. */
+  onPlan?: (entries: import('./planEntries').PlanEntry[]) => void;
   /** ACP `available_commands_update` — feed the slash menu COMMANDS group. */
   onAvailableCommands?: (
     commands: Array<{ name?: string; description?: string; input?: { hint?: string } | null }>,
@@ -1838,7 +1845,13 @@ export class AcpTransport {
             });
           }
         }
-        for (const diff of collectDiffBlocks(contentBlocks)) {
+        const diffBlocks = collectDiffBlocks(contentBlocks);
+        const diffPreview =
+          terminal && diffBlocks[0]
+            ? buildInlineDiff(diffBlocks[0].path, diffBlocks[0].oldText, diffBlocks[0].newText)
+            : undefined;
+        const images = terminal ? findToolImages(contentBlocks ?? update.rawOutput, output) : [];
+        for (const diff of diffBlocks) {
           this.handlers?.onFileMutationHint?.({
             path: diff.path,
             phase: 'diff',
@@ -2038,7 +2051,16 @@ export class AcpTransport {
             extractLinkedTerminalId(cached) ||
             (command ? callId : undefined),
           output: output || undefined,
+          ...(diffPreview?.lines.length && stepKind === 'edit' ? { diffPreview } : {}),
+          ...(images.length ? { images } : {}),
         });
+        break;
+      }
+      case 'plan':
+      case 'plan_update':
+      case 'todo_update': {
+        const entries = parsePlanUpdate(update);
+        if (entries) this.handlers?.onPlan?.(entries);
         break;
       }
       case 'usage_update':

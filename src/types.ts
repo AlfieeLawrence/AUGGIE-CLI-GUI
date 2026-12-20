@@ -545,6 +545,26 @@ export type WebviewToHostMessage =
   | { type: 'bubble:editFork'; text: string; threadId?: string; userIndex?: number }
   | { type: 'plan:toggle'; enabled: boolean; tabId?: string }
   | { type: 'plan:approve'; tabId?: string }
+  | { type: 'view:ready' }
+  | { type: 'agentsPanel:open' }
+  | { type: 'agents:new'; kind: 'agent' | 'worktree' | 'readonly' }
+  | { type: 'agents:quickSwitch' }
+  | { type: 'agents:openSubagent'; tabId: string; agentId: string }
+  | {
+      type: 'agents:action';
+      tabId: string;
+      action: 'pin' | 'unpin' | 'rename' | 'fork' | 'export' | 'close' | 'closeConfirm';
+    }
+  | { type: 'agents:recent' }
+  | { type: 'agents:resume'; sessionId: string; title: string }
+  | {
+      type: 'worktree:action';
+      tabId: string;
+      action: 'copyBranch' | 'openFolder' | 'merge' | 'remove';
+    }
+  | { type: 'preview:openDiff'; path: string; tabId?: string; beside?: boolean }
+  | { type: 'preview:openImage'; filePath: string }
+  | { type: 'review:openDiffBeside'; path: string }
   | { type: 'context:insert'; provider: 'problems' | 'git' | 'git:log' | 'terminal' | 'url' }
   | {
       type: 'elicitation:respond';
@@ -891,6 +911,64 @@ export type HostToWebviewMessage =
       backgroundAgents: LiveTaskStateView['backgroundAgents'];
       visible: boolean;
       keepExpanded: boolean;
+    }
+  | {
+      type: 'plan:entries';
+      tabId: string;
+      entries: import('./planEntries').PlanEntry[];
+    }
+  | {
+      type: 'agents:state';
+      activeTabId?: string;
+      agents: AgentRailItem[];
+    }
+  | {
+      type: 'view:layout';
+      mode: 'sidebar' | 'panel';
+    }
+  | {
+      type: 'agents:recent';
+      sessions: Array<{ id: string; title: string; updatedAt: string }>;
+      error?: string;
+    }
+  | {
+      /** Open a specific sub-agent's output view on its parent tab. */
+      type: 'subagent:open';
+      tabId: string;
+      agentId: string;
+      title: string;
+      outputFile?: string;
+      startedAt?: number;
+      status: 'running' | 'completed' | 'failed';
+    }
+  | {
+      /** Webview URI for a local image shown inside a tool row. */
+      type: 'preview:image';
+      tabId: string;
+      callId: string;
+      images: Array<{ filePath: string; uri: string }>;
     };
+
+export interface AgentRailItem {
+  id: string;
+  title: string;
+  status: 'Streaming' | 'Needs Approval' | 'Sub-Agent Running' | 'Hibernated' | 'Idle';
+  badge: string;
+  worktree?: string;
+  active: boolean;
+  pinned?: boolean;
+  elicitation?: boolean;
+  model?: string;
+  cost?: string;
+  changedFiles?: number;
+  additions?: number;
+  deletions?: number;
+  lastActivityAt?: number;
+  startedAt?: number;
+  snippet?: string;
+  sessionId?: string;
+  worktreeVerified?: boolean;
+  subagents: Array<{ id: string; title: string; status: string }>;
+}
 
 export type ExtensionMessage = WebviewToHostMessage | HostToWebviewMessage;

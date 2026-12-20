@@ -35,6 +35,8 @@ export interface StepRowView {
   elapsedMs?: number;
   runStatus?: 'running' | 'completed' | 'failed';
   startedAt?: number;
+  diffPreview?: import('./inlinePreview').InlineDiffPreview;
+  imagePaths?: string[];
 }
 
 function basename(p: string): string {
@@ -148,6 +150,12 @@ export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[]
         statsDel: groupKind === 'edit' && sawDiff ? del : undefined,
         callIds: group.map((s) => s.callId),
         status: errored ? 'error' : running ? 'running' : 'done',
+        ...(groupKind === 'edit' && group.find((s) => s.diffPreview)?.diffPreview
+          ? { diffPreview: group.find((s) => s.diffPreview)!.diffPreview }
+          : {}),
+        ...(group.some((s) => s.imagePaths?.length)
+          ? { imagePaths: [...new Set(group.flatMap((s) => s.imagePaths ?? []))] }
+          : {}),
       });
       continue;
     }
@@ -191,6 +199,7 @@ export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[]
         callIds: [step.callId],
         terminalId: step.terminalId,
         status: step.status,
+        ...(step.imagePaths?.length ? { imagePaths: step.imagePaths } : {}),
       });
       i += 1;
       continue;
@@ -213,6 +222,7 @@ export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[]
         pill: step.argsPreview ? shortCommand(step.argsPreview) : undefined,
         callIds: [step.callId],
         status: step.status,
+        ...(step.imagePaths?.length ? { imagePaths: step.imagePaths } : {}),
       });
     }
     i += 1;

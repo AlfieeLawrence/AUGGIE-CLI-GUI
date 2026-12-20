@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Fast, credit-efficient Cursor/Copilot-style GUI wrapper for the Auggie CLI 1.x. The extension owns UI + warm ACP transport; Auggie owns sessions, history, indexing, rules, and MCP.",
-  "version": "2.8.2",
+  "version": "3.0.0",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -148,6 +148,15 @@
       {
         "command": "auggieChat.explainTerminalError",
         "title": "Auggie: Explain / Fix Last Terminal Error"
+      },
+      {
+        "command": "auggieChat.openAgentsPanel",
+        "title": "Auggie: Open Full-Screen Agents Panel",
+        "icon": "$(screen-full)"
+      },
+      {
+        "command": "auggieChat.quickSwitchAgent",
+        "title": "Auggie: Quick Switch Agent"
       }
     ],
     "keybindings": [
@@ -155,6 +164,16 @@
         "command": "auggieChat.open",
         "key": "ctrl+shift+a",
         "mac": "cmd+shift+a"
+      },
+      {
+        "command": "auggieChat.quickSwitchAgent",
+        "key": "ctrl+alt+a",
+        "mac": "cmd+alt+a"
+      },
+      {
+        "command": "auggieChat.openAgentsPanel",
+        "key": "ctrl+alt+shift+a",
+        "mac": "cmd+alt+shift+a"
       },
       {
         "command": "auggie.sendSelectionToChat",
@@ -330,6 +349,17 @@
           "enum": ["assisted", "interactive_plus", "strict", "autopilot"],
           "description": "Alias for auggieChat.permissionPreset — seeds new tabs only; never overwrites an open tab's composer mode.",
           "deprecationMessage": "Use auggieChat.permissionPreset instead."
+        },
+        "auggie.notifyOnBackgroundEvents": {
+          "type": "string",
+          "default": "approvals",
+          "enum": ["off", "approvals", "all"],
+          "enumDescriptions": [
+            "Do not show background notifications",
+            "Notify when a background tab or sub-agent needs permission",
+            "Notify for permission requests and long background turns that finish"
+          ],
+          "description": "Background notifications for Auggie tabs. Each notification includes a Focus Tab button."
         },
         "auggieChat.notifyOnBackgroundEvent": {
           "type": "boolean",

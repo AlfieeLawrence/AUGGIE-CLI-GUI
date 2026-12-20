@@ -79,6 +79,108 @@ export function matchWorktree(input: {
   return undefined;
 }
 
+export interface GitResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+export type GitRunner = (args: string[], cwd: string) => Promise<GitResult>;
+
+export function isDirtyStatus(porcelain: string): boolean {
+  return porcelain.split(/\r?\n/).some((line) => line.trim().length > 0);
+}
+
+export function mergeWorktreeGuard(input: {
+  primaryStatus: string;
+  branch: string;
+  worktreePath: string;
+  primaryRoot: string;
+  verified: boolean;
+}): { ok: true } | { ok: false; reason: string } {
+  if (!input.verified || !input.worktreePath || sameFilesystemPath(input.worktreePath, input.primaryRoot)) {
+    return { ok: false, reason: 'This tab is not a verified worktree, so there is nothing to merge.' };
+  }
+  if (!input.branch.trim()) {
+    return { ok: false, reason: 'The worktree has no branch checked out, so it cannot be merged.' };
+  }
+  if (isDirtyStatus(input.primaryStatus)) {
+    return {
+      ok: false,
+      reason: 'The primary checkout has uncommitted changes. Commit or stash them before merging the worktree.',
+    };
+  }
+  return { ok: true };
+}
+
+export function removeWorktreeGuard(input: {
+  worktreeStatus: string;
+  worktreePath: string;
+  primaryRoot: string;
+  verified: boolean;
+  confirmedDirty: boolean;
+}): { ok: true; force: boolean } | { ok: false; needsConfirmation: boolean; reason: string } {
+  if (!input.verified || !input.worktreePath || sameFilesystemPath(input.worktreePath, input.primaryRoot)) {
+    return { ok: false, needsConfirmation: false, reason: 'This tab is not a verified worktree, so it cannot be removed.' };
+  }
+  if (isDirtyStatus(input.worktreeStatus) && !input.confirmedDirty) {
+    return {
+      ok: false,
+      needsConfirmation: true,
+      reason: 'The worktree has uncommitted changes. Removing it discards those changes.',
+    };
+  }
+  return { ok: true, force: isDirtyStatus(input.worktreeStatus) };
+}
+
+export type WorktreeRemovalOutcome =
+  | { removed: true }
+  | { removed: false; recovery: 'hibernated' | 'respawned' | 'hibernated-after-respawn-failure'; error: string; respawnError?: string };
+
+/**
+ * Stop the tab's process, then remove its worktree. Windows holds a directory lock while
+ * the child process runs there, so the process has to stop first.
+ * If removal fails, keep the tab usable: hibernate a background tab, or respawn the active tab.
+ */
+export async function removeWorktreeAndRecover(input: {
+  stopProcess: () => Promise<void>;
+  remove: () => Promise<GitResult>;
+  isActive: boolean;
+  hibernate: () => void | Promise<void>;
+  respawn: () => Promise<void>;
+}): Promise<WorktreeRemovalOutcome> {
+  await input.stopProcess();
+  let result: GitResult;
+  try {
+    result = await input.remove();
+  } catch (err) {
+    result = { code: 1, stdout: '', stderr: err instanceof Error ? err.message : String(err) };
+  }
+  if (result.code === 0) return { removed: true };
+
+  const error = (result.stderr || result.stdout).trim() || `git worktree remove exited with code ${result.code}`;
+  if (input.isActive) {
+    try {
+      await input.respawn();
+      return { removed: false, recovery: 'respawned', error };
+    } catch (err) {
+      await input.hibernate();
+      return {
+        removed: false,
+        recovery: 'hibernated-after-respawn-failure',
+        error,
+        respawnError: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+  await input.hibernate();
+  return { removed: false, recovery: 'hibernated', error };
+}
+
+export function mergeHasConflicts(result: GitResult): boolean {
+  return result.code !== 0 && /conflict/i.test(`${result.stdout}\n${result.stderr}`);
+}
+
 export function worktreePermissionMode(
   requested: string,
   unresolved: boolean,
