@@ -87,6 +87,13 @@ import {
   formatTurnRunningStatusLine,
 } from '../src/liveStatusFormat';
 import {
+  ATTACH_MENU_ITEMS,
+  plusClickOpensAttachMenu,
+  shouldAcceptTabScopedAttachment,
+} from '../src/attachMenu';
+import { hydrateLiveTasksForTab } from '../src/liveTasks';
+import type { LiveTaskView } from '../src/types';
+import {
   beginProgrammaticScroll,
   createScrollPinState,
   distanceFromBottom,
@@ -208,15 +215,36 @@ const ICONS = {
   trash: '<svg viewBox="0 0 16 16"><path d="M3.5 5h9M6 5V3.5h4V5M5 5.5l.5 7h5l.5-7"/></svg>',
   gear: '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.99997 6C6.89497 6 5.99997 6.895 5.99997 8C5.99997 9.105 6.89497 10 7.99997 10C9.10497 10 9.99997 9.105 9.99997 8C9.99997 6.895 9.10497 6 7.99997 6ZM7.99997 9C7.44797 9 6.99997 8.552 6.99997 8C6.99997 7.448 7.44797 7 7.99997 7C8.55197 7 8.99997 7.448 8.99997 8C8.99997 8.552 8.55197 9 7.99997 9ZM14.565 9.715L13.279 8.628C13.245 8.599 13.213 8.567 13.184 8.533C12.888 8.186 12.931 7.667 13.279 7.372L14.565 6.285C14.693 6.177 14.742 6.003 14.691 5.844C14.386 4.903 13.882 4.04 13.219 3.308C13.139 3.22 13.027 3.172 12.912 3.172C12.865 3.172 12.818 3.18 12.773 3.196L11.186 3.761C11.144 3.776 11.1 3.788 11.056 3.796C11.006 3.805 10.956 3.81 10.907 3.81C10.515 3.81 10.167 3.532 10.094 3.134L9.79097 1.482C9.76097 1.318 9.63397 1.188 9.46997 1.153C8.98997 1.051 8.49897 1 8.00097 1C7.50297 1 7.01097 1.052 6.53097 1.153C6.36697 1.188 6.23997 1.318 6.20997 1.482L5.90797 3.134C5.89997 3.178 5.88797 3.221 5.87297 3.263C5.75197 3.6 5.43397 3.81 5.09397 3.81C5.00197 3.81 4.90797 3.794 4.81597 3.762L3.22897 3.197C3.18397 3.181 3.13597 3.173 3.08997 3.173C2.97497 3.173 2.86297 3.221 2.78297 3.309C2.11897 4.041 1.61597 4.904 1.30997 5.845C1.25797 6.004 1.30797 6.178 1.43597 6.286L2.72197 7.373C2.75597 7.402 2.78797 7.434 2.81697 7.468C3.11297 7.815 3.06997 8.334 2.72197 8.629L1.43597 9.716C1.30797 9.824 1.25897 9.998 1.30997 10.157C1.61497 11.098 2.11897 11.961 2.78297 12.693C2.86297 12.781 2.97497 12.829 3.08997 12.829C3.13697 12.829 3.18397 12.821 3.22897 12.805L4.81597 12.24C4.85797 12.225 4.90197 12.213 4.94597 12.205C4.99597 12.196 5.04597 12.192 5.09497 12.192C5.48697 12.192 5.83497 12.47 5.90797 12.868L6.20997 14.52C6.23997 14.684 6.36697 14.814 6.53097 14.849C7.01097 14.951 7.50297 15.002 8.00097 15.002C8.49897 15.002 8.99097 14.95 9.46997 14.849C9.63397 14.814 9.76097 14.684 9.79097 14.52L10.094 12.868C10.102 12.824 10.114 12.781 10.129 12.739C10.25 12.402 10.568 12.192 10.908 12.192C11 12.192 11.094 12.208 11.186 12.24L12.772 12.805C12.818 12.821 12.865 12.829 12.911 12.829C13.026 12.829 13.138 12.781 13.218 12.693C13.882 11.961 14.385 11.098 14.69 10.157C14.742 9.998 14.692 9.824 14.564 9.716L14.565 9.715ZM12.728 11.726L11.521 11.296C11.323 11.226 11.117 11.19 10.908 11.19C10.139 11.19 9.44697 11.676 9.18797 12.399C9.15397 12.492 9.12897 12.588 9.11097 12.686L8.88097 13.937C8.59097 13.979 8.29597 14 8.00097 14C7.70597 14 7.41097 13.979 7.11997 13.936L6.89097 12.685C6.73197 11.818 5.97697 11.189 5.09497 11.189C4.98697 11.189 4.87697 11.199 4.76597 11.219C4.66897 11.237 4.57397 11.262 4.47997 11.295L3.27297 11.725C2.90497 11.264 2.61097 10.759 2.39397 10.214L3.36797 9.391C3.74097 9.076 3.96797 8.634 4.00797 8.148C4.04797 7.662 3.89497 7.19 3.57797 6.818C3.51397 6.743 3.44297 6.672 3.36797 6.608L2.39397 5.785C2.61097 5.24 2.90497 4.734 3.27297 4.274L4.47997 4.704C4.67797 4.774 4.88397 4.81 5.09397 4.81C5.86297 4.81 6.55497 4.324 6.81397 3.601C6.84797 3.507 6.87297 3.411 6.89097 3.314L7.11997 2.063C7.41097 2.021 7.70597 1.999 8.00097 1.999C8.29597 1.999 8.59097 2.02 8.88097 2.062L9.10997 3.313C9.26897 4.18 10.024 4.809 10.906 4.809C11.014 4.809 11.124 4.799 11.234 4.779C11.331 4.761 11.427 4.736 11.521 4.703L12.728 4.273C13.096 4.733 13.39 5.239 13.607 5.784L12.634 6.607C12.261 6.922 12.033 7.364 11.994 7.85C11.954 8.336 12.107 8.809 12.424 9.18C12.489 9.256 12.559 9.326 12.635 9.39L13.609 10.213C13.392 10.758 13.098 11.264 12.73 11.724L12.728 11.726Z"/></svg>',
   fork: '<svg viewBox="0 0 16 16"><path d="M5 3v6.5A2.5 2.5 0 0 0 7.5 12H11"/><circle cx="5" cy="3" r="1.4"/><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/></svg>',
-  sparkle:
-    '<svg viewBox="0 0 16 16"><path d="M8 2.5v2.2M8 11.3V13.5M2.5 8h2.2M11.3 8H13.5M4.2 4.2l1.5 1.5M10.3 10.3l1.5 1.5M11.8 4.2l-1.5 1.5M5.7 10.3l-1.5 1.5"/><circle cx="8" cy="8" r="1.6"/></svg>',
+  thought:
+    '<svg viewBox="0 0 16 16"><circle cx="4" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="12" cy="8" r="1"/></svg>',
   tools:
     '<svg viewBox="0 0 16 16"><path d="M10.8 3.2a2.4 2.4 0 0 1 2 2L9.5 8.5 7.5 6.5l3.3-3.3zM6.2 7.8 3.5 12.2l1.2.2.2 1.2 4.4-2.7"/><path d="M3.2 12.8l.8-.8"/></svg>',
   book:
     '<svg viewBox="0 0 16 16"><path d="M3.5 3.5h4.2c.9 0 1.8.4 2.3 1.1.5-.7 1.4-1.1 2.3-1.1h.2v9h-.2c-.9 0-1.8.2-2.3.8-.5-.6-1.4-.8-2.3-.8H3.5z"/><path d="M8 4.2v8.3"/></svg>',
-  hubot:
-    '<svg viewBox="0 0 16 16"><rect x="3.5" y="5" width="9" height="7.5" rx="1.5"/><path d="M8 2.5V5M5.5 8.5h1M9.5 8.5h1M6 11h4"/></svg>',
+  agent:
+    '<svg viewBox="0 0 16 16"><rect x="2.5" y="4.5" width="8" height="8" rx="1"/><rect x="5.5" y="3.5" width="8" height="8" rx="1"/></svg>',
+  close: '<svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>',
+  back: '<svg viewBox="0 0 16 16"><path d="M10 3.5 5.5 8 10 12.5"/></svg>',
+  chevronRight: '<svg viewBox="0 0 16 16"><path d="M6.5 4.5 10 8l-3.5 3.5"/></svg>',
+  check: '<svg viewBox="0 0 16 16"><path d="M3.5 8.2 6.4 11.2 12.5 4.8"/></svg>',
+  file: '<svg viewBox="0 0 16 16"><path d="M4.5 2.5h5l3 3v8h-8z"/><path d="M9.5 2.5v3h3"/></svg>',
+  image:
+    '<svg viewBox="0 0 16 16"><rect x="2.5" y="3.5" width="11" height="9" rx="1"/><circle cx="6" cy="7" r="1"/><path d="M13.2 11.2 10.4 8.6 8.2 10.4 6 8.2 2.8 11.2"/></svg>',
+  play: '<svg viewBox="0 0 16 16"><path d="M5 3.5v9l8-4.5z"/></svg>',
+  pencil: '<svg viewBox="0 0 16 16"><path d="M3 12.5 12.5 3l1.5 1.5L4.5 14H3z"/></svg>',
+  external: '<svg viewBox="0 0 16 16"><path d="M6 3.5h6.5V10"/><path d="M12.5 3.5 4 12"/></svg>',
+  upload: '<svg viewBox="0 0 16 16"><path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7"/><path d="M3.5 13.5h9"/></svg>',
+  gearStroke:
+    '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.4v1.6M8 12v1.6M2.4 8h1.6M12 8h1.6M4 4l1.1 1.1M10.9 10.9 12 12M12 4l-1.1 1.1M5.1 10.9 4 12"/></svg>',
 };
+
+function fileKindIcon(kind: 'image' | 'file'): string {
+  return kind === 'image' ? ICONS.image : ICONS.file;
+}
+
+function chevronIcon(open: boolean): string {
+  return open ? ICONS.chevron : ICONS.chevronRight;
+}
 
 const state = {
   running: false,
@@ -281,6 +309,9 @@ const state = {
   chatFontSize: CHAT_FONT_SIZE_DEFAULT,
   turnStartedAt: 0,
   turnStatusTimer: undefined as number | undefined,
+  liveTasks: [] as LiveTaskView[],
+  liveTaskTabId: undefined as string | undefined,
+  liveTaskExpanded: false,
   threads: [] as ThreadSummary[],
   openThreadIds: [] as string[],
   activeThreadId: undefined as string | undefined,
@@ -358,7 +389,7 @@ type AttachmentChip = {
   ephemeral: boolean;
 };
 
-type OpenPopoverKind = 'ctx' | 'suggest' | 'slash' | null;
+type OpenPopoverKind = 'ctx' | 'suggest' | 'slash' | 'attach' | null;
 let openPopoverKind: OpenPopoverKind = null;
 
 function resetComposerTriggerDismissal(): void {
@@ -430,8 +461,7 @@ const btnRestart = iconBtn('Restart Agent & MCPs', ICONS.reload, 'chrome-restart
 btnRestart.classList.add('flat-icon');
 btnRestart.addEventListener('click', () => post({ type: 'agent:restart' }));
 const btnHistory = iconBtn('Session History', ICONS.history, 'chrome-history');
-const btnSettings = iconBtn('Settings', ICONS.gear, 'chrome-settings');
-btnSettings.classList.add('icon-fill');
+const btnSettings = iconBtn('Settings', ICONS.gearStroke, 'chrome-settings');
 const settingsUpdateDot = el('span', 'update-dot');
 settingsUpdateDot.hidden = true;
 settingsUpdateDot.setAttribute('aria-hidden', 'true');
@@ -504,7 +534,7 @@ function patchCliSettingsDom(settings: NonNullable<typeof state.settings>): void
   const checkBtn = actions.querySelector('button.cli-check-btn') as HTMLButtonElement | null;
   if (checkBtn) {
     checkBtn.disabled = Boolean(settings.cliChecking);
-    checkBtn.textContent = settings.cliUpdateAvailable ? 'Update CLI' : 'Check for Updates';
+    checkBtn.textContent = settings.cliUpdateAvailable ? 'Update CLI' : 'Check for updates';
   }
   let updateBtn = settingsPanel.querySelector('#cli-update-btn') as HTMLButtonElement | null;
   if (!updateBtn) {
@@ -559,6 +589,8 @@ composerHint.appendChild(el('span', '', ''));
 const transcript = el('div', 'transcript');
 const turnStatus = el('div', 'turn-status hidden');
 turnStatus.id = 'turn-status';
+const liveTaskBar = el('div', 'live-task-bar hidden') as HTMLDivElement;
+liveTaskBar.id = 'live-task-bar';
 const reviewDock = el('div', 'review-dock hidden');
 const approvalDock = el('div', 'approval-dock hidden');
 approvalDock.id = 'approval-dock';
@@ -573,7 +605,7 @@ emptyState.innerHTML = `
       <line x1="54" y1="18" x2="10" y2="46" stroke="currentColor" stroke-width="0.75" opacity="0.4"/>
     </svg>
   </div>
-  <div class="empty-heading">What are we building?</div>
+  <div class="empty-heading">Start a chat about this workspace</div>
   <div class="empty-actions"></div>
 `;
 const emptyActions = emptyState.querySelector('.empty-actions') as HTMLElement;
@@ -596,7 +628,7 @@ const composerWrap = el('div', 'composer-wrap');
 const terminalBanner = el('div', 'banner soft hidden');
 terminalBanner.id = 'terminal-handoff-banner';
 const terminalBannerText = el('span', '', '');
-const terminalRefreshBtn = el('button', 'text-btn', 'Refresh Session') as HTMLButtonElement;
+const terminalRefreshBtn = el('button', 'text-btn', 'Refresh session') as HTMLButtonElement;
 terminalRefreshBtn.type = 'button';
 terminalRefreshBtn.addEventListener('click', () => post({ type: 'terminal:refresh' }));
 terminalBanner.append(terminalBannerText, terminalRefreshBtn);
@@ -605,7 +637,7 @@ const dropOverlay = el('div', 'drop-overlay') as HTMLDivElement;
 dropOverlay.id = 'dropOverlay';
 dropOverlay.hidden = true;
 dropOverlay.innerHTML =
-  '<div class="drop-overlay-box"><span class="codicon">⬆</span><span>Drop files or images to attach</span></div>';
+  `<div class="drop-overlay-box">${ICONS.upload}<span>Drop files or images to attach</span></div>`;
 
 const queueTray = el('div', 'queue-tray') as HTMLDivElement;
 queueTray.id = 'queueTray';
@@ -654,7 +686,7 @@ const attachStrip = el('div', 'attach-strip hidden');
 const attachChips = el('div', 'attach-chips');
 attachStrip.appendChild(attachChips);
 const textarea = el('textarea') as HTMLTextAreaElement;
-textarea.placeholder = 'Ask Auggie, paste screenshots, or drop files… (Enter to send or queue)';
+textarea.placeholder = 'Ask Auggie';
 textarea.rows = 2;
 function syncComposerTriggers(): void {
   autosize();
@@ -813,7 +845,47 @@ effortSelect.addEventListener('change', () => {
 const attachBtn = iconBtn('Attach files', ICONS.plus, 'attach-btn');
 attachBtn.classList.add('flat-icon');
 attachBtn.title = 'Attach current file, selection, or browse';
-attachBtn.addEventListener('click', () => post({ type: 'attach:quick', op: 'menu' }));
+const attachMenu = el('div', 'attach-menu slash-menu');
+attachMenu.id = 'attach-menu';
+function stopAttachPointer(e: Event): void {
+  e.preventDefault();
+  e.stopPropagation();
+}
+function closeAttachMenu(): void {
+  attachMenu.classList.remove('open');
+  attachMenu.innerHTML = '';
+  if (openPopoverKind === 'attach') openPopoverKind = null;
+}
+function toggleAttachMenu(): void {
+  const next = plusClickOpensAttachMenu(state.attachments);
+  state.attachments = next.pendingAttachments;
+  if (attachMenu.classList.contains('open')) {
+    closeAttachMenu();
+    return;
+  }
+  attachMenu.innerHTML = '';
+  for (const item of ATTACH_MENU_ITEMS) {
+    const row = el('button', 'slash-item') as HTMLButtonElement;
+    row.type = 'button';
+    row.title = item.detail;
+    row.appendChild(el('span', '', item.label));
+    row.addEventListener('mousedown', stopAttachPointer);
+    row.addEventListener('click', (e) => {
+      stopAttachPointer(e);
+      closeAttachMenu();
+      post({ type: 'attach:quick', op: item.id, tabId: state.activeThreadId });
+    });
+    attachMenu.appendChild(row);
+  }
+  attachMenu.classList.add('open');
+  openPopoverKind = 'attach';
+  requestAnimationFrame(() => repositionOpenPopover());
+}
+attachBtn.addEventListener('mousedown', stopAttachPointer);
+attachBtn.addEventListener('click', (e) => {
+  stopAttachPointer(e);
+  toggleAttachMenu();
+});
 const toolbarDivider = el('span', 'toolbar-divider', '|');
 modelEffort.append(attachBtn, modelSelect, toolbarDivider, effortSelect);
 
@@ -899,6 +971,7 @@ costReadout.addEventListener('click', (e) => {
   e.stopPropagation();
   state.ctxOpen = !state.ctxOpen;
   renderCtxPopover();
+  post({ type: 'session:stats' });
 });
 const ctxBtn = costReadout; // reuse ctx popover trigger
 statusStrip.append(permSelect, statusDivider1, costReadout);
@@ -909,7 +982,7 @@ const suggest = el('div', 'suggest');
 const slashMenu = el('div', 'slash-menu');
 slashMenu.id = 'slash-menu';
 
-composerCard.append(attachStrip, textarea, footer, ctxPopover, suggest, slashMenu);
+composerCard.append(attachStrip, textarea, footer, ctxPopover, suggest, slashMenu, attachMenu);
 composerWrap.append(composerHint, terminalBanner, queueTray, composerCard, statusStrip);
 app.appendChild(dropOverlay);
 
@@ -927,6 +1000,7 @@ app.append(
   busyBanner,
   transcript,
   turnStatus,
+  liveTaskBar,
   reviewDock,
   approvalDock,
   composerWrap,
@@ -997,6 +1071,7 @@ function placePopoverNear(
     node.classList.remove('open');
     if (openPopoverKind === 'ctx') state.ctxOpen = false;
     if (openPopoverKind === 'slash') state.slashOpen = false;
+    if (openPopoverKind === 'attach') closeAttachMenu();
     openPopoverKind = null;
     return;
   }
@@ -1046,6 +1121,12 @@ function repositionOpenPopover(): void {
       preferUp: true,
       width: Math.max(200, composerCard.clientWidth - 16),
     });
+  } else if (openPopoverKind === 'attach' && attachMenu.classList.contains('open')) {
+    placePopoverNear(attachMenu, attachBtn, {
+      preferUp: true,
+      width: 240,
+      height: 140,
+    });
   }
 }
 
@@ -1066,6 +1147,9 @@ document.addEventListener('click', () => {
   if (state.ctxOpen) {
     state.ctxOpen = false;
     renderCtxPopover();
+  }
+  if (attachMenu.classList.contains('open')) {
+    closeAttachMenu();
   }
 });
 
@@ -1249,7 +1333,7 @@ function renderQueueTray(): void {
       badge.title = 'Open attachment in preview tab';
       const first = item.attachments[0]!;
       badge.dataset.filePath = first.filePath;
-      badge.innerHTML = `<span class="codicon">📄</span><span>${item.attachments.length}</span>`;
+      badge.innerHTML = `${fileKindIcon(first.kind)}<span>${item.attachments.length}</span>`;
       badge.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -1261,7 +1345,7 @@ function renderQueueTray(): void {
     const editBtn = el('button', 'icon-btn-muted') as HTMLButtonElement;
     editBtn.type = 'button';
     editBtn.title = 'Edit in composer';
-    editBtn.innerHTML = '<span class="codicon">✎</span>';
+    editBtn.innerHTML = ICONS.pencil;
     editBtn.addEventListener('click', () => {
       const next = removeQueueItem(queueControllerState(), item.id);
       state.pendingQueue = next.items;
@@ -1277,7 +1361,7 @@ function renderQueueTray(): void {
     const sendNowBtn = el('button', 'icon-btn-muted') as HTMLButtonElement;
     sendNowBtn.type = 'button';
     sendNowBtn.title = 'Stop current turn and send now';
-    sendNowBtn.innerHTML = '<span class="codicon">▶</span>';
+    sendNowBtn.innerHTML = ICONS.play;
     sendNowBtn.addEventListener('click', () => {
       const next = removeQueueItem(queueControllerState(), item.id);
       state.pendingQueue = next.items;
@@ -1293,7 +1377,7 @@ function renderQueueTray(): void {
     const removeBtn = el('button', 'icon-btn-muted') as HTMLButtonElement;
     removeBtn.type = 'button';
     removeBtn.title = 'Remove from queue';
-    removeBtn.innerHTML = '<span class="codicon">×</span>';
+    removeBtn.innerHTML = ICONS.close;
     removeBtn.addEventListener('click', () => {
       const next = removeQueueItem(queueControllerState(), item.id);
       state.pendingQueue = next.items;
@@ -1378,10 +1462,15 @@ function clearTranscript(): void {
 }
 
 function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
+  const switchingTab = Boolean(state.activeThreadId && state.activeThreadId !== thread.id);
+  if (switchingTab || (state.liveTaskTabId && state.liveTaskTabId !== thread.id)) {
+    clearLiveTaskBar();
+  }
   state.activeThreadId = thread.id;
   if (freshContext != null) state.freshContext = freshContext;
   clearTranscript();
   clearLiveTurn();
+  post({ type: 'tab:focus', threadId: thread.id });
   resetComposerTriggerDismissal();
   pinAndScrollToBottom();
   if (!thread.messages.length) {
@@ -1455,7 +1544,9 @@ function appendUserMessage(
       const chip = el('button', 'msg-attach-chip') as HTMLButtonElement;
       chip.type = 'button';
       chip.title = filePath;
-      chip.appendChild(el('span', 'msg-attach-icon', kind === 'image' ? '▣' : '📄'));
+      const attachIcon = el('span', 'msg-attach-icon');
+      attachIcon.innerHTML = fileKindIcon(kind === 'image' ? 'image' : 'file');
+      chip.appendChild(attachIcon);
       chip.appendChild(el('span', 'msg-attach-name', name));
       chip.addEventListener('click', (e) => {
         e.preventDefault();
@@ -1530,7 +1621,107 @@ function applyChatFontSize(raw: unknown): number {
   return px;
 }
 
+function clearLiveTaskBar(): void {
+  state.liveTasks = [];
+  state.liveTaskTabId = state.activeThreadId;
+  state.liveTaskExpanded = false;
+  liveTaskBar.classList.add('hidden');
+  liveTaskBar.innerHTML = '';
+}
+
+function applyLiveTaskState(msg: {
+  tabId: string;
+  tasks: LiveTaskView[];
+  visible: boolean;
+  keepExpanded: boolean;
+}): void {
+  const hydrated = hydrateLiveTasksForTab(state.activeThreadId, {
+    tabId: msg.tabId,
+    tasks: msg.tasks,
+    backgroundAgents: [],
+    visible: msg.visible,
+    keepExpanded: msg.keepExpanded,
+  });
+  state.liveTaskTabId = hydrated.tabId;
+  state.liveTasks = hydrated.tasks;
+  if (!hydrated.visible || !hydrated.keepExpanded) {
+    if (!hydrated.keepExpanded) state.liveTaskExpanded = false;
+  }
+  if (!hydrated.visible) state.liveTaskExpanded = false;
+  renderLiveTaskBar();
+}
+
+function renderLiveTaskBar(): void {
+  if (state.liveTaskTabId && state.activeThreadId && state.liveTaskTabId !== state.activeThreadId) {
+    clearLiveTaskBar();
+    return;
+  }
+  const tasks = state.liveTasks;
+  if (!tasks.length) {
+    liveTaskBar.classList.add('hidden');
+    liveTaskBar.classList.remove('expanded');
+    liveTaskBar.innerHTML = '';
+    return;
+  }
+  const task = tasks[0];
+  const prevPre = liveTaskBar.querySelector('.live-task-output') as HTMLPreElement | null;
+  const stick = prevPre
+    ? prevPre.scrollHeight - prevPre.scrollTop - prevPre.clientHeight < 24
+    : true;
+  liveTaskBar.classList.remove('hidden');
+  liveTaskBar.classList.toggle('expanded', state.liveTaskExpanded);
+  liveTaskBar.innerHTML = '';
+
+  const header = el('button', 'live-task-header') as HTMLButtonElement;
+  header.type = 'button';
+  header.setAttribute('aria-expanded', state.liveTaskExpanded ? 'true' : 'false');
+  if (task.status === 'running') header.appendChild(el('span', 'spin'));
+  const summary = el(
+    'span',
+    'live-task-summary',
+    tasks.length > 1 ? `${task.command || 'Running'} · ${tasks.length} tasks` : task.command || 'Running',
+  );
+  header.appendChild(summary);
+  header.appendChild(el('span', 'live-task-chevron', state.liveTaskExpanded ? 'Hide' : 'Show'));
+  header.addEventListener('click', () => {
+    state.liveTaskExpanded = !state.liveTaskExpanded;
+    renderLiveTaskBar();
+  });
+  liveTaskBar.appendChild(header);
+
+  if (!state.liveTaskExpanded) return;
+
+  const drawer = el('div', 'live-task-drawer');
+  for (const item of tasks) {
+    const row = el('div', 'live-task-row');
+    const command = el('div', 'live-task-command', item.command || 'command');
+    const openLog = el('button', 'live-task-open-log', 'Open in Log') as HTMLButtonElement;
+    openLog.type = 'button';
+    openLog.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      post({ type: 'terminal:showLog' });
+    });
+    row.append(command, openLog);
+    drawer.appendChild(row);
+  }
+  const output = el('pre', 'live-task-output') as HTMLPreElement;
+  output.textContent = tasks.map((t) => t.output).filter(Boolean).join('\n');
+  drawer.appendChild(output);
+  liveTaskBar.appendChild(drawer);
+  if (stick) output.scrollTop = output.scrollHeight;
+}
+
 function renderTurnStatus(): void {
+  if (state.liveTasks.length) {
+    turnStatus.classList.add('hidden');
+    turnStatus.innerHTML = '';
+    if (state.turnStatusTimer != null) {
+      window.clearInterval(state.turnStatusTimer);
+      state.turnStatusTimer = undefined;
+    }
+    return;
+  }
   if (!state.running) {
     turnStatus.classList.add('hidden');
     turnStatus.innerHTML = '';
@@ -1562,12 +1753,12 @@ function renderTurnStatus(): void {
 }
 
 function stepRowIcon(kind: StepRowView['kind']): string {
-  if (kind === 'thinking') return ICONS.sparkle;
+  if (kind === 'thinking') return ICONS.thought;
   if (kind === 'edit') return ICONS.tools;
   if (kind === 'read') return ICONS.book;
   if (kind === 'command') return ICONS.terminal;
-  if (kind === 'agent') return ICONS.hubot;
-  return ICONS.gear;
+  if (kind === 'agent') return ICONS.agent;
+  return ICONS.gearStroke;
 }
 
 function renderStepRow(row: StepRowView): HTMLElement {
@@ -1585,7 +1776,7 @@ function renderStepRow(row: StepRowView): HTMLElement {
       const expand = el('button', 'activity-expand-btn') as HTMLButtonElement;
       expand.type = 'button';
       expand.title = 'Toggle inline preview';
-      expand.innerHTML = '<span class="codicon">▸</span>';
+      expand.innerHTML = ICONS.chevronRight;
       expand.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -1613,14 +1804,17 @@ function renderStepRow(row: StepRowView): HTMLElement {
             ? 'status-err'
             : 'status-ok'
       }`,
-      '●',
+      '',
     );
+    statusDot.classList.add('status-dot');
     statusDot.setAttribute(
       'aria-label',
       row.status === 'running' ? 'Running' : row.status === 'error' ? 'Failed' : 'Done',
     );
     pillBtn.appendChild(statusDot);
-    pillBtn.appendChild(el('span', 'command-pill-open', '↗'));
+    const openIcon = el('span', 'command-pill-open');
+    openIcon.innerHTML = ICONS.external;
+    pillBtn.appendChild(openIcon);
     pillBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -1678,7 +1872,9 @@ function renderStepRow(row: StepRowView): HTMLElement {
     btn.appendChild(stats);
   }
   if (row.kind === 'agent') {
-    btn.appendChild(el('span', 'chevron', '›'));
+    const chev = el('span', 'chevron');
+    chev.innerHTML = ICONS.chevronRight;
+    btn.appendChild(chev);
   }
   const detail = el(
     'div',
@@ -1722,7 +1918,7 @@ function bindCodeCopyButtons(root: HTMLElement): void {
       try {
         await navigator.clipboard.writeText(text);
         const prev = btn.textContent;
-        btn.textContent = 'Copied ✓';
+        btn.textContent = 'Copied';
         btn.classList.add('copied');
         window.setTimeout(() => {
           btn.textContent = prev || 'Copy';
@@ -1760,6 +1956,14 @@ function appendAssistantMessage(
   }
   node.appendChild(md);
   setAssistantBadge(node, meta);
+  if (meta?.routeProfile) {
+    const retry = el('button', 'retry-stronger', 'Retry stronger') as HTMLButtonElement;
+    retry.type = 'button';
+    retry.addEventListener('click', () => {
+      post({ type: 'turn:retryStronger', tabId: state.activeThreadId });
+    });
+    node.appendChild(retry);
+  }
   transcript.appendChild(node);
   maybeAutoScrollTranscript();
   return node;
@@ -1831,6 +2035,14 @@ function finalizeStreamBadge(): void {
     routeReason: state.streamRouteReason,
     routeProfile: state.streamRouteProfile,
   });
+  if (state.streamRouteProfile && !assistantEl.querySelector('.retry-stronger')) {
+    const retry = el('button', 'retry-stronger', 'Retry stronger') as HTMLButtonElement;
+    retry.type = 'button';
+    retry.addEventListener('click', () => {
+      post({ type: 'turn:retryStronger', tabId: state.activeThreadId });
+    });
+    assistantEl.appendChild(retry);
+  }
 }
 
 let streamRaf: number | undefined;
@@ -2116,7 +2328,7 @@ function renderCtxPopover(): void {
   if (state.sessionTotalsLabel) {
     const totalsRow = el('div', 'row');
     totalsRow.append(
-      el('span', '', 'Session Tokens'),
+      el('span', '', 'Session tokens'),
       el('strong', 'tabular', state.sessionTotalsLabel),
     );
     ctxPopover.appendChild(totalsRow);
@@ -2324,7 +2536,9 @@ function renderAgentCard(step: StepState): HTMLElement {
     step.label ||
     `Agent (${step.subagent?.agentType || 'general-purpose'})`;
   summary.appendChild(el('span', 'cmd agent-label', label));
-  summary.appendChild(el('span', 'agent-chevron', '›'));
+  const agentChev = el('span', 'agent-chevron');
+  agentChev.innerHTML = ICONS.chevronRight;
+  summary.appendChild(agentChev);
   summary.addEventListener('click', (e) => {
     e.stopPropagation();
     openSubagentDrawer(step.callId);
@@ -2392,7 +2606,7 @@ function renderSubagentDrawer(): void {
   subagentDrawer.innerHTML = '';
 
   const top = el('div', 'subagent-top');
-  const back = el('button', 'text-btn subagent-back', '← Back to Chat') as HTMLButtonElement;
+  const back = el('button', 'text-btn subagent-back', 'Back to chat') as HTMLButtonElement;
   back.type = 'button';
   back.addEventListener('click', () => closeSubagentDrawer());
   const badge = el('span', 'subagent-badge', run.agentType || 'general-purpose');
@@ -2612,9 +2826,9 @@ function renderReview(): void {
   const toggle = el('button', 'toggle') as HTMLButtonElement;
   toggle.type = 'button';
   toggle.title = state.isChangesDockCollapsed ? 'Expand changes' : 'Collapse changes';
-  toggle.appendChild(
-    el('span', 'chevron', state.isChangesDockCollapsed ? '▸' : '▾'),
-  );
+  const reviewChev = el('span', 'chevron');
+  reviewChev.innerHTML = chevronIcon(!state.isChangesDockCollapsed);
+  toggle.appendChild(reviewChev);
   toggle.appendChild(
     el(
       'span',
@@ -2637,13 +2851,13 @@ function renderReview(): void {
 
   const actionsRow = el('div', 'actions');
   const multi = state.review.length > 1;
-  const undoAll = el('button', 'pill-btn muted', multi ? 'Undo All' : 'Undo') as HTMLButtonElement;
+  const undoAll = el('button', 'pill-btn muted', multi ? 'Undo all' : 'Undo') as HTMLButtonElement;
   undoAll.type = 'button';
   undoAll.addEventListener('click', (e) => {
     e.stopPropagation();
     post({ type: 'review:action', op: 'undo' });
   });
-  const keepAll = el('button', 'pill-btn', multi ? 'Keep All' : 'Keep') as HTMLButtonElement;
+  const keepAll = el('button', 'pill-btn', multi ? 'Keep all' : 'Keep') as HTMLButtonElement;
   keepAll.type = 'button';
   keepAll.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -2667,12 +2881,12 @@ function renderReview(): void {
     const stats = el('span', 'stats');
     stats.innerHTML = `<span class="add">+${file.additions ?? 0}</span> <span class="del">−${file.deletions ?? 0}</span>`;
     const rowActions = el('div', 'row-actions');
-    const keep = iconBtn('Keep', '✓');
+    const keep = iconBtn('Keep', ICONS.check);
     keep.addEventListener('click', (e) => {
       e.stopPropagation();
       post({ type: 'review:action', op: 'keep', paths: [file.path] });
     });
-    const undo = iconBtn('Undo', '↩');
+    const undo = iconBtn('Undo', ICONS.revert);
     undo.addEventListener('click', (e) => {
       e.stopPropagation();
       post({ type: 'review:action', op: 'undo', paths: [file.path] });
@@ -2726,6 +2940,7 @@ function renderTabs(): void {
       if (threadId === state.activeThreadId) return;
       state.activeThreadId = threadId;
       resetComposerTriggerDismissal();
+      clearLiveTaskBar();
       renderTabs();
       renderTerminalBanner();
       // Sync host immediately so Terminal / fork / telemetry target this tab.
@@ -2767,9 +2982,10 @@ function renderTabs(): void {
       tab.appendChild(el('span', 'tab-spinner'));
     }
 
-    const close = el('button', 'tab-close', '×') as HTMLButtonElement;
+    const close = el('button', 'tab-close') as HTMLButtonElement;
     close.type = 'button';
     close.title = 'Close tab';
+    close.innerHTML = ICONS.close;
     close.addEventListener('click', (e) => {
       e.stopPropagation();
       post({ type: 'thread:action', op: 'closeTab', threadId });
@@ -2864,17 +3080,18 @@ function renderSettingsPanel(): void {
 
   const head = el('div', 'panel-head settings-drawer-head');
   const headLeft = el('div', 'settings-drawer-head-left');
-  const back = el('button', 'settings-back-btn', '←') as HTMLButtonElement;
+  const back = el('button', 'settings-back-btn') as HTMLButtonElement;
   back.type = 'button';
   back.title = 'Back';
   back.setAttribute('aria-label', 'Back');
+  back.innerHTML = ICONS.back;
   const closePanel = () => {
     state.settingsOpen = false;
     renderPanels();
   };
   back.addEventListener('click', closePanel);
   headLeft.append(back, el('span', 'settings-drawer-title', 'Settings'));
-  const close = iconBtn('Close', '✕');
+  const close = iconBtn('Close', ICONS.close);
   close.addEventListener('click', closePanel);
   head.append(headLeft, close);
   settingsPanel.appendChild(head);
@@ -2897,7 +3114,7 @@ function renderSettingsPanel(): void {
 
   const fontBlock = el('div', 'settings-block');
   const fontRow = el('div', 'settings-row settings-row-inline');
-  fontRow.appendChild(el('label', 'settings-label', 'Chat Text Size'));
+  fontRow.appendChild(el('label', 'settings-label', 'Chat text size'));
   const fontStepper = el('div', 'font-stepper');
   const fontMinus = el('button', 'step-btn', '−') as HTMLButtonElement;
   fontMinus.type = 'button';
@@ -2935,9 +3152,9 @@ function renderSettingsPanel(): void {
   body.appendChild(fontBlock);
 
   const modelRow = el('div', 'settings-row settings-row-inline');
-  modelRow.appendChild(el('label', 'settings-label', 'Default Model'));
+  modelRow.appendChild(el('label', 'settings-label', 'Default model'));
   const modelSel = el('select', 'settings-select settings-select-compact') as HTMLSelectElement;
-  modelSel.setAttribute('aria-label', 'Default Model');
+  modelSel.setAttribute('aria-label', 'Default model');
   const settingsCatalog = liveModels();
   if (!settingsCatalog.length) {
     const opt = el('option', '', 'Loading models…') as HTMLOptionElement;
@@ -2997,8 +3214,8 @@ function renderSettingsPanel(): void {
     effortRow.appendChild(pill);
   } else {
     const effortSel = el('select', 'settings-select settings-select-compact') as HTMLSelectElement;
-    effortSel.setAttribute('aria-label', 'Default Thinking Effort');
-    effortSel.title = 'Default Thinking Effort';
+    effortSel.setAttribute('aria-label', 'Default thinking effort');
+    effortSel.title = 'Default thinking effort';
     const selectedModel =
       state.models.find((m) => m.id === modelSel.value) ||
       state.models.find((m) => m.id === settings.defaultModel);
@@ -3034,7 +3251,7 @@ function renderSettingsPanel(): void {
   permRow.appendChild(el('label', 'settings-label', 'Permissions'));
   const seg = el('div', 'settings-segmented');
   seg.setAttribute('role', 'radiogroup');
-  seg.setAttribute('aria-label', 'Default Permission Mode');
+  seg.setAttribute('aria-label', 'Default permission mode');
   const activePreset = (settings.permissionPreset || 'assisted') as PermissionPreset;
   for (const segment of PERMISSION_SEGMENTS) {
     const btn = el('button', 'settings-segment', segment.label) as HTMLButtonElement;
@@ -3131,7 +3348,7 @@ function renderSettingsPanel(): void {
   body.appendChild(longCtxRow);
 
   // ── ENABLED PROVIDERS & MODELS ───────────────────────────────────────────
-  body.appendChild(el('div', 'settings-section-title', 'Enabled Providers & Models'));
+  body.appendChild(el('div', 'settings-section-title', 'Enabled providers and models'));
   body.appendChild(
     el(
       'div',
@@ -3182,7 +3399,7 @@ function renderSettingsPanel(): void {
       progress.partial && progress.total > 0
         ? `${base} (${progress.excludedCount}/${progress.total})`
         : base;
-    pill.textContent = !isExcluded && !isPrism ? `✓ ${label}` : label;
+    pill.textContent = label;
     if (isPrism) {
       pill.title = 'Manual picker only';
     } else if (isExcluded) {
@@ -3309,7 +3526,8 @@ function renderSettingsPanel(): void {
   excludeDetails.className = 'router-model-exclude';
   excludeDetails.open = modelExclusionUi.dropdownOpen;
   const excludeSummary = document.createElement('summary');
-  const chev = el('span', 'settings-exclude-chev', modelExclusionUi.dropdownOpen ? '▾' : '▸');
+  const chev = el('span', 'settings-exclude-chev');
+  chev.innerHTML = chevronIcon(modelExclusionUi.dropdownOpen);
   const excludeLabel = el(
     'span',
     'settings-exclude-label',
@@ -3319,7 +3537,7 @@ function renderSettingsPanel(): void {
   excludeDetails.appendChild(excludeSummary);
   excludeDetails.addEventListener('toggle', () => {
     modelExclusionUi.dropdownOpen = excludeDetails.open;
-    chev.textContent = excludeDetails.open ? '▾' : '▸';
+    chev.innerHTML = chevronIcon(excludeDetails.open);
   });
 
   const resetBtn = el('button', 'settings-link-btn', 'Reset') as HTMLButtonElement;
@@ -3348,7 +3566,7 @@ function renderSettingsPanel(): void {
 
   const excludeSearch = el('input', 'settings-select') as HTMLInputElement;
   excludeSearch.type = 'search';
-  excludeSearch.placeholder = 'Filter models…';
+  excludeSearch.placeholder = 'Filter models';
   excludeDetails.appendChild(excludeSearch);
 
   const renderExcludeList = (): void => {
@@ -3427,7 +3645,7 @@ function renderSettingsPanel(): void {
     if (ev.key === 'Escape') {
       excludeDetails.open = false;
       modelExclusionUi.dropdownOpen = false;
-      chev.textContent = '▸';
+      chev.innerHTML = ICONS.chevronRight;
     }
   });
   body.appendChild(excludeBlock);
@@ -3471,7 +3689,7 @@ function renderSettingsPanel(): void {
   const checkBtn = el(
     'button',
     'settings-outline-btn cli-check-btn',
-    settings.cliUpdateAvailable ? 'Update CLI' : 'Check for Updates',
+    settings.cliUpdateAvailable ? 'Update CLI' : 'Check for updates',
   ) as HTMLButtonElement;
   checkBtn.type = 'button';
   checkBtn.disabled = Boolean(settings.cliChecking);
@@ -3522,7 +3740,7 @@ function renderSettingsPanel(): void {
   body.appendChild(cliCard);
 
   // ── PERMISSIONS & INDEX ──────────────────────────────────────────────────
-  body.appendChild(el('div', 'settings-section-title', 'Permissions & Index'));
+  body.appendChild(el('div', 'settings-section-title', 'Permissions and index'));
   if (!settings.toolPermissions.length) {
     body.appendChild(el('div', 'settings-note', 'No tool permission overrides.'));
   } else {
@@ -3598,17 +3816,18 @@ function renderPanels(): void {
     historyPanel.classList.add('history-drawer');
     const head = el('div', 'panel-head history-drawer-head');
     const headLeft = el('div', 'settings-drawer-head-left');
-    const back = el('button', 'settings-back-btn', '←') as HTMLButtonElement;
+    const back = el('button', 'settings-back-btn') as HTMLButtonElement;
     back.type = 'button';
     back.title = 'Back';
     back.setAttribute('aria-label', 'Back');
+    back.innerHTML = ICONS.back;
     const closeHistory = () => {
       state.historyOpen = false;
       renderPanels();
     };
     back.addEventListener('click', closeHistory);
     headLeft.append(back, el('span', 'settings-drawer-title', 'Sessions'));
-    const close = iconBtn('Close', '✕');
+    const close = iconBtn('Close', ICONS.close);
     close.addEventListener('click', closeHistory);
     head.append(headLeft, close);
     historyPanel.appendChild(head);
@@ -3616,7 +3835,7 @@ function renderPanels(): void {
     const filterWrap = el('div', 'history-filter-bar');
     const filterInput = el('input', 'history-filter-input') as HTMLInputElement;
     filterInput.type = 'search';
-    filterInput.placeholder = 'Filter sessions...';
+    filterInput.placeholder = 'Filter sessions';
     filterInput.setAttribute('aria-label', 'Filter sessions');
     filterInput.value = historyFilterQuery;
     filterWrap.appendChild(filterInput);
@@ -3701,7 +3920,7 @@ function renderPanels(): void {
   if (state.mcpOpen) {
     const head = el('div', 'panel-head');
     head.appendChild(el('span', '', 'MCP'));
-    const close = iconBtn('Close', '✕');
+    const close = iconBtn('Close', ICONS.close);
     close.addEventListener('click', () => {
       state.mcpOpen = false;
       renderPanels();
@@ -3764,7 +3983,7 @@ function showBanner(
   const banner = el('div', soft ? 'banner soft' : 'banner');
   banner.appendChild(el('span', '', message));
   if (opts?.openSettings) {
-    const open = el('button', 'text-btn', 'Open Settings') as HTMLButtonElement;
+    const open = el('button', 'text-btn', 'Open settings') as HTMLButtonElement;
     open.type = 'button';
     open.addEventListener('click', () => {
       bannerHost.innerHTML = '';
@@ -3777,7 +3996,7 @@ function showBanner(
     banner.appendChild(open);
   }
   if (opts?.resetExclusions) {
-    const reset = el('button', 'text-btn', 'Reset Exclusions') as HTMLButtonElement;
+    const reset = el('button', 'text-btn', 'Reset exclusions') as HTMLButtonElement;
     reset.type = 'button';
     reset.addEventListener('click', () => {
       bannerHost.innerHTML = '';
@@ -3796,8 +4015,10 @@ function showBanner(
     });
     banner.appendChild(reset);
   }
-  const dismiss = el('button', '', '✕') as HTMLButtonElement;
+  const dismiss = el('button', 'icon-btn') as HTMLButtonElement;
   dismiss.type = 'button';
+  dismiss.title = 'Dismiss';
+  dismiss.innerHTML = ICONS.close;
   dismiss.addEventListener('click', () => {
     bannerHost.innerHTML = '';
   });
@@ -3902,6 +4123,12 @@ function selectSlashCommand(cmd: import('../src/types').SlashCommandView): void 
   state.slashOpen = false;
   resetComposerTriggerDismissal();
   renderSlashMenu();
+  if (cmd.action === 'refresh-models') {
+    textarea.value = `/${cmd.name} `;
+    autosize();
+    textarea.focus();
+    return;
+  }
   if (cmd.action) {
     textarea.value = '';
     autosize();
@@ -3951,7 +4178,9 @@ function renderAttachStrip(): void {
     const pill = el('div', 'attachment-chip attach-chip') as HTMLDivElement;
     pill.dataset.attachId = att.id;
     pill.title = att.filePath;
-    pill.appendChild(el('span', 'attachment-chip-icon', att.kind === 'image' ? '🖼️' : '📄'));
+    const chipIcon = el('span', 'attachment-chip-icon');
+    chipIcon.innerHTML = fileKindIcon(att.kind);
+    pill.appendChild(chipIcon);
     const nameBtn = el('button', 'attachment-chip-name') as HTMLButtonElement;
     nameBtn.type = 'button';
     nameBtn.textContent = att.name;
@@ -3962,7 +4191,8 @@ function renderAttachStrip(): void {
       post({ type: 'openAttachment', filePath: att.filePath });
     });
     pill.appendChild(nameBtn);
-    const remove = el('button', 'attachment-chip-remove', '×') as HTMLButtonElement;
+    const remove = el('button', 'attachment-chip-remove') as HTMLButtonElement;
+    remove.innerHTML = ICONS.close;
     remove.type = 'button';
     remove.setAttribute('aria-label', 'Remove attachment');
     remove.addEventListener('click', (e) => {
@@ -4066,12 +4296,12 @@ function renderSuggest(
   local.appendChild(el('div', 'suggest-label', 'Context'));
   for (const localOpt of [
     {
-      label: 'Current File',
+      label: 'Current file',
       detail: 'Attach the active editor file',
       op: 'currentFile' as const,
     },
     {
-      label: 'Current Selection',
+      label: 'Current selection',
       detail: 'Attach the selected lines',
       op: 'currentSelection' as const,
     },
@@ -4087,7 +4317,7 @@ function renderSuggest(
       e.preventDefault();
       closeSuggest();
       resetComposerTriggerDismissal();
-      post({ type: 'attach:quick', op: localOpt.op });
+      post({ type: 'attach:quick', op: localOpt.op, tabId: state.activeThreadId });
     });
     local.appendChild(item);
   }
@@ -4318,6 +4548,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         collapseLiveStepsIntoHistory();
         renderLiveSteps();
         renderTurnStatus();
+        renderLiveTaskBar();
         // FIFO queue / Send Now — only when this tab is idle and not pause-locked.
         queueMicrotask(() => drainQueueIfIdle());
       } else {
@@ -4490,19 +4721,28 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     }
     case 'files:picked':
+      if (!shouldAcceptTabScopedAttachment(msg.tabId, state.activeThreadId)) break;
       insertPickedFiles(msg.files);
       break;
     case 'attachment:staged':
+      if (!shouldAcceptTabScopedAttachment(msg.tabId, state.activeThreadId)) break;
       if (msg.attachment?.filePath) {
         pushStagedAttachment(msg.attachment);
       }
       break;
     case 'attachments:staged':
+      if (!shouldAcceptTabScopedAttachment(msg.tabId, state.activeThreadId)) break;
       for (const att of msg.attachments || []) {
         if (att?.filePath) pushStagedAttachment(att);
       }
       break;
+    case 'liveTask:state':
+      if (msg.tabId !== state.activeThreadId) break;
+      applyLiveTaskState(msg);
+      renderTurnStatus();
+      break;
     case 'composer:attachSelection': {
+      if (!shouldAcceptTabScopedAttachment(msg.tabId, state.activeThreadId)) break;
       const chip = String(msg.chip || '').trim();
       if (chip) {
         state.attachedPills = [...new Set([...state.attachedPills, chip])];
@@ -4517,6 +4757,40 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       textarea.focus();
       break;
     }
+    case 'composer:prefill':
+      textarea.value = msg.text;
+      autosize();
+      textarea.focus();
+      break;
+    case 'session:statsCard': {
+      const card = el('div', 'msg system-card');
+      const pre = el('pre', 'session-stats-card', msg.text);
+      card.appendChild(pre);
+      hideEmptyState();
+      transcript.appendChild(card);
+      maybeAutoScrollTranscript();
+      break;
+    }
+    case 'mcp:restartBanner': {
+      if (msg.tabId !== state.activeThreadId) break;
+      bannerHost.innerHTML = '';
+      const banner = el('div', 'banner mcp-restart-banner');
+      banner.appendChild(el('span', '', msg.message));
+      if (msg.canRestart) {
+        const action = el('button', 'mcp-restart-action', 'Restart & Continue') as HTMLButtonElement;
+        action.type = 'button';
+        action.addEventListener('click', () => {
+          bannerHost.innerHTML = '';
+          post({ type: 'mcp:restartContinue', tabId: state.activeThreadId });
+        });
+        banner.appendChild(action);
+      }
+      bannerHost.appendChild(banner);
+      break;
+    }
+    case 'queue:drain':
+      if (msg.tabId === state.activeThreadId) queueMicrotask(() => drainQueueIfIdle());
+      break;
     case 'composer:hint': {
       const hint = msg.message?.trim();
       const span = composerHint.querySelector('span');

@@ -14,13 +14,18 @@ export type SlashCommand = {
   description: string;
   group: SlashGroup;
   /** Built-in GUI action id, or undefined for pass-through to Auggie. */
-  action?:
+    action?:
     | 'new'
     | 'clear'
     | 'compact'
     | 'fork'
     | 'terminal'
-    | 'export';
+    | 'export'
+    | 'models'
+    | 'stats'
+    | 'diagnostics'
+    | 'open-config'
+    | 'refresh-models';
   /** When true, insert `/name ` and wait for args instead of sending immediately. */
   takesArgs?: boolean;
   argumentHint?: string;
@@ -36,6 +41,12 @@ export const LOCAL_SLASH_ACTIONS = new Set([
   'fork',
   'terminal',
   'export',
+  'models',
+  'stats',
+  'diagnostics',
+  'open-config',
+  'refresh-models',
+  'update-models',
 ]);
 
 export function isLocalSlashAction(name: string | undefined): boolean {
@@ -110,6 +121,64 @@ export const BUILTIN_SLASH_ACTIONS: SlashCommand[] = [
     action: 'export',
     source: 'builtin',
     creditTag: 'local',
+  },
+  {
+    id: 'action:models',
+    name: 'models',
+    description: 'Inspect Auto tiers',
+    group: 'actions',
+    action: 'models',
+    source: 'builtin',
+    creditTag: 'local',
+  },
+  {
+    id: 'action:stats',
+    name: 'stats',
+    description: 'Show session stats',
+    group: 'actions',
+    action: 'stats',
+    source: 'builtin',
+    creditTag: 'local',
+  },
+  {
+    id: 'action:diagnostics',
+    name: 'diagnostics',
+    description: 'Run startup diagnostics',
+    group: 'actions',
+    action: 'diagnostics',
+    source: 'builtin',
+    creditTag: 'local',
+  },
+  {
+    id: 'action:open-config',
+    name: 'open-config',
+    description: 'Open settings, models guide, or events log',
+    group: 'actions',
+    action: 'open-config',
+    source: 'builtin',
+    creditTag: 'local',
+  },
+  {
+    id: 'action:refresh-models',
+    name: 'refresh-models',
+    description: 'Refresh ~/.augment/models-guide.md from live CLI models & official pricing',
+    group: 'actions',
+    action: 'refresh-models',
+    source: 'builtin',
+    creditTag: 'llm',
+    takesArgs: true,
+    argumentHint: '[optional notes or preferred family]',
+  },
+  {
+    id: 'action:update-models',
+    name: 'update-models',
+    description: 'Refresh ~/.augment/models-guide.md from live CLI models & official pricing',
+    group: 'actions',
+    action: 'refresh-models',
+    source: 'builtin',
+    creditTag: 'llm',
+    takesArgs: true,
+    argumentHint: '[optional notes or preferred family]',
   },
 ];
 

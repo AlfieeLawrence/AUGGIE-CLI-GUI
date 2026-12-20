@@ -13,6 +13,8 @@ export interface AuggieArgsInput {
   acp?: boolean;
   /** Disable cloud streaming for local GUI sessions. */
   noCloud?: boolean;
+  /** Default true → `--allow-indexing`. */
+  allowIndexing?: boolean;
   enableToolSearch?: boolean;
   discoverWorkspaces?: DiscoverWorkspacesMode;
   extraRules?: string[];
@@ -53,6 +55,9 @@ export function buildAuggieAcpArgs(input: AuggieArgsInput = {}): string[] {
   }
   if (input.noCloud !== false) {
     args.push('--no-cloud');
+  }
+  if (input.allowIndexing !== false) {
+    args.push('--allow-indexing');
   }
   if (input.enableToolSearch) {
     args.push('--enable-tool-search');

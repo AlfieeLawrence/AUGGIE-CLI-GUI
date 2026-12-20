@@ -9,6 +9,11 @@ import * as path from 'path';
 import type { QueueState } from './queueState';
 import { clearQueue } from './queueState';
 import type { PermissionPreset } from './permissions';
+import {
+  createLiveTaskLedger,
+  type ActiveTask,
+  type BackgroundAgent,
+} from './liveTasks';
 
 export interface TabQueueItem {
   id: string;
@@ -35,6 +40,22 @@ export interface TabSessionState {
   everSpawned: boolean;
   isTurning: boolean;
   hasPendingApproval: boolean;
+  /** Live shell tasks for this tab (toolCallId and terminalId alias the same record). */
+  activeTasks: Map<string, ActiveTask>;
+  terminalToTaskId: Map<string, string>;
+  toolCallToTaskId: Map<string, string>;
+  /** Background sub-agents — never mixed into the synchronous live-task bar. */
+  backgroundAgents: Map<string, BackgroundAgent>;
+  mcpConfigDirty: boolean;
+  consecutiveAutoRestarts: number;
+  lastModelId?: string;
+  lastTurnAt?: number;
+  lastEffort?: string;
+  recentFailures: number;
+  wasInterrupted: boolean;
+  lastComplexity?: number;
+  previousUsage?: { input: number; output: number; cacheRead: number };
+  mcpRestartWaitingForShells?: boolean;
 }
 
 export function createTabSessionState(input: {
@@ -60,6 +81,11 @@ export function createTabSessionState(input: {
     everSpawned: false,
     isTurning: false,
     hasPendingApproval: false,
+    ...createLiveTaskLedger(),
+    mcpConfigDirty: false,
+    consecutiveAutoRestarts: 0,
+    recentFailures: 0,
+    wasInterrupted: false,
   };
 }
 
@@ -136,7 +162,12 @@ export function shouldHibernateTab(input: {
 
 /** Transparent respawn needs the retained sessionId. */
 export function hibernateTab(state: TabSessionState): TabSessionState {
-  return { ...state, hibernated: true, isTurning: false };
+  const next = { ...state, hibernated: true, isTurning: false };
+  next.activeTasks.clear();
+  next.terminalToTaskId.clear();
+  next.toolCallToTaskId.clear();
+  next.backgroundAgents.clear();
+  return next;
 }
 
 export function markSpawned(state: TabSessionState, sessionId?: string): TabSessionState {

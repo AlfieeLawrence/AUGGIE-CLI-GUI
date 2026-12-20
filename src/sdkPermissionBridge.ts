@@ -157,6 +157,7 @@ type RuntimePrototype = {
 
 let handlerForNextClient: PermissionHandler | undefined;
 let terminalServiceForNextClient: TaskTerminalService | undefined;
+let tabIdForNextClient: string | undefined;
 let fsBridgeForNextClient: AcpFsBridge | undefined;
 let pendingBootstrap: SessionBootstrap = { mode: 'new' };
 let lastConfigOptions: SessionConfigOption[] = [];
@@ -206,6 +207,7 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
     const client = originalCreateClient.call(this, agent);
     const capturedHandler = handlerForNextClient;
     const terminals = terminalServiceForNextClient;
+    const tabId = tabIdForNextClient;
     const fsBridge = fsBridgeForNextClient;
     if (capturedHandler) {
       // Assisted/Strict/Autopilot come from getActivePermissionMode() (per open tab).
@@ -213,7 +215,8 @@ function installBridge(AuggieClass: typeof import('@augmentcode/auggie-sdk').Aug
       client.requestPermission = capturedHandler;
     }
     if (terminals) {
-      client.createTerminal = async (params) => terminals.createAcpTerminal(params);
+      client.createTerminal = async (params) =>
+        terminals.createAcpTerminal({ ...params, tabId });
       client.terminalOutput = async (params) => terminals.acpTerminalOutput(params.terminalId);
       client.waitForTerminalExit = async (params) => terminals.waitAcpTerminal(params.terminalId);
       client.killTerminal = async (params) => terminals.killAcpTerminal(params.terminalId);
@@ -436,11 +439,13 @@ export async function createAuggieWithPermissionHandler(
   terminalService?: TaskTerminalService,
   bootstrap: SessionBootstrap = { mode: 'new' },
   fsBridge?: AcpFsBridge,
+  tabId?: string,
 ): Promise<Auggie> {
   const { Auggie: AuggieClass } = await import('@augmentcode/auggie-sdk');
   installBridge(AuggieClass);
   handlerForNextClient = handler;
   terminalServiceForNextClient = terminalService;
+  tabIdForNextClient = tabId;
   fsBridgeForNextClient = fsBridge;
   setPendingSessionBootstrap(bootstrap);
   try {
@@ -448,6 +453,7 @@ export async function createAuggieWithPermissionHandler(
   } finally {
     handlerForNextClient = undefined;
     terminalServiceForNextClient = undefined;
+    tabIdForNextClient = undefined;
     fsBridgeForNextClient = undefined;
     pendingBootstrap = { mode: 'new' };
   }

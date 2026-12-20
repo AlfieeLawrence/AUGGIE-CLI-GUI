@@ -17,6 +17,7 @@ import {
   tickStallSilence,
   type StallTrackerState,
 } from './stallDetect';
+import { attachChildProcessLifecycle, isChildProcessLive } from './processLifecycle';
 
 export {
   formatCommandHeader,
@@ -107,7 +108,26 @@ export class TaskTerminalService {
         cwd?: string;
       }) => void)
     | undefined;
+  private onLifecycle:
+    | ((event: {
+        type: 'created' | 'output' | 'exited' | 'released' | 'announced' | 'status';
+        terminalId: string;
+        callId?: string;
+        command?: string;
+        chunk?: string;
+        tabId?: string;
+        tabLabel?: string;
+        code?: number | null;
+        signal?: NodeJS.Signals | null;
+        status?: string;
+        needsInteractiveTerminal?: boolean;
+        child?: ChildProcessWithoutNullStreams;
+      }) => void)
+    | undefined;
   private defaultTabLabel = '';
+  private defaultTabId = '';
+  /** Owning tab for each command/terminal id, so concurrent tabs stay isolated. */
+  private readonly tabByRecordId = new Map<string, string>();
   private stallTimers = new Map<string, ReturnType<typeof setInterval>>();
   /** Shared interactive recovery terminal (user-click only). */
   private interactiveTerminal: vscode.Terminal | undefined;
@@ -139,6 +159,54 @@ export class TaskTerminalService {
 
   setDefaultTabLabel(label: string): void {
     this.defaultTabLabel = (label || '').trim();
+  }
+
+  setDefaultTabId(tabId: string): void {
+    this.defaultTabId = (tabId || '').trim();
+  }
+
+  setLifecycleHandler(
+    handler:
+      | ((event: {
+          type: 'created' | 'output' | 'exited' | 'released' | 'announced' | 'status';
+          terminalId: string;
+          callId?: string;
+          command?: string;
+          chunk?: string;
+          tabId?: string;
+          tabLabel?: string;
+          code?: number | null;
+          signal?: NodeJS.Signals | null;
+          status?: string;
+          needsInteractiveTerminal?: boolean;
+          child?: ChildProcessWithoutNullStreams;
+        }) => void)
+      | undefined,
+  ): void {
+    this.onLifecycle = handler;
+  }
+
+  isProcessLive(id: string): boolean {
+    const rec = this.records.get(id);
+    return isChildProcessLive(rec?.child);
+  }
+
+  private rememberRecordTab(id: string, tabId?: string): void {
+    const owner = (tabId || this.defaultTabId || '').trim();
+    if (id && owner) this.tabByRecordId.set(id, owner);
+  }
+
+  private tabForRecord(id: string, tabId?: string): string | undefined {
+    return (tabId || this.tabByRecordId.get(id) || this.defaultTabId || '').trim() || undefined;
+  }
+
+  private emitLifecycle(
+    event: Parameters<NonNullable<TaskTerminalService['onLifecycle']>>[0],
+  ): void {
+    this.onLifecycle?.({
+      ...event,
+      tabId: this.tabForRecord(event.terminalId, event.tabId),
+    });
   }
 
   /** Feed buffered output from ACP tool_call_update (Auggie-internal bash). */
@@ -179,6 +247,14 @@ export class TaskTerminalService {
       this.beginLogCommand(rec);
     }
     const normalized = normalizePtyText(text);
+    this.emitLifecycle({
+      type: 'output',
+      terminalId: rec.terminalId,
+      command: rec.command,
+      chunk: text,
+      tabId: this.defaultTabId || undefined,
+      tabLabel: rec.tabLabel,
+    });
     rec.chunks.push(normalized);
     if (!rec.logBody) rec.logBody = [];
     rec.logBody.push(normalized);
@@ -248,6 +324,17 @@ export class TaskTerminalService {
           // ignore
         }
       }
+      this.emitLifecycle({
+        type: 'exited',
+        terminalId: rec.terminalId,
+        callId,
+        command: rec.command,
+        tabId: this.defaultTabId || undefined,
+        tabLabel: rec.tabLabel,
+        code: rec.exitCode ?? null,
+        status: mapped,
+        needsInteractiveTerminal: Boolean(rec.needsInteractiveTerminal),
+      });
     }
   }
 
@@ -422,6 +509,7 @@ export class TaskTerminalService {
     cwd?: string;
     env?: Array<{ name: string; value: string }>;
     tabLabel?: string;
+    tabId?: string;
   }): Promise<{ terminalId: string }> {
     const terminalId = `acp-term-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const commandLine = [params.command, ...(params.args ?? [])].join(' ');
@@ -438,6 +526,7 @@ export class TaskTerminalService {
       stall: createStallTracker(commandLine),
     };
     this.records.set(terminalId, rec);
+    this.rememberRecordTab(terminalId, params.tabId);
     this.beginLogCommand(rec);
     this.armStallTimer(rec);
 
@@ -456,17 +545,34 @@ export class TaskTerminalService {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     rec.child = child;
+    this.emitLifecycle({
+      type: 'created',
+      terminalId,
+      command: commandLine,
+      tabId: params.tabId || this.defaultTabId || undefined,
+      tabLabel: rec.tabLabel,
+      child,
+    });
 
     child.stdout.on('data', (d: Buffer) => this.appendOutput(terminalId, d.toString('utf8')));
     child.stderr.on('data', (d: Buffer) => this.appendOutput(terminalId, d.toString('utf8')));
-    child.on('close', (code) => {
+    attachChildProcessLifecycle(child, (info) => {
       rec.child = undefined;
-      this.markStatus(terminalId, code === 0 ? 'done' : 'error', code);
-    });
-    child.on('error', (err) => {
-      this.appendOutput(terminalId, `\n${err.message}\n`);
-      rec.child = undefined;
-      this.markStatus(terminalId, 'error', 1);
+      if (info.error) {
+        this.appendOutput(terminalId, `\n${info.error.message}\n`);
+      }
+      const failed = info.error || info.code !== 0;
+      this.markStatus(terminalId, failed ? 'error' : 'done', info.code);
+      this.emitLifecycle({
+        type: 'exited',
+        terminalId,
+        command: rec.command,
+        tabId: params.tabId || this.defaultTabId || undefined,
+        tabLabel: rec.tabLabel,
+        code: info.code,
+        signal: info.signal,
+        needsInteractiveTerminal: Boolean(rec.needsInteractiveTerminal),
+      });
     });
 
     // Never auto-show — shared Log receives the stream without stealing focus.
@@ -577,22 +683,48 @@ export class TaskTerminalService {
     const rec = this.records.get(terminalId);
     if (rec) {
       rec.child = undefined;
+      if (rec.status === 'running') {
+        this.markStatus(terminalId, 'killed', rec.exitCode ?? 1);
+      }
+      this.emitLifecycle({
+        type: 'released',
+        terminalId,
+        command: rec.command,
+        tabId: this.defaultTabId || undefined,
+        tabLabel: rec.tabLabel,
+        needsInteractiveTerminal: Boolean(rec.needsInteractiveTerminal),
+      });
+    } else {
+      this.emitLifecycle({
+        type: 'released',
+        terminalId,
+        tabId: this.defaultTabId || undefined,
+      });
     }
     return {};
   }
 
   /** Announce a tool bash command into the shared Log (no focus). */
-  announceCommand(callId: string, command: string, tabLabel?: string): void {
+  announceCommand(callId: string, command: string, tabLabel?: string, tabId?: string): void {
     this.ensureTask({
       callId,
       command,
       status: 'running',
       tabLabel: tabLabel || this.defaultTabLabel || undefined,
     });
+    this.rememberRecordTab(callId, tabId);
     const rec = this.records.get(callId)!;
     if (!rec.stall && command) rec.stall = createStallTracker(command);
     this.beginLogCommand(rec);
     this.armStallTimer(rec);
+    this.emitLifecycle({
+      type: 'announced',
+      terminalId: callId,
+      callId,
+      command,
+      tabId: this.defaultTabId || undefined,
+      tabLabel: rec.tabLabel,
+    });
   }
 
   getRecord(terminalId: string): CommandRecord | undefined {

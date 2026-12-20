@@ -13,6 +13,32 @@ export type { ThinkingEffort, StepKind, StepSummary, PermissionPreset, ToolDecis
 
 export type TurnStatus = 'idle' | 'running';
 
+/** Serializable live-task row for the expandable running-task bar. */
+export interface LiveTaskView {
+  id: string;
+  tabId: string;
+  toolCallId?: string;
+  terminalId?: string;
+  command: string;
+  status: 'running' | 'exited';
+  output: string;
+  startedAt: number;
+  needsInteractiveTerminal?: boolean;
+}
+
+export interface LiveTaskStateView {
+  tabId: string;
+  tasks: LiveTaskView[];
+  backgroundAgents: Array<{
+    id: string;
+    tabId: string;
+    label: string;
+    startedAt: number;
+  }>;
+  visible: boolean;
+  keepExpanded: boolean;
+}
+
 export type StepStatus = 'running' | 'done' | 'error' | 'pending_approval';
 
 /** Serializable subagent inspect-drawer payload (host → webview). */
@@ -48,7 +74,18 @@ export interface SlashCommandView {
   name: string;
   description: string;
   group: 'actions' | 'commands';
-  action?: 'new' | 'clear' | 'compact' | 'fork' | 'terminal' | 'export';
+  action?:
+    | 'new'
+    | 'clear'
+    | 'compact'
+    | 'fork'
+    | 'terminal'
+    | 'export'
+    | 'models'
+    | 'stats'
+    | 'diagnostics'
+    | 'open-config'
+    | 'refresh-models';
   takesArgs?: boolean;
   argumentHint?: string;
   /** `local` = 0 credits (GUI-only); `llm` = may use credits via ACP. */
@@ -281,9 +318,22 @@ export type WebviewToHostMessage =
       thinkingEffort?: ThinkingEffort;
       /** Client submit id for host-side dedupe of rapid Enter races. */
       submitId?: string;
+      retryStronger?: boolean;
+      continuation?: boolean;
     }
   | {
       type: 'turn:stop';
+    }
+  | {
+      type: 'turn:retryStronger';
+      tabId?: string;
+    }
+  | {
+      type: 'session:stats';
+    }
+  | {
+      type: 'mcp:restartContinue';
+      tabId?: string;
     }
   | {
       /** Restart the active tab's auggie --acp process + MCP servers (session retained). */
@@ -375,6 +425,7 @@ export type WebviewToHostMessage =
       type: 'attach:quick';
       op: 'menu' | 'currentFile' | 'currentSelection' | 'search';
       query?: string;
+      tabId?: string;
     }
   | {
       /** Open native vscode.diff for a pending review file. */
@@ -429,7 +480,18 @@ export type WebviewToHostMessage =
   | {
       /** Execute a built-in GUI slash action. */
       type: 'slash:action';
-      action: 'new' | 'clear' | 'compact' | 'fork' | 'terminal' | 'export';
+      action:
+        | 'new'
+        | 'clear'
+        | 'compact'
+        | 'fork'
+        | 'terminal'
+        | 'export'
+        | 'models'
+        | 'stats'
+        | 'diagnostics'
+        | 'open-config'
+        | 'refresh-models';
     }
   | {
       type: 'config:set';
@@ -473,6 +535,7 @@ export type HostToWebviewMessage =
     }
   | {
       type: 'attachment:staged';
+      tabId?: string;
       attachment: {
         id: string;
         name: string;
@@ -483,6 +546,7 @@ export type HostToWebviewMessage =
     }
   | {
       type: 'attachments:staged';
+      tabId?: string;
       attachments: Array<{
         id: string;
         name: string;
@@ -595,6 +659,7 @@ export type HostToWebviewMessage =
   | {
       type: 'files:picked';
       files: string[];
+      tabId?: string;
     }
   | {
       type: 'error:banner';
@@ -617,11 +682,30 @@ export type HostToWebviewMessage =
       message?: string;
     }
   | {
+      type: 'composer:prefill';
+      text: string;
+    }
+  | {
+      type: 'session:statsCard';
+      text: string;
+    }
+  | {
+      type: 'mcp:restartBanner';
+      tabId: string;
+      message: string;
+      canRestart: boolean;
+    }
+  | {
+      type: 'queue:drain';
+      tabId: string;
+    }
+  | {
       /** Cmd/Ctrl+L selection attachment: chip + selected line slice only. */
       type: 'composer:attachSelection';
       chip: string;
       selectedText: string;
       lineCount: number;
+      tabId?: string;
     }
   | {
       type: 'models:catalog';
@@ -664,6 +748,15 @@ export type HostToWebviewMessage =
       showRefresh?: boolean;
       /** Full per-tab handoff map so the webview never leaks banners across tabs. */
       handedOffTabIds?: string[];
+    }
+  | {
+      /** Per-tab live running-task bar. Webview ignores mismatched tabId. */
+      type: 'liveTask:state';
+      tabId: string;
+      tasks: LiveTaskView[];
+      backgroundAgents: LiveTaskStateView['backgroundAgents'];
+      visible: boolean;
+      keepExpanded: boolean;
     };
 
 export type ExtensionMessage = WebviewToHostMessage | HostToWebviewMessage;
