@@ -14,6 +14,7 @@ import {
   allowToolInWorkspaceLocal,
   listLocalToolPermissions,
   loadAugmentSettings,
+  parseJsonc,
   normalizeToolPermissions,
   readJsoncFile,
   removeLocalToolPermission,
@@ -94,7 +95,6 @@ import {
   selectLiveTask,
   LiveOutputGate,
 } from './activeTasks';
-import { clearTabSessionScopedAllows, tabScopedLogPaths } from './tabSession';
 import { isAllowedOutputPath, startSubagentOutputTail } from './subagentOutputTail';
 import { ThreadApprovalsRegistry } from './pendingApprovals';
 import {
@@ -107,7 +107,59 @@ import {
 } from './openTabPrefs';
 import { runAuggie } from './cli';
 import { resumeTargetForThread } from './sessionFiles';
+import {
+  appendTaskOutput,
+  completeActiveTask,
+  isBackgroundAgentLaunch,
+  linkTerminalId,
+  markTaskInteractive,
+  noteBackgroundAgent,
+  noteShellToolCall,
+  noteTerminalCreate,
+  snapshotLiveTasks,
+  sweepDeadTasks,
+} from './liveTasks';
+import { isChildProcessLive } from './processLifecycle';
+import { hostAttachMenuShouldAutoAttach } from './attachMenu';
 import { SessionService } from './sessionService';
+import {
+  buildModelRegistry,
+  formatEstimatedCost,
+  estimateCostUsd,
+  expandModelsGuidePrompt,
+  guideStaleness,
+  isModelUnauthorizedError,
+  loadModelsGuide,
+  MODELS_GUIDE_UPDATE_PROMPT,
+  nextFallbackAfterDisabled,
+  pruneOrgDisabled,
+  renderRegistryMarkdown,
+  type AutoRoutingSettings,
+  type OrgDisabledRecord,
+  type PreferredFamily,
+  type RegistryTier,
+} from './modelRegistry';
+import {
+  clampEffortToSelectable,
+  explainRoute,
+  oneTierHigher,
+  pickRegistryModel,
+  shouldHoldWarmModel,
+  stripRoutingNudge,
+  tierForProfile,
+  type EffortIntent,
+} from './autoRouter';
+import {
+  decideMcpRestart,
+  isMcpCliMutation,
+  isMcpConfigPath,
+  noteAutoRestart,
+  noteManualUserPrompt,
+  validateJsonConfig,
+} from './mcpRestart';
+import { clearTabSessionScopedAllows, ensureTabLogDir, tabScopedLogPaths } from './tabSession';
+import { flattenSelectValues, resolveConfigTargets } from './configOptions';
+import { getLastSessionConfigOptions } from './sdkPermissionBridge';
 import {
   checkAuggieCliUpdate,
   statusFromCache,
@@ -257,6 +309,11 @@ function newTabTurnCtx(turnId = ''): TabTurnCtx {
   };
 }
 
+function csvCell(value: string): string {
+  if (/[",\n]/.test(value)) return `"${value.replace(/"/g, '""')}"`;
+  return value;
+}
+
 export class ChatViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = 'auggieChat.sidebarView';
 
@@ -378,6 +435,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       });
     });
     this.terminals.setStallHandler((info) => {
+      const tabId = this.activeThreadId;
+      if (tabId && info.needsInteractiveTerminal) {
+        const state = this.tabSessions.getState(tabId);
+        if (state) markTaskInteractive(state.liveTaskLedger, info.terminalId, true);
+        this.pushLiveTaskState(tabId);
+      }
       this.post({
         type: 'step:update',
         callId: info.terminalId,
@@ -395,6 +458,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         threadId: this.activeThreadId,
       });
     });
+    this.terminals.setLifecycleHandler((event) => this.handleTerminalLifecycle(event));
+    this.tabSessions.setOnHibernated((tabId) => this.sweepAndPushLiveTasks(tabId));
+    this.watchModelGuidesAndMcpConfig();
     this.legacyTransport.setTerminalService(this.terminals);
     this.readOnlyTabIds = new Set(
       context.workspaceState.get<string[]>(READ_ONLY_TABS_KEY, []).filter(Boolean),
@@ -860,6 +926,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       chip: att.chip,
       selectedText: att.selectedText,
       lineCount: att.lineCount,
+      tabId: this.activeThreadId,
     });
   }
 
@@ -1005,7 +1072,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private async retryStronger(): Promise<void> {
+    const threadId = this.activeThreadId;
+    if (!threadId || this.isTabTurning(threadId)) return;
+    const thread = this.resolveThread(threadId);
+    const lastUser = [...(thread?.messages ?? [])].reverse().find((message) => message.role === 'user');
+    if (!lastUser?.text) return;
+    await this.handleSend({
+      type: 'turn:send',
+      text: lastUser.text,
+      attachedFiles: [],
+      manualModel: this.openTabPrefs.get(threadId)?.model || this.activeModel,
+      retryStronger: true,
+    });
+  }
+
   async reloadSession(): Promise<void> {
+    void this.context.workspaceState.update(this.orgDisabledKey, []);
     void vscode.window.setStatusBarMessage('Auggie: Reloading session…', 2500);
     this.ready = false;
     this.startPromise = undefined;
@@ -1220,6 +1303,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       model: model && !isVirtualAutoModel(model) ? model : undefined,
       thinking: effort || undefined,
       permissionPreset: prefs?.permissionMode ?? this.permissionPreset,
+      allowIndexing:
+        vscode.workspace.getConfiguration('auggie').get<boolean>('allowIndexing') ?? true,
+      enforceCliAskPermissions:
+        vscode.workspace.getConfiguration('auggie').get<boolean>('enforceCliAskPermissions') ?? true,
       // Thread binding is authoritative; manager state is the fallback (e.g. hibernated tab).
       sessionId: resumeTargetForThread(thread?.nativeSessionId) ?? resumeTargetForThread(state?.sessionId),
       tabTitle: (thread?.title || state?.title || 'Chat').trim() || 'Chat',
@@ -1229,6 +1316,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   /** Wire terminal/review bridges + stamped handlers on a freshly created transport shell. */
   private configureTabTransport(threadId: string, transport: AcpTransport): void {
+    this.terminals.setDefaultTabId(threadId);
     transport.setTerminalService(this.terminals);
     transport.setReviewFsBridge({
       readTextFile: (params) =>
@@ -1473,6 +1561,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.refreshMcp();
       await this.refreshSessions();
       this.pushTabAttention(true);
+      this.sweepAndPushLiveTasks(threadId);
       this.postTurnState('idle');
       void vscode.window.setStatusBarMessage('Auggie: Agent restarted', 2500);
     } catch (err) {
@@ -1841,6 +1930,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'turn:send':
           await this.handleSend(msg);
           break;
+        case 'turn:retryStronger':
+          await this.retryStronger();
+          break;
+        case 'session:stats':
+          await this.showSessionStats();
+          break;
+        case 'mcp:restartContinue':
+          await this.restartActiveAgentAndMcps();
+          if (this.activeThreadId) {
+            const st = this.tabSessions.getState(this.activeThreadId);
+            if (st) st.mcpConfigDirty = false;
+            if (st && st.pendingQueue.length > 0) {
+              this.post({ type: 'queue:drain', tabId: this.activeThreadId });
+            } else {
+              await this.tabSessions.getTransport(this.activeThreadId)?.sendTurn(
+                `mcp-continue-${Date.now()}`,
+                'Continue',
+              );
+            }
+          }
+          break;
         case 'turn:stop': {
           // Stop only the visible tab's turn — other tabs keep running.
           const stopId = this.activeThreadId;
@@ -1852,6 +1962,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           tabTransport?.cancelAllPendingPermissions();
           await tabTransport?.stop();
           if (stopId) {
+            const stopped = this.tabSessions.getState(stopId);
+            if (stopped) stopped.wasInterrupted = true;
             const ctx = this.turnCtx(stopId);
             await this.attributeReview(stopId, async () => {
               await this.review?.endTurn([...ctx.editPaths]);
@@ -1859,6 +1971,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             ctx.editPaths.clear();
             this.finalizeAssistantTurn(stopId);
             this.tabSessions.setTurning(stopId, false);
+            this.sweepAndPushLiveTasks(stopId);
           }
           this.post({ type: 'approval:clear' });
           this.syncApprovalsForActiveThread();
@@ -1985,6 +2098,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.syncActiveTabId(msg.threadId);
           this.tabSessions.touch(msg.threadId);
           this.pushTabAttention();
+          this.pushLiveTaskState(msg.threadId);
           void this.refreshStats().then(() =>
             this.postTurnState(this.isTabTurning(this.activeThreadId) ? 'running' : 'idle'),
           );
@@ -2004,6 +2118,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.post({ type: 'error:banner', message, recoverable: true });
+      this.sweepAndPushLiveTasks(this.activeThreadId);
       this.postTurnState('idle');
     }
   }
@@ -2011,6 +2126,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private async handleSend(msg: Extract<WebviewToHostMessage, { type: 'turn:send' }>): Promise<void> {
     // Credit safety: local GUI slash actions never reach ACP session/prompt.
     const leading = parseLeadingSlashCommand(msg.text || '');
+    if (
+      leading &&
+      (leading.name.toLowerCase() === 'refresh-models' || leading.name.toLowerCase() === 'update-models')
+    ) {
+      await this.refreshModelsGuide(leading.rest);
+      return;
+    }
     if (leading && isLocalSlashAction(leading.name)) {
       const action = routeLocalSlash(leading.name);
       if (action === 'restart-mcp') {
@@ -2087,6 +2209,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     } catch (err) {
       this.tabSessions.setTurning(threadId, false);
       this.pushTabAttention();
+      this.sweepAndPushLiveTasks(threadId);
       throw err;
     }
     try {
@@ -2095,6 +2218,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // Safety net for early returns / throws (the happy path already cleared it).
       this.tabSessions.setTurning(threadId, false);
       this.pushTabAttention();
+      this.sweepAndPushLiveTasks(threadId);
     }
   }
 
@@ -2180,6 +2304,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       telemetry: routerTelemetry,
     });
 
+    const tabStateForPrompt = this.tabSessions.getState(threadId);
+    if (tabStateForPrompt && !msg.continuation) {
+      const reset = noteManualUserPrompt(tabStateForPrompt);
+      tabStateForPrompt.consecutiveAutoRestarts = reset.consecutiveAutoRestarts;
+      tabStateForPrompt.wasInterrupted = false;
+    }
+    const adaptive = this.applyAdaptiveAutoRoute(
+      threadId,
+      msg.text,
+      decision,
+      autoProfile,
+      detectHasImages(msg.attachedFiles, msg.text),
+      Boolean(msg.retryStronger),
+    );
+    decision = adaptive.decision;
+    msg = { ...msg, text: adaptive.promptText };
+
     const gate = evaluateSendRouteDecision(decision);
     if (gate.abort) {
       if (gate.allExcluded) {
@@ -2215,6 +2356,35 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         persistThinkingHint: !autoProfile,
       },
     );
+    if (
+      autoProfile &&
+      !switchResult.switched &&
+      decision.model &&
+      isModelUnauthorizedError(`${switchResult.error || ''} ${switchResult.reason || ''}`)
+    ) {
+      this.markOrgDisabled(decision.model);
+      const { models } = this.currentRegistry();
+      const fallback = nextFallbackAfterDisabled(
+        models,
+        decision.model,
+        this.readAutoRoutingSettings().preferredFamily,
+      );
+      if (fallback) {
+        const retrySwitch = await tabTransport.setModelBeforeTurn(
+          fallback.acpValue,
+          thinkingForAcp,
+          { allowRespawn: false, persistThinkingHint: false },
+        );
+        if (retrySwitch.switched) {
+          decision = {
+            ...decision,
+            model: fallback.acpValue,
+            reason: `${decision.reason || ''} · org-disabled fallback`.trim(),
+          };
+          switchResult = retrySwitch;
+        }
+      }
+    }
     // Keep the tab on Auto when routing; only pin concrete picks into activeModel.
     if (!autoProfile) {
       this.activeModel = decision.model;
@@ -2349,7 +2519,33 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await tabTransport.sendTurn(turnId, prompt, { expectedSessionId });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const failoverDecision = await this.maybeFailoverAndRetry({
+      let orgFallbackRetried = false;
+      if (autoProfile && isModelUnauthorizedError(message) && decision.model) {
+        this.markOrgDisabled(decision.model);
+        const fallback = nextFallbackAfterDisabled(
+          this.currentRegistry().models,
+          decision.model,
+          this.readAutoRoutingSettings().preferredFamily,
+        );
+        if (fallback && !this.turnCtx(threadId).hasAssistantText) {
+          const fallbackSwitch = await tabTransport.setModelBeforeTurn(fallback.acpValue, thinkingForAcp, {
+            allowRespawn: false,
+            persistThinkingHint: false,
+          });
+          if (fallbackSwitch.switched) {
+            try {
+              await tabTransport.sendTurn(turnId, prompt, { expectedSessionId });
+              decision = { ...decision, model: fallback.acpValue };
+              orgFallbackRetried = true;
+            } catch {
+              orgFallbackRetried = false;
+            }
+          } else if (isModelUnauthorizedError(`${fallbackSwitch.error || ''} ${fallbackSwitch.reason || ''}`)) {
+            this.markOrgDisabled(fallback.acpValue);
+          }
+        }
+      }
+      const failoverDecision = orgFallbackRetried ? undefined : await this.maybeFailoverAndRetry({
         autoProfile,
         threadId,
         turnId,
@@ -2370,9 +2566,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.lastResolvedModelId = decision.model;
         turn.model = decision.model;
         turn.routeReason = decision.reason;
-      } else {
+      } else if (!orgFallbackRetried) {
         acpLog.warn('sendTurn blocked / failed', { threadId, expectedSessionId, message });
         this.post({ type: 'error:banner', message, recoverable: true });
+        const failedState = this.tabSessions.getState(threadId);
+        if (failedState) failedState.recentFailures += 1;
         if (decision.model) {
           recordModelLatency(decision.model, {
             latencyMs: Math.max(0, Date.now() - turn.startedAtMs),
@@ -2391,6 +2589,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.lastAssistantTimestampMs = Date.now();
       }
       this.finalizeAssistantTurn(threadId);
+      for (const edited of turn.editPaths) {
+        if (this.isTrackedMcpConfig(edited)) {
+          const editedState = this.tabSessions.getState(threadId);
+          if (editedState) editedState.mcpConfigDirty = true;
+        }
+      }
       await this.attributeReview(threadId, async () => {
         await this.review?.endTurn([...turn.editPaths]);
       });
@@ -2406,10 +2610,96 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         nativeId ?? this.resolveThread(threadId)?.nativeSessionId,
       );
       this.tabSessions.setTurning(threadId, false);
+      this.sweepAndPushLiveTasks(threadId);
+      const memory = this.tabSessions.getState(threadId);
+      if (memory) {
+        memory.lastModelId = decision.model;
+        memory.lastTurnAt = Date.now();
+        memory.lastEffort = decision.thinking;
+        memory.lastComplexity =
+          decision.complexity === 'heavy'
+            ? 3
+            : decision.complexity === 'complex'
+              ? 2
+              : decision.complexity === 'standard'
+                ? 1
+                : 0;
+        if (turn.assistant.trim()) memory.recentFailures = 0;
+      }
+      let usageTotals = this.sessionTotals;
+      if (this.activeThreadId === threadId) {
+        await this.refreshStats({ preferAcpUsage: tabTransport.didReportUsageThisTurn });
+        usageTotals = this.sessionTotals;
+      } else {
+        try {
+          const sessionId = this.resolveThread(threadId)?.nativeSessionId;
+          const telem = await resolveSessionTelemetry({
+            sessionId: resumeTargetForThread(sessionId),
+            modelId: decision.model,
+            auggiePath: vscode.workspace.getConfiguration('auggieChat').get<string>('auggiePath') || 'auggie',
+            cwd: this.workspaceRoot(),
+          });
+          usageTotals = telem.sessionTotals;
+        } catch {
+          usageTotals = undefined;
+        }
+      }
+      const registryModel = this.currentRegistry().models.find(
+        (model) =>
+          model.acpValue === decision.model ||
+          model.id === decision.model ||
+          model.normalizedId === decision.model.replace(/^augment\//i, '').toLowerCase(),
+      );
+      const sessionCostUsd = registryModel && usageTotals
+        ? estimateCostUsd({
+            model: registryModel,
+            inputTokens: usageTotals.input,
+            cachedInputTokens: usageTotals.cacheRead,
+            outputTokens: usageTotals.output,
+          })
+        : undefined;
+      const previousUsage = memory?.previousUsage;
+      const turnInput = usageTotals
+        ? Math.max(0, usageTotals.input - (previousUsage?.input ?? 0))
+        : undefined;
+      const turnOutput = usageTotals
+        ? Math.max(0, usageTotals.output - (previousUsage?.output ?? 0))
+        : undefined;
+      const turnCached = usageTotals
+        ? Math.max(0, usageTotals.cacheRead - (previousUsage?.cacheRead ?? 0))
+        : undefined;
+      const estimatedCostUsd = registryModel && usageTotals
+        ? estimateCostUsd({
+            model: registryModel,
+            inputTokens: turnInput,
+            cachedInputTokens: turnCached,
+            outputTokens: turnOutput,
+          })
+        : undefined;
+      if (memory && usageTotals) {
+        memory.previousUsage = {
+          input: usageTotals.input,
+          output: usageTotals.output,
+          cacheRead: usageTotals.cacheRead,
+        };
+      }
+      if (this.activeThreadId === threadId) {
+        this.estimatedCostLabel =
+          usageTotals && (usageTotals.input > 0 || usageTotals.output > 0)
+            ? formatEstimatedCost(sessionCostUsd)
+            : undefined;
+      }
+      this.appendTurnEvent(
+        threadId,
+        decision.model,
+        registryModel?.tier || String(decision.tier ?? ''),
+        decision.thinking || '',
+        estimatedCostUsd,
+      );
+      await this.maybeHandleMcpChange(threadId);
       this.pushTabAttention();
       this.pushThreads();
       if (this.activeThreadId === threadId) {
-        await this.refreshStats({ preferAcpUsage: tabTransport.didReportUsageThisTurn });
         this.post({ type: 'composer:hint' });
         this.postTurnState('idle', decision.reason);
       }
@@ -2738,6 +3028,128 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  private ensureTabLedger(tabId: string) {
+    return this.tabSessions.ensureState({
+      tabId,
+      workspaceRoot: this.workspaceRoot() || '',
+    });
+  }
+
+  private refreshTaskProcs(tabId: string): void {
+    const state = this.tabSessions.getState(tabId);
+    if (!state) return;
+    for (const task of state.liveTaskLedger.activeTasks.values()) {
+      const recId = task.terminalId || task.id;
+      const rec = this.terminals.getRecord(recId) || this.terminals.getRecord(task.toolCallId || '');
+      if (rec) {
+        task.proc = rec.child
+          ? {
+              exitCode: rec.child.exitCode,
+              signalCode: rec.child.signalCode,
+              killed: rec.child.killed,
+            }
+          : null;
+      }
+      if (rec?.needsInteractiveTerminal) task.needsInteractiveTerminal = true;
+      if (rec?.command && !task.command) task.command = rec.command;
+      if (rec?.chunks?.length) {
+        const joined = rec.chunks.join('');
+        if (joined.length >= task.output.length) {
+          task.output = joined.slice(-16_384);
+        }
+      }
+    }
+  }
+
+  private pushLiveTaskState(tabId: string | undefined): void {
+    const id = String(tabId || '').trim();
+    if (!id) return;
+    const state = this.tabSessions.getState(id);
+    if (!state) {
+      if (id === this.activeThreadId) {
+        this.post({
+          type: 'liveTask:state',
+          tabId: id,
+          tasks: [],
+          backgroundAgents: [],
+          visible: false,
+          keepExpanded: false,
+        });
+      }
+      return;
+    }
+    this.refreshTaskProcs(id);
+    const snap = snapshotLiveTasks(state.liveTaskLedger, id);
+    if (id === this.activeThreadId) {
+      this.post({ type: 'liveTask:state', ...snap });
+    }
+  }
+
+  private sweepAndPushLiveTasks(tabId: string | undefined): void {
+    const id = String(tabId || '').trim();
+    if (!id) return;
+    const state = this.tabSessions.getState(id);
+    if (!state) {
+      this.pushLiveTaskState(id);
+      return;
+    }
+    this.refreshTaskProcs(id);
+    sweepDeadTasks(state.liveTaskLedger, (task) => isChildProcessLive(task.proc ?? null));
+    this.pushLiveTaskState(id);
+  }
+
+  private handleTerminalLifecycle(event: {
+    type: 'created' | 'output' | 'exited' | 'released' | 'announced' | 'status';
+    terminalId: string;
+    callId?: string;
+    command?: string;
+    chunk?: string;
+    tabId?: string;
+    tabLabel?: string;
+    code?: number | null;
+    signal?: NodeJS.Signals | null;
+    status?: string;
+    needsInteractiveTerminal?: boolean;
+    child?: { exitCode: number | null; signalCode: NodeJS.Signals | null; killed: boolean };
+  }): void {
+    const tabId = (event.tabId || this.activeThreadId || '').trim();
+    if (!tabId) return;
+    const state = this.ensureTabLedger(tabId);
+    if (event.type === 'announced' && event.command) {
+      noteShellToolCall(state.liveTaskLedger, {
+        tabId,
+        toolCallId: event.callId || event.terminalId,
+        command: event.command,
+      });
+    } else if (event.type === 'created') {
+      noteTerminalCreate(state.liveTaskLedger, {
+        tabId,
+        terminalId: event.terminalId,
+        command: event.command || '',
+        proc: event.child ?? null,
+      });
+    } else if (event.type === 'output' && event.chunk) {
+      appendTaskOutput(state.liveTaskLedger, event.terminalId, event.chunk);
+      if (event.callId) appendTaskOutput(state.liveTaskLedger, event.callId, event.chunk);
+    } else if (event.type === 'exited' || event.type === 'released') {
+      if (event.needsInteractiveTerminal) {
+        markTaskInteractive(state.liveTaskLedger, event.terminalId, true);
+      }
+      completeActiveTask(state.liveTaskLedger, event.terminalId, {
+        needsInteractiveTerminal: event.needsInteractiveTerminal,
+      });
+      if (state.mcpRestartWaitingForShells && !state.isTurning) {
+        void this.maybeHandleMcpChange(tabId);
+      }
+      if (event.callId && event.callId !== event.terminalId) {
+        completeActiveTask(state.liveTaskLedger, event.callId, {
+          needsInteractiveTerminal: event.needsInteractiveTerminal,
+        });
+      }
+    }
+    this.pushLiveTaskState(tabId);
+  }
+
   private handleStepEvent(event: {
     callId: string;
     status: import('./types').StepStatus;
@@ -2748,6 +3160,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     toolName?: string;
     argsPreview?: string;
     terminalId?: string;
+    output?: string;
     subagent?: import('./stepSummary').StepSubagentMeta;
   }, ownerThreadId: string): void {
     const ctx = this.turnCtx(ownerThreadId);
@@ -2764,8 +3177,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (ctx.turnId) {
       this.threads.setTurnSteps(ownerThreadId, ctx.turnId, [...ctx.steps.values()]);
     }
+    this.noteLiveTaskFromStep(event, ownerThreadId);
+    if (event.command && isMcpCliMutation(event.command)) {
+      const mcpState = this.tabSessions.getState(ownerThreadId);
+      if (mcpState) mcpState.mcpConfigDirty = true;
+    }
     if (ownerThreadId !== this.activeThreadId) {
       // Background tab: steps persist to the store; no live DOM updates.
+      this.pushLiveTaskState(ownerThreadId);
       return;
     }
     this.post({
@@ -2779,6 +3198,59 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       terminalId: event.terminalId || step.terminalId,
       subagent: step.subagent,
     });
+    this.pushLiveTaskState(ownerThreadId);
+  }
+
+  private noteLiveTaskFromStep(
+    event: {
+      callId: string;
+      status: import('./types').StepStatus;
+      label: string;
+      command?: string;
+      kind?: import('./stepSummary').StepKind;
+      toolName?: string;
+      terminalId?: string;
+      output?: string;
+      subagent?: import('./stepSummary').StepSubagentMeta;
+    },
+    tabId: string,
+  ): void {
+    const state = this.ensureTabLedger(tabId);
+    if (
+      event.subagent ||
+      event.kind === 'agent' ||
+      isBackgroundAgentLaunch({
+        kind: event.kind,
+        label: event.label,
+        output: event.output,
+        toolName: event.toolName,
+      })
+    ) {
+      noteBackgroundAgent(state.liveTaskLedger, {
+        id: event.callId,
+        tabId,
+        label: event.label,
+      });
+      return;
+    }
+    if (event.command && event.status === 'running') {
+      noteShellToolCall(state.liveTaskLedger, {
+        tabId,
+        toolCallId: event.callId,
+        command: event.command,
+        output: event.output,
+        kind: event.kind,
+        label: event.label,
+        toolName: event.toolName,
+      });
+    }
+    if (event.terminalId && event.terminalId.startsWith('acp-term-')) {
+      linkTerminalId(state.liveTaskLedger, event.callId, event.terminalId);
+    }
+    if (event.status === 'done' || event.status === 'error') {
+      completeActiveTask(state.liveTaskLedger, event.callId);
+      if (event.terminalId) completeActiveTask(state.liveTaskLedger, event.terminalId);
+    }
   }
 
   private finalizeAssistantTurn(threadId: string | undefined = this.activeThreadId): void {
@@ -2862,6 +3334,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           await compactTransport.sendTurn(turnId, '/compact');
         } finally {
           await this.refreshStats();
+          if (compactThreadId) this.sweepAndPushLiveTasks(compactThreadId);
           this.postTurnState('idle');
         }
         break;
@@ -2871,11 +3344,453 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private readonly orgDisabledKey = 'auggieChat.orgDisabledModels';
+  private estimatedCostLabel: string | undefined;
+
+  private readOrgDisabled(): OrgDisabledRecord[] {
+    return pruneOrgDisabled(
+      this.context.workspaceState.get<OrgDisabledRecord[]>(this.orgDisabledKey, []),
+    );
+  }
+
+  private markOrgDisabled(modelId: string): void {
+    const next = this.readOrgDisabled().filter(
+      (record) => record.modelId.toLowerCase() !== modelId.toLowerCase(),
+    );
+    next.push({ modelId, disabledAt: Date.now() });
+    void this.context.workspaceState.update(this.orgDisabledKey, next);
+  }
+
+  private readAutoRoutingSettings(): AutoRoutingSettings {
+    const cfg = vscode.workspace.getConfiguration('auggie.autoRouting');
+    const family = cfg.get<string>('preferredFamily') || 'auto';
+    return {
+      tierOverrides: cfg.get<Record<string, RegistryTier>>('tierOverrides') ?? {},
+      excludeModels: cfg.get<string[]>('excludeModels') ?? [],
+      preferredFamily: (['auto', 'claude', 'gpt', 'gemini'].includes(family)
+        ? family
+        : 'auto') as PreferredFamily,
+    };
+  }
+
+  private currentRegistry() {
+    const loaded = loadModelsGuide({ workspaceRoot: this.workspaceRoot() });
+    const targets = resolveConfigTargets(getLastSessionConfigOptions());
+    const acpValues = flattenSelectValues(targets.modelOption).map((entry) => entry.value);
+    const models = buildModelRegistry({
+      liveModels: this.catalog.models.map((model) => ({
+        id: model.id,
+        provider: model.provider,
+        selectableEffortLevels: model.effortLevels,
+        label: model.label,
+      })),
+      acpValues: acpValues.length ? acpValues : undefined,
+      guide: loaded.guide,
+      settings: this.readAutoRoutingSettings(),
+      orgDisabled: this.readOrgDisabled(),
+      contextTokens: this.contextUsed,
+    });
+    return { models, loaded };
+  }
+
+  async inspectAutoTiers(): Promise<void> {
+    const { models, loaded } = this.currentRegistry();
+    const stale = guideStaleness({
+      guide: loaded.guide,
+      liveIds: this.catalog.models.map((model) => model.id),
+    });
+    let markdown = renderRegistryMarkdown({
+      models,
+      preferredFamily: this.readAutoRoutingSettings().preferredFamily,
+      staleReasons: [...stale.reasons, ...(loaded.warning ? [loaded.warning] : [])],
+    });
+    const globalGuide = path.join(os.homedir(), '.augment', 'models-guide.md');
+    const guideMissing = !fs.existsSync(globalGuide);
+    if (guideMissing) {
+      markdown += '\n## Generate the models guide\n\n`~/.augment/models-guide.md` is not on this device. Built-in heuristics are in use.\n\n[Run /refresh-models](command:auggieChat.refreshModelsGuide)\n';
+    }
+    const doc = await vscode.workspace.openTextDocument({ content: markdown, language: 'markdown' });
+    await vscode.window.showTextDocument(doc, { preview: true });
+    await vscode.commands.executeCommand('markdown.showPreview', doc.uri);
+    if (guideMissing) {
+      void vscode.window.showInformationMessage(
+        'Auggie: ~/.augment/models-guide.md is missing. Built-in heuristics are in use.',
+        'Run /refresh-models',
+      ).then((choice) => {
+        if (choice === 'Run /refresh-models') void this.refreshModelsGuide();
+      });
+    }
+  }
+
+  async refreshModelsGuide(args = ''): Promise<void> {
+    const templatePath = this.context.asAbsolutePath('resources/prompts/update-models-guide.md');
+    let template = MODELS_GUIDE_UPDATE_PROMPT + '\n\nAdditional notes or preferred family:\n$ARGUMENTS';
+    try {
+      if (fs.existsSync(templatePath)) template = fs.readFileSync(templatePath, 'utf8');
+    } catch {
+      // Fall back to the built-in template text if the bundled file cannot be read.
+    }
+    const prompt = expandModelsGuidePrompt(template, args);
+    if (this.activeThreadId && this.isTabBusy(this.activeThreadId)) {
+      await this.newTask();
+    } else if (!this.activeThreadId) {
+      await this.newTask();
+    }
+    await this.handleSend({
+      type: 'turn:send',
+      text: prompt,
+      attachedFiles: [],
+      manualModel: this.openTabPrefs.get(this.activeThreadId || '')?.model || this.activeModel,
+    });
+  }
+
+  async showSessionStats(): Promise<void> {
+    const sessionId =
+      this.resolveThread(this.activeThreadId)?.nativeSessionId || this.activeSessionId;
+    const args = ['session', 'stats', '--json'];
+    if (sessionId) args.splice(2, 0, sessionId);
+    try {
+      const result = await runAuggie(args, {
+        cwd: this.workspaceRoot(),
+        auggiePath: vscode.workspace.getConfiguration('auggieChat').get<string>('auggiePath') || 'auggie',
+        timeoutMs: 20_000,
+      });
+      const body = result.stdout.trim() || result.stderr.trim() || 'No session stats returned.';
+      let pretty = body;
+      try {
+        pretty = JSON.stringify(JSON.parse(body), null, 2);
+      } catch {
+        // keep raw output
+      }
+      this.post({
+        type: 'session:statsCard',
+        text: `Session stats${sessionId ? ` · ${sessionId}` : ''}\n\n${pretty}`,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'session:statsCard', text: `Session stats failed: ${message}` });
+    }
+  }
+
+  async runStartupDiagnostics(): Promise<void> {
+    const result = await runAuggie(['--check-startup'], {
+      cwd: this.workspaceRoot(),
+      auggiePath: vscode.workspace.getConfiguration('auggieChat').get<string>('auggiePath') || 'auggie',
+      timeoutMs: 60_000,
+    });
+    const body = result.stdout.trim() || result.stderr.trim() || '{}';
+    let pretty = body;
+    try {
+      pretty = JSON.stringify(JSON.parse(body), null, 2);
+    } catch {
+      // keep raw
+    }
+    const doc = await vscode.workspace.openTextDocument({ content: pretty, language: 'json' });
+    await vscode.window.showTextDocument(doc, { preview: false });
+  }
+
+  async openConfigQuickPick(): Promise<void> {
+    const root = this.workspaceRoot();
+    const home = os.homedir();
+    const threadId = this.activeThreadId;
+    const sessionId = threadId ? this.resolveThread(threadId)?.nativeSessionId : undefined;
+    const events = threadId
+      ? tabScopedLogPaths(this.context.globalStorageUri.fsPath, threadId, sessionId).eventsCsv
+      : undefined;
+    const choices = [
+      { label: '~/.augment/settings.json', file: path.join(home, '.augment', 'settings.json') },
+      ...(root
+        ? [{ label: '.augment/settings.json', file: path.join(root, '.augment', 'settings.json') }]
+        : []),
+      { label: '~/.augment/models-guide.md', file: path.join(home, '.augment', 'models-guide.md') },
+      ...(events ? [{ label: "Current tab's events.csv", file: events }] : []),
+    ];
+    const pick = await vscode.window.showQuickPick(choices, { title: 'Open config' });
+    if (!pick) return;
+    if (!fs.existsSync(pick.file)) {
+      fs.mkdirSync(path.dirname(pick.file), { recursive: true });
+      fs.writeFileSync(pick.file, pick.file.endsWith('.json') ? '{\n}\n' : '', 'utf8');
+    }
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(pick.file));
+    await vscode.window.showTextDocument(doc);
+  }
+
+  private watchModelGuidesAndMcpConfig(): void {
+    const homeGuide = vscode.Uri.file(path.join(os.homedir(), '.augment', 'models-guide.md'));
+    const watchers = [
+      vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(path.dirname(homeGuide.fsPath), 'models-guide.md'),
+      ),
+      vscode.workspace.createFileSystemWatcher('**/.augment/models-guide.md'),
+      vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(path.join(os.homedir(), '.augment'), 'settings.json'),
+      ),
+      vscode.workspace.createFileSystemWatcher('**/.augment/settings.json'),
+      vscode.workspace.createFileSystemWatcher('**/.augment/settings.local.json'),
+      vscode.workspace.createFileSystemWatcher('**/*.toml'),
+      vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(path.join(os.homedir(), '.augment'), '**/*.toml'),
+      ),
+    ];
+    const reloadGuide = () => {
+      const loaded = loadModelsGuide({ workspaceRoot: this.workspaceRoot() });
+      if (loaded.warning && loaded.warning.includes('malformed')) {
+        void vscode.window.showWarningMessage(`Auggie: ${loaded.warning}`);
+      }
+      this.currentRegistry();
+    };
+    for (const watcher of watchers.slice(0, 2)) {
+      watcher.onDidChange(reloadGuide);
+      watcher.onDidCreate(reloadGuide);
+      watcher.onDidDelete(reloadGuide);
+      this.context.subscriptions.push(watcher);
+    }
+    const markDirty = (uri: vscode.Uri) => {
+      if (!this.isTrackedMcpConfig(uri.fsPath)) return;
+      const tabId = this.activeThreadId;
+      if (!tabId) return;
+      const state = this.tabSessions.getState(tabId);
+      if (state) state.mcpConfigDirty = true;
+    };
+    for (const watcher of watchers.slice(2)) {
+      watcher.onDidChange(markDirty);
+      watcher.onDidCreate(markDirty);
+      watcher.onDidDelete(markDirty);
+      this.context.subscriptions.push(watcher);
+    }
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration('auggie.autoRouting')) reloadGuide();
+    }, null, this.context.subscriptions);
+  }
+
+  private applyAdaptiveAutoRoute(
+    threadId: string,
+    promptText: string,
+    decision: import('./modelRouter').TurnRouteDecision,
+    autoProfile: string | undefined,
+    hasImages: boolean,
+    stronger: boolean,
+  ): { decision: import('./modelRouter').TurnRouteDecision; promptText: string } {
+    const nudgeResult = stripRoutingNudge(promptText);
+    if (!autoProfile) return { decision, promptText: nudgeResult.text };
+    const { models } = this.currentRegistry();
+    const state = this.tabSessions.ensureState({
+      tabId: threadId,
+      workspaceRoot: this.workspaceRoot() || '',
+    });
+    const settings = this.readAutoRoutingSettings();
+    const complexity =
+      decision.complexity === 'heavy'
+        ? 3
+        : decision.complexity === 'complex'
+          ? 2
+          : decision.complexity === 'standard'
+            ? 1
+            : 0;
+    let tier = tierForProfile(
+      autoProfile,
+      decision.complexity === 'heavy' ||
+        decision.complexity === 'complex' ||
+        decision.complexity === 'standard' ||
+        decision.complexity === 'simple'
+        ? decision.complexity
+        : 'standard',
+      nudgeResult.nudge,
+    );
+    if (stronger) tier = oneTierHigher(tier);
+
+    const sticky = !stronger && shouldHoldWarmModel({
+      memory: {
+        lastModelId: state.lastModelId,
+        lastTurnAt: state.lastTurnAt,
+        lastEffort: state.lastEffort,
+        recentFailures: state.recentFailures,
+        wasInterrupted: state.wasInterrupted,
+        lastComplexity: state.lastComplexity,
+      },
+      promptText: nudgeResult.text,
+      complexity,
+      nudge: nudgeResult.nudge,
+    });
+
+    let picked = sticky
+      ? models.find(
+          (model) =>
+            model.normalizedId === state.lastModelId?.replace(/^augment\//i, '').toLowerCase() ||
+            model.acpValue === state.lastModelId,
+        )
+      : undefined;
+    if (picked && (picked.filtered || picked.orgDisabled || picked.quarantined)) picked = undefined;
+    if (picked && hasImages && picked.multimodal === false) picked = undefined;
+
+    const current = models.find(
+      (model) =>
+        model.id === decision.model ||
+        model.acpValue === decision.model ||
+        model.normalizedId === decision.model.replace(/^augment\//i, '').toLowerCase(),
+    );
+    const stickyKept = Boolean(picked);
+    if (!picked) {
+      picked =
+        pickRegistryModel({
+          models,
+          tier,
+          preferredFamily: settings.preferredFamily,
+          hasImages,
+          contextTokens: this.contextUsed,
+        }) ||
+        (current && !current.filtered && !current.orgDisabled && !current.quarantined
+          ? current
+          : undefined);
+    }
+    if (!picked) return { decision, promptText: nudgeResult.text };
+
+    const intent: EffortIntent = sticky
+      ? 'low'
+      : nudgeResult.nudge === 'fast'
+        ? 'low'
+        : nudgeResult.nudge === 'max'
+          ? 'max'
+          : nudgeResult.nudge === 'deep'
+            ? 'high'
+            : ((decision.thinking || 'medium') as EffortIntent);
+    const effort = sticky
+      ? clampEffortToSelectable('low', picked.selectableEffortLevels) ||
+        clampEffortToSelectable(intent, picked.selectableEffortLevels)
+      : clampEffortToSelectable(intent, picked.selectableEffortLevels);
+    const reason = explainRoute({
+      tier: picked.tier === 'excluded' ? tier : picked.tier,
+      sticky: sticky && stickyKept,
+      effort,
+      source: picked.source,
+      nudge: nudgeResult.nudge,
+    });
+    return {
+      promptText: nudgeResult.text,
+      decision: {
+        ...decision,
+        model: picked.acpValue,
+        thinking: (effort || decision.thinking) as import('./defaults').ThinkingEffort,
+        reason,
+        stickyReused: sticky,
+      },
+    };
+  }
+
+  private appendTurnEvent(
+    threadId: string,
+    model: string,
+    tier: string,
+    effort: string,
+    estimatedCostUsd?: number,
+  ): void {
+    try {
+      const sessionId = this.resolveThread(threadId)?.nativeSessionId;
+      const dir = ensureTabLogDir(this.context.globalStorageUri.fsPath, threadId, sessionId);
+      const file = path.join(dir, 'events.csv');
+      if (!fs.existsSync(file)) {
+        fs.writeFileSync(file, 'timestamp,model,tier,effort,estimatedCostUsd\n', 'utf8');
+      }
+      const cost = estimatedCostUsd == null ? '' : estimatedCostUsd.toFixed(6);
+      fs.appendFileSync(
+        file,
+        `${new Date().toISOString()},${csvCell(model)},${csvCell(tier)},${csvCell(effort)},${cost}\n`,
+        'utf8',
+      );
+    } catch {
+      // logging must not fail a turn
+    }
+  }
+
+  private async maybeHandleMcpChange(threadId: string): Promise<void> {
+    const state = this.tabSessions.getState(threadId);
+    if (!state?.mcpConfigDirty) return;
+    const shellRunning = [...state.liveTaskLedger.activeTasks.values()].some(
+      (task) => task.status === 'running' && task.proc != null,
+    ) || [...state.activeTasks.values()].some((task) => task.kind === 'shell');
+    const files = [
+      path.join(os.homedir(), '.augment', 'settings.json'),
+      path.join(this.workspaceRoot() || '', '.augment', 'settings.json'),
+      path.join(this.workspaceRoot() || '', '.augment', 'settings.local.json'),
+    ];
+    let jsonValid = true;
+    let jsonError: string | undefined;
+    for (const file of files) {
+      if (!fs.existsSync(file)) continue;
+      const checked = validateJsonConfig(fs.readFileSync(file, 'utf8'));
+      if (!checked.ok) {
+        jsonValid = false;
+        jsonError = `${file}: ${checked.error}`;
+      }
+    }
+    const mode = state.permissionMode;
+    const decision = decideMcpRestart({
+      state,
+      turnEnded: true,
+      shellChildrenRunning: shellRunning,
+      permissionMode: mode,
+      autoRestartEnabled:
+        vscode.workspace.getConfiguration('auggie').get<boolean>('autoRestartOnMcpChange') ?? false,
+      jsonValid,
+      jsonError,
+    });
+    if (decision.action === 'wait') {
+      state.mcpRestartWaitingForShells = true;
+      return;
+    }
+    state.mcpRestartWaitingForShells = false;
+    if (decision.action === 'invalid') {
+      this.post({ type: 'error:banner', message: `MCP config is invalid: ${decision.error}`, recoverable: true });
+      return;
+    }
+    if (decision.action === 'auto-restart') {
+      const next = noteAutoRestart(state);
+      state.mcpConfigDirty = next.mcpConfigDirty;
+      state.consecutiveAutoRestarts = next.consecutiveAutoRestarts;
+      const sessionId = state.sessionId;
+      const options = this.buildTabTransportOptions(threadId);
+      await this.tabSessions.softRestart(threadId, { ...options, sessionId: sessionId || options.sessionId });
+      if (state.pendingQueue.length > 0) {
+        this.post({ type: 'queue:drain', tabId: threadId });
+      } else {
+        const transport = this.tabSessions.getTransport(threadId);
+        await transport?.sendTurn(`mcp-continue-${Date.now()}`, 'Continue');
+      }
+      return;
+    }
+    if (decision.action === 'banner' || decision.action === 'circuit-open') {
+      this.post({
+        type: 'mcp:restartBanner',
+        tabId: threadId,
+        message:
+          decision.action === 'circuit-open'
+            ? 'MCP config updated · automatic restart already used'
+            : 'MCP config updated · Restart & Continue',
+        canRestart: decision.action === 'banner',
+      });
+    }
+  }
+
   private async handleSlashAction(
     action: import('./types').LocalSlashAction,
     activeTabId?: string,
   ): Promise<void> {
     switch (action) {
+      case 'refresh-models':
+        await this.refreshModelsGuide();
+        break;
+      case 'models':
+        await this.inspectAutoTiers();
+        break;
+      case 'stats':
+        await this.showSessionStats();
+        break;
+      case 'diagnostics':
+        await this.runStartupDiagnostics();
+        break;
+      case 'open-config':
+        await this.openConfigQuickPick();
+        break;
       case 'new':
         await this.newTask();
         break;
@@ -2939,6 +3854,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     // Always re-push the per-tab Terminal banner for the visible tab.
     this.pushTerminalHandoffBanner(id);
+    this.pushLiveTaskState(id);
   }
 
   private async pushSlashCommands(): Promise<void> {
@@ -5097,6 +6013,59 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const root = this.workspaceRoot() || '';
     const ref = root ? toReviewKey(root, rawPath, root) : undefined;
     this.turnCtx(ownerThreadId || this.activeThreadId || 'tab').editPaths.add(ref?.key || rawPath);
+    const owner = ownerThreadId || this.activeThreadId;
+    if (owner && this.isTrackedMcpConfig(rawPath)) {
+      const state = this.tabSessions.getState(owner);
+      if (state) state.mcpConfigDirty = true;
+    }
+  }
+
+  private referencedTomlConfigs(): string[] {
+    const files = [
+      path.join(os.homedir(), '.augment', 'settings.json'),
+      path.join(this.workspaceRoot() || '', '.augment', 'settings.json'),
+      path.join(this.workspaceRoot() || '', '.augment', 'settings.local.json'),
+    ];
+    const found = new Set<string>();
+    const visit = (value: unknown) => {
+      if (typeof value === 'string' && /\.toml$/i.test(value.trim())) {
+        let candidate = value.trim();
+        if (candidate.startsWith('~/') || candidate.startsWith('~\\')) {
+          candidate = path.join(os.homedir(), candidate.slice(2));
+        } else if (!path.isAbsolute(candidate)) {
+          candidate = path.resolve(this.workspaceRoot() || os.homedir(), candidate);
+        }
+        found.add(path.normalize(candidate).toLowerCase());
+      } else if (Array.isArray(value)) {
+        value.forEach(visit);
+      } else if (value && typeof value === 'object') {
+        Object.values(value as Record<string, unknown>).forEach(visit);
+      }
+    };
+    for (const file of files) {
+      try {
+        if (!fs.existsSync(file)) continue;
+        visit(parseJsonc(fs.readFileSync(file, 'utf8')));
+      } catch {
+        // Invalid JSON is reported when the MCP restart is evaluated.
+      }
+    }
+    return [...found];
+  }
+
+  private isTrackedMcpConfig(filePath: string): boolean {
+    const normalized = filePath.replace(/\\/g, '/').toLowerCase();
+    if (
+      /(^|\/)\.augment\/settings\.json$/.test(normalized) ||
+      /(^|\/)\.augment\/settings\.local\.json$/.test(normalized)
+    ) {
+      return true;
+    }
+    if (!normalized.endsWith('.toml')) return false;
+    const absolute = path.isAbsolute(filePath)
+      ? filePath
+      : path.resolve(this.workspaceRoot() || '', filePath);
+    return this.referencedTomlConfigs().includes(path.normalize(absolute).toLowerCase());
   }
 
   private markFreshContext(reason: string, ownerThreadId?: string): void {
@@ -5135,7 +6104,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       contextUsed: this.contextUsed,
       contextSize: this.contextSize,
       contextLabel: this.contextLabel,
-      cost: this.cost,
+      cost: [this.cost, this.estimatedCostLabel].filter(Boolean).join('  |  ') || this.cost,
       contextBreakdown: this.contextBreakdown,
       sessionTotals: this.sessionTotals,
       sessionTotalsLabel: this.sessionTotalsLabel,
@@ -5145,6 +6114,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       runningThreadId: activeBusy ? this.activeThreadId : undefined,
     });
     this.pushTabAttention();
+    if (effective === 'idle') {
+      this.sweepAndPushLiveTasks(this.activeThreadId);
+    } else {
+      this.pushLiveTaskState(this.activeThreadId);
+    }
   }
 
   private persistActiveReview(): void {
@@ -5262,7 +6236,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.postReviewFiles(id, this.review?.listPending() ?? []);
   }
 
-  private async handleFilesPick(): Promise<void> {
+  private async handleFilesPick(tabId = this.activeThreadId): Promise<void> {
+    const ownerTabId = String(tabId || this.activeThreadId || '').trim();
     const root = this.workspaceRoot();
     const picked = await vscode.window.showOpenDialog({
       ...attachFilesDialogOptions(),
@@ -5272,7 +6247,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!picked?.length) {
       return;
     }
-    const tabId = this.activeThreadId || 'tab';
     const accepted: PendingAttachment[] = [];
     picked.forEach((uri, index) => {
       const display = (() => {
@@ -5288,13 +6262,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         kind: /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name) ? 'image' : 'file',
         ephemeral: false,
       };
-      if (!this.acceptPending(tabId, att)) return;
-      if (uri.fsPath !== display) this.rememberExplicitPath(tabId, uri.fsPath);
+      if (!this.acceptPending(ownerTabId || 'tab', att)) return;
+      if (uri.fsPath !== display) this.rememberExplicitPath(ownerTabId || 'tab', uri.fsPath);
       accepted.push(att);
     });
     if (!accepted.length) return;
     this.post({
       type: 'attachments:staged',
+      tabId: ownerTabId,
       attachments: accepted.map((att) => ({
         id: att.id,
         name: att.name,
@@ -5439,39 +6414,67 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private async handleAttachQuick(
     msg: Extract<WebviewToHostMessage, { type: 'attach:quick' }>,
   ): Promise<void> {
-    if (msg.op === 'currentFile' || msg.op === 'menu') {
-      const editor = vscode.window.activeTextEditor;
-      if (msg.op === 'currentFile' || (msg.op === 'menu' && editor)) {
-        if (!editor) {
-          void vscode.window.showInformationMessage('No active editor file to attach.');
-          return;
-        }
-        const fsPath = editor.document.uri.fsPath;
-        const current: PendingAttachment = {
-          id: `cur-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-          name: path.basename(fsPath),
-          filePath: fsPath,
-          kind: /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(fsPath) ? 'image' : 'file',
-          ephemeral: false,
-        };
-        if (this.acceptPending(this.activeThreadId, current)) {
-          this.post({
-            type: 'attachments:staged',
-            attachments: [
-              {
-                id: current.id,
-                name: current.name,
-                filePath: current.filePath,
-                kind: current.kind,
-                ephemeral: current.ephemeral,
-              },
-            ],
-          });
-        }
-        if (msg.op === 'currentFile') return;
+    const tabId = String(msg.tabId || this.activeThreadId || '').trim();
+    // `+` / op:menu only opens a chooser. Never auto-stage the active file or selection.
+    if (msg.op === 'menu') {
+      if (hostAttachMenuShouldAutoAttach()) {
+        return;
       }
+      const pick = await vscode.window.showQuickPick(
+        [
+          {
+            label: 'Attach Files / Screenshots…',
+            description: 'Choose files from disk',
+            id: 'search',
+          },
+          { label: 'Attach Active File', description: 'Attach the active editor file', id: 'currentFile' },
+          {
+            label: 'Attach Current Selection',
+            description: 'Attach the selected lines',
+            id: 'currentSelection',
+          },
+        ],
+        { title: 'Attach' },
+      );
+      if (!pick) return;
+      await this.handleAttachQuick({
+        type: 'attach:quick',
+        op: pick.id as 'currentFile' | 'currentSelection' | 'search',
+        tabId,
+      });
+      return;
     }
-    if (msg.op === 'currentSelection' || msg.op === 'menu') {
+    if (msg.op === 'currentFile') {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor) {
+        void vscode.window.showInformationMessage('No active editor file to attach.');
+        return;
+      }
+      const fsPath = editor.document.uri.fsPath;
+      const current: PendingAttachment = {
+        id: `cur-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        name: path.basename(fsPath),
+        filePath: fsPath,
+        kind: /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(fsPath) ? 'image' : 'file',
+        ephemeral: false,
+      };
+      if (!this.acceptPending(tabId || this.activeThreadId, current)) return;
+      this.post({
+        type: 'attachments:staged',
+        tabId,
+        attachments: [
+          {
+            id: current.id,
+            name: current.name,
+            filePath: current.filePath,
+            kind: current.kind,
+            ephemeral: current.ephemeral,
+          },
+        ],
+      });
+      return;
+    }
+    if (msg.op === 'currentSelection') {
       const editor = vscode.window.activeTextEditor;
       if (editor && !editor.selection.isEmpty) {
         const startLine = editor.selection.start.line + 1;
@@ -5483,47 +6486,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           selectedText: editor.document.getText(editor.selection),
         });
         this.pendingSelectionAttachments.push(att);
-        this.rememberExplicitPath(this.activeThreadId, editor.document.uri.fsPath);
+        this.rememberExplicitPath(tabId || this.activeThreadId, editor.document.uri.fsPath);
         this.post({
           type: 'composer:attachSelection',
           chip: att.chip,
           selectedText: att.selectedText,
           lineCount: att.lineCount,
+          tabId,
         });
-        if (msg.op === 'currentSelection') return;
       }
-    }
-    if (msg.op === 'menu') {
-      const pick = await vscode.window.showQuickPick(
-        [
-          { label: 'Current File', description: 'Attach the active editor file', id: 'currentFile' },
-          {
-            label: 'Current Selection',
-            description: 'Attach the selected lines',
-            id: 'currentSelection',
-          },
-          {
-            label: 'Attach Files / Screenshots…',
-            description: 'Select one or more files or screenshots',
-            id: 'browse',
-          },
-          { label: 'Workspace File…', description: 'Fuzzy find a workspace file', id: 'search' },
-        ],
-        { title: 'Attach' },
-      );
-      if (!pick) return;
-      if (pick.id === 'browse' || pick.id === 'search') {
-        await this.handleFilesPick();
-        return;
-      }
-      await this.handleAttachQuick({
-        type: 'attach:quick',
-        op: pick.id as 'currentFile' | 'currentSelection',
-      });
       return;
     }
     if (msg.op === 'search') {
-      await this.handleFilesPick();
+      await this.handleFilesPick(tabId);
     }
   }
 
@@ -5554,6 +6529,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (!this.acceptPending(tabId, pending)) return;
       this.post({
         type: 'attachment:staged',
+        tabId,
         attachment: { ...staged, mimeType: msg.mimeType },
       });
     } catch (err) {
@@ -5601,7 +6577,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
     if (stagedList.length) {
-      this.post({ type: 'attachments:staged', attachments: stagedList });
+      this.post({ type: 'attachments:staged', tabId, attachments: stagedList });
     }
   }
 

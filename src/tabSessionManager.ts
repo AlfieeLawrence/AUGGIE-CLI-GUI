@@ -54,6 +54,7 @@ export class TabSessionManager {
   }
 
   private onTransportCreated?: (tabId: string, transport: AcpTransport) => void;
+  private onHibernated?: (tabId: string) => void;
 
   /**
    * Host hook run for every newly created transport shell (initial, soft restart,
@@ -61,6 +62,10 @@ export class TabSessionManager {
    */
   setOnTransportCreated(cb: ((tabId: string, transport: AcpTransport) => void) | undefined): void {
     this.onTransportCreated = cb;
+  }
+
+  setOnHibernated(cb: ((tabId: string) => void) | undefined): void {
+    this.onHibernated = cb;
   }
 
   /** Lazy: create transport shell (not yet started). */
@@ -118,6 +123,7 @@ export class TabSessionManager {
     await transport.dispose();
     this.transports.delete(tabId);
     this.states.set(tabId, hibernateTab(state));
+    this.onHibernated?.(tabId);
   }
 
   touch(tabId: string): void {

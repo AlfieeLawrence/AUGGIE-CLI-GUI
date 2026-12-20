@@ -35,6 +35,8 @@ webview/**
 media/**
 !media/icon.svg
 
+!resources/**
+!resources/prompts/update-models-guide.md
 !package.json
 !README.md
 !readme.md

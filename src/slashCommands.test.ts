@@ -42,7 +42,16 @@ test('local slash actions are tagged Local and never LLM', () => {
   for (const name of LOCAL_SLASH_ACTIONS) {
     assert.equal(isLocalSlashAction(name), true);
     const builtin = BUILTIN_SLASH_ACTIONS.find((c) => c.name === name);
-    assert.equal(builtin?.creditTag, 'local');
+    const dispatchesModel = name === 'refresh-models' || name === 'update-models';
+    assert.equal(builtin?.creditTag, dispatchesModel ? 'llm' : 'local');
+  }
+  for (const name of ['refresh-models', 'update-models']) {
+    const builtin = BUILTIN_SLASH_ACTIONS.find((c) => c.name === name);
+    assert.equal(
+      builtin?.description,
+      'Refresh ~/.augment/models-guide.md from live CLI models & official pricing',
+    );
+    assert.equal(builtin?.argumentHint, '[optional notes or preferred family]');
   }
   assert.equal(isLocalSlashAction('compact'), false);
   assert.equal(BUILTIN_SLASH_ACTIONS.find((c) => c.name === 'compact')?.creditTag, 'llm');

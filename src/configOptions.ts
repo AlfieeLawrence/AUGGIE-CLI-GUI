@@ -117,6 +117,16 @@ export function resolveSelectValue(
   if (byName) {
     return byName.value;
   }
+  const normalizePrefix = (value: string) => {
+    const text = value.trim().toLowerCase();
+    return text.startsWith('augment/') ? text.slice('augment/'.length) : text;
+  };
+  const normalizedWant = normalizePrefix(lower);
+  const normalizedHit = values.find((v) => normalizePrefix(v.value) === normalizedWant);
+  if (normalizedHit) {
+    return normalizedHit.value;
+  }
+
   // Catalog ids often look like "claude-opus-5.5"; ACP values may be shorter aliases.
   const includes = values.find(
     (v) =>

@@ -67,6 +67,7 @@ import {
 } from './subagentTracker';
 import { parseAcpUsageFields } from './usageParse';
 import { resolveAttachmentPath } from './fileMentions';
+import { extractLinkedTerminalId } from './liveTasks';
 
 export { shouldSkipSessionResume } from './sessionBind';
 export { pickPermissionOptionIds } from './permissionOptions';
@@ -98,6 +99,10 @@ export interface AcpTransportOptions {
   tools?: string[];
   /** Owning tab id for Log prefixes / multi-session. */
   tabId?: string;
+  /** Default true → `--allow-indexing`. */
+  allowIndexing?: boolean;
+  /** Default true → keep `--permission bash:ask-user`. */
+  enforceCliAskPermissions?: boolean;
   tabTitle?: string;
 }
 
@@ -113,6 +118,8 @@ export interface AcpStepEvent {
   argsPreview?: string;
   /** ACP/tool terminal id for clickable command replay. */
   terminalId?: string;
+  /** Live tool output used to classify background sub-agents. */
+  output?: string;
   /** Present for ACP subagent (`agent` / Task) tool calls. */
   subagent?: import('./stepSummary').StepSubagentMeta;
 }
@@ -125,6 +132,8 @@ export interface ModelSwitchResult {
   reason?: string;
   /** True only when thought_level was advertised and set_config_option succeeded. */
   thoughtApplied?: boolean;
+  /** Error text returned by session/set_config_option, when the call failed. */
+  error?: string;
 }
 
 export interface AcpTransportHandlers {
@@ -569,6 +578,7 @@ export class AcpTransport {
       persistThinkingHint?: boolean;
     },
   ): Promise<ModelSwitchResult> {
+    this.lastConfigError = undefined;
     const concrete = concreteModel(model);
     if (!concrete || this.turning) {
       return { switched: false, respawned: false, reason: 'busy or invalid model' };
@@ -667,6 +677,7 @@ export class AcpTransport {
           respawned: false,
           thoughtApplied,
           reason: 'live model switch failed (respawn disallowed)',
+          error: this.lastConfigError,
         };
         return;
       }
@@ -759,7 +770,17 @@ export class AcpTransport {
         : options.permissionPreset === 'autopilot'
           ? 'autopilot'
           : 'assisted';
-    const permissionArgs = permissionCliArgs(preset);
+    let permissionArgs = permissionCliArgs(preset);
+    if (
+      options.enforceCliAskPermissions === false &&
+      (options.permissionPreset === 'assisted' || options.permissionPreset === 'interactive_plus' || !options.permissionPreset)
+    ) {
+      permissionArgs = permissionArgs.filter((arg, index, all) => {
+        if (arg === 'bash:ask-user') return false;
+        if (arg === '--permission' && all[index + 1] === 'bash:ask-user') return false;
+        return true;
+      });
+    }
     acpLog.info('acp --permission flags', {
       preset,
       flags: permissionArgs.filter((_, i, arr) => arr[i - 1] === '--permission' || _ === '--permission'),
@@ -782,6 +803,7 @@ export class AcpTransport {
     const cliArgs = buildAuggieAcpArgs({
       acp: false,
       noCloud: true,
+      allowIndexing: options.allowIndexing !== false,
       // Default false per v2.6.0 setting; callers pass explicit true when enabled.
       enableToolSearch: options.enableToolSearch === true,
       discoverWorkspaces: options.discoverWorkspaces === 'auto' ? 'auto' : 'off',
@@ -815,7 +837,7 @@ export class AcpTransport {
         {
           auggiePath: resolveAuggiePath(options.auggiePath || 'auggie'),
           workspaceRoot: options.workspaceRoot,
-          allowIndexing: true,
+          allowIndexing: options.allowIndexing !== false,
           model: startupModel,
           cliArgs,
         },
@@ -899,6 +921,7 @@ export class AcpTransport {
         this.terminals,
         bootstrap,
         this.reviewFsBridge,
+        this.options?.tabId,
       );
     } catch (err) {
       const text = err instanceof Error ? err.message : String(err);
@@ -940,6 +963,7 @@ export class AcpTransport {
         this.terminals,
         { mode: 'new' },
         this.reviewFsBridge,
+        this.options?.tabId,
       );
     }
   }
@@ -1234,6 +1258,8 @@ export class AcpTransport {
     return false;
   }
 
+  private lastConfigError: string | undefined;
+
   private async trySetLiveSessionConfig(configId: string, value: string): Promise<boolean> {
     const runtime = this.client as unknown as {
       connection?: {
@@ -1284,10 +1310,12 @@ export class AcpTransport {
       });
       return applied;
     } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      this.lastConfigError = error;
       acpLog.warn('set_config_option failed', {
         configId,
         value,
-        error: err instanceof Error ? err.message : String(err),
+        error,
       });
       return false;
     }
@@ -1391,7 +1419,7 @@ export class AcpTransport {
     if (auto && allow) {
       // Still render a live step card (running) — Autopilot/Assisted file ops skip the Allow UI.
       if (command) {
-        this.terminals?.announceCommand(callId, command, this.options?.tabTitle);
+        this.terminals?.announceCommand(callId, command, this.options?.tabTitle, this.options?.tabId);
       }
       this.handlers?.onStep({
         callId,
@@ -1408,7 +1436,7 @@ export class AcpTransport {
     }
 
     if (command) {
-      this.terminals?.announceCommand(callId, command, this.options?.tabTitle);
+      this.terminals?.announceCommand(callId, command, this.options?.tabTitle, this.options?.tabId);
       this.terminals?.ensureTask({
         callId,
         command,
@@ -1805,12 +1833,7 @@ export class AcpTransport {
 
         if (command || output) {
           if (command) {
-            this.terminals?.announceCommand(
-              callId,
-              command,
-              this.options?.tabTitle,
-              this.options?.tabId,
-            );
+            this.terminals?.announceCommand(callId, command, this.options?.tabTitle, this.options?.tabId);
           }
           this.terminals?.ensureTask({
             callId,
@@ -1985,7 +2008,11 @@ export class AcpTransport {
           kind: stepKind,
           toolName: mcpIdentity?.ruleName || toolName || undefined,
           argsPreview: stepPill,
-          terminalId: command ? callId : undefined,
+          terminalId:
+            extractLinkedTerminalId(update) ||
+            extractLinkedTerminalId(cached) ||
+            (command ? callId : undefined),
+          output: output || undefined,
         });
         break;
       }

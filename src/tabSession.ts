@@ -14,6 +14,10 @@ import type { QueueState } from './queueState';
 import { clearQueue } from './queueState';
 import type { PendingAttachment } from './pendingAttachments';
 import type { PermissionPreset } from './permissions';
+import {
+  createLiveTaskLedger,
+  type LiveTaskLedger,
+} from './liveTasks';
 
 export interface InteractiveHold {
   id: string;
@@ -68,6 +72,18 @@ export interface TabSessionState {
   everSpawned: boolean;
   isTurning: boolean;
   hasPendingApproval: boolean;
+  /** Local shell-task ledger, including toolCallId/terminalId aliases and child processes. */
+  liveTaskLedger: LiveTaskLedger;
+  mcpConfigDirty: boolean;
+  consecutiveAutoRestarts: number;
+  lastModelId?: string;
+  lastTurnAt?: number;
+  lastEffort?: string;
+  recentFailures: number;
+  wasInterrupted: boolean;
+  lastComplexity?: number;
+  previousUsage?: { input: number; output: number; cacheRead: number };
+  mcpRestartWaitingForShells?: boolean;
 }
 
 export function createTabSessionState(input: {
@@ -101,6 +117,11 @@ export function createTabSessionState(input: {
     everSpawned: false,
     isTurning: false,
     hasPendingApproval: false,
+    liveTaskLedger: createLiveTaskLedger(),
+    mcpConfigDirty: false,
+    consecutiveAutoRestarts: 0,
+    recentFailures: 0,
+    wasInterrupted: false,
   };
 }
 
@@ -185,7 +206,14 @@ export function shouldHibernateTab(input: {
 
 /** Transparent respawn needs the retained sessionId. */
 export function hibernateTab(state: TabSessionState): TabSessionState {
-  return { ...state, hibernated: true, isTurning: false };
+  const next = { ...state, hibernated: true, isTurning: false };
+  next.activeTasks.clear();
+  next.liveTaskLedger.activeTasks.clear();
+  next.liveTaskLedger.terminalToTaskId.clear();
+  next.liveTaskLedger.toolCallToTaskId.clear();
+  next.liveTaskLedger.backgroundAgents.clear();
+  next.backgroundAgents.clear();
+  return next;
 }
 
 export function markSpawned(state: TabSessionState, sessionId?: string): TabSessionState {

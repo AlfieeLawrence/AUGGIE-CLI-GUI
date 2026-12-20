@@ -103,6 +103,18 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   context.subscriptions.push(
+    vscode.commands.registerCommand('auggieChat.inspectAutoTiers', async () => {
+      await provider?.inspectAutoTiers();
+    }),
+    vscode.commands.registerCommand('auggieChat.refreshModelsGuide', async () => {
+      await provider?.refreshModelsGuide();
+    }),
+    vscode.commands.registerCommand('auggieChat.showSessionStats', async () => {
+      await provider?.showSessionStats();
+    }),
+    vscode.commands.registerCommand('auggieChat.runStartupDiagnostics', async () => {
+      await provider?.runStartupDiagnostics();
+    }),
     vscode.commands.registerCommand('auggieChat.reloadSession', async () => {
       if (!provider) {
         void vscode.window.showErrorMessage('Auggie is not active yet.');
