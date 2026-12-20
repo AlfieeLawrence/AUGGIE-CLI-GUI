@@ -91,6 +91,8 @@ export interface AcpTransportOptions {
   worktree?: string;
   /** Plan mode rejects writes and mutating commands. */
   planMode?: () => boolean;
+  /** Bundled Plan-mode rule passed with `--rule` while Plan mode is enabled. */
+  planRulePath?: string;
   /** CLI-native --permission preset. */
   permissionPreset?: PermissionPreset;
   /** `"off" | "auto"` → `--discover-workspaces` when auto. */
@@ -817,6 +819,8 @@ export class AcpTransport {
       enableToolSearch: options.enableToolSearch === true,
       discoverWorkspaces: options.discoverWorkspaces === 'auto' ? 'auto' : 'off',
       extraRules: options.extraRules,
+      planMode: Boolean(options.planMode?.()),
+      planRulePath: options.planRulePath,
       extraSkills: options.extraSkills,
       pluginDirs: options.pluginDirs,
       additionalWorkspaces: options.additionalWorkspaces,

@@ -9,6 +9,14 @@ export function requestPlanRestart(state: PlanRestartState, turnActive: boolean)
   return true;
 }
 
+/** Keep the tab's existing native session when its process is recycled for Plan mode. */
+export function planRestartSessionId(
+  stateSessionId: string | undefined,
+  optionSessionId: string | undefined,
+): string | undefined {
+  return stateSessionId || optionSessionId;
+}
+
 export function shouldRunPendingPlanRestart(input: {
   pendingPlanRestart?: boolean;
   turnActive: boolean;
