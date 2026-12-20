@@ -177,6 +177,8 @@ import {
 } from './contextProviders';
 import { approvePlan, enterPlanMode, isPlanMutationBlocked } from './planBuild';
 import { truncateSessionBeforeUserMessage } from './sessionForkPoint';
+import { matchWorktree, parseWorktreeList } from './worktreeIsolation';
+import { requestPlanRestart, shouldRunPendingPlanRestart } from './planRestart';
 import {
   elicitationFields,
   serializeElicitationResponse,
@@ -495,10 +497,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       {},
     );
     for (const [tabId, saved] of Object.entries(savedWorktrees)) {
-      if (!saved?.root || !fs.existsSync(saved.root)) continue;
+      if (!saved?.root) continue;
       const state = this.tabSessions.ensureState({ tabId, workspaceRoot: saved.root });
       state.worktreeSlug = saved.slug;
       state.workspaceRoot = saved.root;
+      if (!fs.existsSync(saved.root)) {
+        state.worktreeUnresolved = true;
+        state.permissionMode = 'assisted';
+      }
     }
     // Every transport shell (first start, soft restart, post-hibernation) gets handlers.
     this.tabSessions.setOnTransportCreated((tabId, t) => this.configureTabTransport(tabId, t));
@@ -1171,6 +1177,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   dispose(): void {
     setActivePermissionModeGetter(undefined);
+    setElicitationHandler(undefined);
+    for (const waiter of this.elicitationWaiters.values()) waiter.resolve({ action: 'cancel' });
+    this.elicitationWaiters.clear();
     setBaselineAuthority(undefined);
     bindReviewDiagLogger(undefined);
     this.openTabPrefs.clear();
@@ -1343,7 +1352,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       tools: this.isTabReadOnly(threadId) || state?.planMode ? readOnlyToolsArg().split(',') : undefined,
       model: model && !isVirtualAutoModel(model) ? model : undefined,
       thinking: effort || undefined,
-      permissionPreset: prefs?.permissionMode ?? this.permissionPreset,
+      permissionPreset: state?.worktreeUnresolved ? 'assisted' : prefs?.permissionMode ?? this.permissionPreset,
       allowIndexing:
         vscode.workspace.getConfiguration('auggie').get<boolean>('allowIndexing') ?? true,
       enforceCliAskPermissions:
@@ -1981,6 +1990,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           await this.showSessionStats();
           break;
         case 'mcp:restartContinue':
+          if (msg.external) {
+            await this.restartAllAuggieProcesses({ announce: true });
+            break;
+          }
           await this.restartActiveAgentAndMcps();
           if (this.activeThreadId) {
             const st = this.tabSessions.getState(this.activeThreadId);
@@ -1998,6 +2011,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'turn:stop': {
           // Stop only the visible tab's turn — other tabs keep running.
           const stopId = this.activeThreadId;
+          for (const [requestId, waiter] of [...this.elicitationWaiters]) {
+            if (waiter.tabId && stopId && waiter.tabId !== stopId) continue;
+            waiter.resolve({ action: 'cancel' });
+            this.elicitationWaiters.delete(requestId);
+            this.post({ type: 'elicitation:clear', requestId });
+          }
           const tabTransport = stopId ? this.tabSessions.getTransport(stopId) : undefined;
           if (stopId) {
             this.approvalsByThread.clearThread(stopId);
@@ -2016,6 +2035,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             this.finalizeAssistantTurn(stopId);
             this.tabSessions.setTurning(stopId, false);
             this.sweepAndPushLiveTasks(stopId);
+            await this.runPendingPlanRestart(stopId);
           }
           this.post({ type: 'approval:clear' });
           this.syncApprovalsForActiveThread();
@@ -2302,6 +2322,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.tabSessions.setTurning(threadId, false);
       this.pushTabAttention();
       this.sweepAndPushLiveTasks(threadId);
+      await this.runPendingPlanRestart(threadId);
     }
   }
 
@@ -2534,10 +2555,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     this.syncActiveTabPrefsFromComposer();
     // Always bind THIS tab's permission mode — never the active composer's global mirror.
-    const sendPerm =
-      this.openTabPrefs.get(threadId)?.permissionMode ??
-      this.tabSessions.getState(threadId)?.permissionMode ??
-      this.permissionPreset;
+    const sendPerm = this.tabSessions.getState(threadId)?.worktreeUnresolved
+      ? 'assisted'
+      : this.openTabPrefs.get(threadId)?.permissionMode ??
+        this.tabSessions.getState(threadId)?.permissionMode ??
+        this.permissionPreset;
     await tabTransport.setPermissionPreset(sendPerm);
     this.tabSessions.setPermissionMode(threadId, sendPerm);
 
@@ -2692,7 +2714,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       for (const edited of turn.editPaths) {
         if (this.isTrackedMcpConfig(edited)) {
           const editedState = this.tabSessions.getState(threadId);
-          if (editedState) editedState.mcpConfigDirty = true;
+          if (editedState) {
+            editedState.mcpConfigDirty = true;
+            editedState.mcpChangeFromTab = true;
+            editedState.mcpExternalChange = false;
+          }
+          const absolute = path.isAbsolute(edited) ? edited : path.resolve(this.workspaceRoot() || '', edited);
+          this.tabMcpEdits.set(path.resolve(absolute).toLowerCase(), { tabId: threadId, at: Date.now() });
         }
       }
       await this.attributeReview(threadId, async () => {
@@ -2797,6 +2825,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         estimatedCostUsd,
       );
       await this.maybeHandleMcpChange(threadId);
+      await this.runPendingPlanRestart(threadId);
       this.pushTabAttention();
       this.pushThreads();
       if (this.activeThreadId === threadId) {
@@ -2997,6 +3026,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     this.syncActiveTabPrefsFromComposer();
     if (msg.permissionPreset) {
+      const activeState = this.activeThreadId ? this.tabSessions.getState(this.activeThreadId) : undefined;
+      if (activeState?.worktreeUnresolved) {
+        this.setActiveTabPermissionMode('assisted');
+        this.post({
+          type: 'error:banner',
+          message: 'Worktree isolation could not be verified. This tab stays in Assisted mode.',
+          recoverable: true,
+        });
+        return;
+      }
       const next = normalizePermissionPreset(msg.permissionPreset);
       // Active tab only — marks permissionModeOverridden; never touches Global.
       this.setActiveTabPermissionMode(next);
@@ -3278,9 +3317,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.threads.setTurnSteps(ownerThreadId, ctx.turnId, [...ctx.steps.values()]);
     }
     this.noteLiveTaskFromStep(event, ownerThreadId);
-    if (event.command && isMcpCliMutation(event.command)) {
+    const shellWritesMcpConfig = Boolean(
+      event.command &&
+        /\.augment[\\/]+settings(?:\.local)?\.json/i.test(event.command) &&
+        /(>>?|\bset-content\b|\bout-file\b|\btee\b|\bsed\s+-i\b|\bcopy\b|\bmove\b|\bmv\b|\bcp\b)/i.test(event.command),
+    );
+    if (event.command && (isMcpCliMutation(event.command) || shellWritesMcpConfig)) {
       const mcpState = this.tabSessions.getState(ownerThreadId);
-      if (mcpState) mcpState.mcpConfigDirty = true;
+      if (mcpState) {
+        mcpState.mcpConfigDirty = true;
+        mcpState.mcpChangeFromTab = true;
+        mcpState.mcpExternalChange = false;
+      }
+      for (const file of [
+        path.join(os.homedir(), '.augment', 'settings.json'),
+        path.join(this.workspaceRoot() || '', '.augment', 'settings.json'),
+        path.join(this.workspaceRoot() || '', '.augment', 'settings.local.json'),
+      ]) {
+        this.tabMcpEdits.set(path.resolve(file).toLowerCase(), { tabId: ownerThreadId, at: Date.now() });
+      }
     }
     if (ownerThreadId !== this.activeThreadId) {
       // Background tab: steps persist to the store; no live DOM updates.
@@ -3448,6 +3503,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private oneTurnModel: string | undefined;
+  private readonly tabMcpEdits = new Map<string, { tabId: string; at: number }>();
   private discoveredCommands: DiscoveredCommand[] = [];
   private readonly elicitationWaiters = new Map<
     string,
@@ -3540,11 +3596,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.post({ type: 'error:banner', message: `Could not start worktree tab: ${message}`, recoverable: true });
     }
     const after = root ? await this.listWorktrees(root) : [];
-    const beforePaths = new Set(before.map((item) => path.resolve(item.path).toLowerCase()));
-    const match =
-      after.find((item) => slug && (item.branch === slug || path.basename(item.path).toLowerCase() === slug.toLowerCase())) ||
-      after.find((item) => !beforePaths.has(path.resolve(item.path).toLowerCase()));
+    const match = matchWorktree({ before, after, slug, primaryRoot: root });
     if (match) {
+      state.worktreeUnresolved = false;
       state.workspaceRoot = path.resolve(match.path);
       if (!slug) state.worktreeSlug = match.branch || path.basename(match.path);
       this.tabSessions.getTransport(thread.id)?.setWorkspaceRoot(state.workspaceRoot);
@@ -3552,9 +3606,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       saved[thread.id] = { slug: state.worktreeSlug || 'worktree', root: state.workspaceRoot };
       void this.context.workspaceState.update('auggieChat.worktreeTabs.v1', saved);
     } else {
+      state.worktreeUnresolved = true;
+      state.permissionMode = 'assisted';
+      const prefs = this.openTabPrefs.get(thread.id);
+      this.openTabPrefs.set(thread.id, {
+        model: prefs?.model || this.activeModel,
+        effort: prefs?.effort || this.activeEffort || '',
+        ...prefs,
+        permissionMode: 'assisted',
+      });
+      this.permissionPreset = 'assisted';
+      await this.tabSessions.getTransport(thread.id)?.setPermissionPreset('assisted');
+      this.tabSessions.clearChangedFiles(thread.id);
       this.post({
         type: 'error:banner',
-        message: 'The worktree was started, but its folder could not be matched in git worktree list. Permissions and diffs may still use the primary checkout.',
+        message: 'Worktree isolation could not be verified. This tab is locked to Assisted mode, and changes in the primary checkout are not attributed to it.',
         recoverable: true,
       });
     }
@@ -3860,9 +3926,35 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     } else {
       state.planMode = false;
     }
-    await this.restartTabForToolMode(threadId);
+    const deferred = requestPlanRestart(state, this.isTabBusy(threadId));
+    if (!deferred) await this.restartTabForToolMode(threadId);
     this.post({ type: 'plan:state', tabId: threadId, enabled: Boolean(state.planMode), showApprove: false });
     this.pushThreads();
+  }
+
+  private async runPendingPlanRestart(threadId: string): Promise<void> {
+    const state = this.tabSessions.getState(threadId);
+    if (!state) return;
+    const childProcessesRunning = [...state.liveTaskLedger.activeTasks.values()].some(
+      (task) => task.status === 'running' && task.proc != null,
+    ) || [...state.activeTasks.values()].some((task) => task.kind === 'shell');
+    if (!shouldRunPendingPlanRestart({
+      pendingPlanRestart: state.pendingPlanRestart,
+      turnActive: this.isTabTurning(threadId),
+      childProcessesRunning,
+    })) {
+      if (state.pendingPlanRestart && childProcessesRunning) {
+        setTimeout(() => void this.runPendingPlanRestart(threadId), 1000);
+      }
+      return;
+    }
+    state.pendingPlanRestart = false;
+    if (!state.everSpawned || state.hibernated) return;
+    const options = this.buildTabTransportOptions(threadId);
+    await this.tabSessions.softRestart(threadId, {
+      ...options,
+      sessionId: state.sessionId || options.sessionId,
+    });
   }
 
   /** Restart an idle tab so its process starts with the tool set for Plan mode or normal mode. */
@@ -4171,10 +4263,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     const markDirty = (uri: vscode.Uri) => {
       if (!this.isTrackedMcpConfig(uri.fsPath)) return;
-      const tabId = this.activeThreadId;
-      if (!tabId) return;
-      const state = this.tabSessions.getState(tabId);
-      if (state) state.mcpConfigDirty = true;
+      const normalized = path.resolve(uri.fsPath).toLowerCase();
+      const recentTabEdit = this.tabMcpEdits.get(normalized);
+      if (recentTabEdit && Date.now() - recentTabEdit.at < 15_000) {
+        const owner = this.tabSessions.getState(recentTabEdit.tabId);
+        if (owner) {
+          owner.mcpConfigDirty = true;
+          owner.mcpChangeFromTab = true;
+        }
+        return;
+      }
+      for (const state of this.tabSessions.listStates()) {
+        if (state.mcpChangeFromTab && state.mcpConfigDirty) continue;
+        state.mcpExternalChange = true;
+      }
+      this.post({
+        type: 'mcp:restartBanner',
+        tabId: this.activeThreadId || '',
+        message: 'MCP config changed · Restart Auggie CLI',
+        canRestart: true,
+        external: true,
+      });
     };
     for (const watcher of watchers.slice(2)) {
       watcher.onDidChange(markDirty);
@@ -5250,10 +5359,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.pushReviewForActiveThread();
         return;
       }
-      if (op === 'undo') {
-        const overlaps = this.overlapWarningTargets(tabId, targets);
-        if (!(await this.confirmRevertOverlaps(overlaps))) return;
-      }
+      const overlaps = this.overlapWarningTargets(tabId, targets);
+      if (!(await this.confirmRevertOverlaps(overlaps, op))) return;
       await this.attributeReview(tabId, async () => {
         if (op === 'keep') await this.review?.keep(targets);
         else await this.review?.undo(targets);
@@ -5399,17 +5506,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private async confirmRevertOverlaps(
     overlaps: Array<{ tabId: string; title: string; paths: string[] }>,
+    op: 'keep' | 'undo' = 'undo',
   ): Promise<boolean> {
     if (!overlaps.length) return true;
     const detail = overlaps
       .map((o) => `${o.title} (${o.paths.join(', ')})`)
       .join('; ');
+    const action = op === 'keep' ? 'Keep' : 'Revert';
     const choice = await vscode.window.showWarningMessage(
-      `Another tab also edited ${detail}. Reverting will overwrite those edits.`,
+      op === 'keep'
+        ? `Another tab also edited ${detail}. Keeping accepts the shared file as it is now.`
+        : `Another tab also edited ${detail}. Reverting will overwrite those edits.`,
       { modal: true },
-      'Revert',
+      action,
     );
-    return choice === 'Revert';
+    return choice === action;
   }
 
   private async applyReviewFileAction(
@@ -5425,10 +5536,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!thread) {
       return;
     }
-    if (op === 'undo') {
-      const overlaps = this.overlapWarningTargets(thread, [relPath]);
-      if (!(await this.confirmRevertOverlaps(overlaps))) return;
-    }
+    const overlaps = this.overlapWarningTargets(thread, [relPath]);
+    if (!(await this.confirmRevertOverlaps(overlaps, op))) return;
     await this.attributeReview(thread, async () => {
       if (op === 'keep') await this.review?.keep([relPath]);
       else await this.review?.undo([relPath]);
@@ -6400,6 +6509,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             ? this.draftThread?.messages.length ?? 0
             : this.threads.get(tabId)?.messages.length ?? 0;
           if (
+            this.tabSessions.getState(tabId)?.worktreeUnresolved ||
             !shouldApplyDefaultPermissionToTab(prefs, {
               isDraft,
               messageCount,
@@ -6647,7 +6757,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const owner = ownerThreadId || this.activeThreadId;
     if (owner && this.isTrackedMcpConfig(rawPath)) {
       const state = this.tabSessions.getState(owner);
-      if (state) state.mcpConfigDirty = true;
+      if (state) {
+        state.mcpConfigDirty = true;
+        state.mcpChangeFromTab = true;
+        state.mcpExternalChange = false;
+      }
+      const absolute = path.isAbsolute(rawPath) ? rawPath : path.resolve(this.workspaceRoot() || '', rawPath);
+      this.tabMcpEdits.set(path.resolve(absolute).toLowerCase(), { tabId: owner, at: Date.now() });
     }
   }
 
@@ -6803,6 +6919,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    * then restore the visible tab's tracker so its dock cannot absorb the edit.
    */
   private async attributeReview<T>(ownerTabId: string, fn: () => Promise<T>): Promise<T> {
+    if (this.tabSessions.getState(ownerTabId)?.worktreeUnresolved) {
+      return undefined as T;
+    }
     const visible = this.activeThreadId;
     this.persistReviewOwner();
     const loaded = this.reviewOwnerTabId;

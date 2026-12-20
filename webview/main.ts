@@ -4842,6 +4842,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
   const msg = event.data;
   switch (msg.type) {
     case 'stream:chunk':
+      if (msg.threadId && state.activeThreadId && msg.threadId !== state.activeThreadId) break;
       hideEmptyState();
       if (msg.turnId !== state.streamTurnId) {
         state.streamTurnId = msg.turnId;
@@ -4853,6 +4854,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       scheduleMarkdown();
       break;
     case 'step:update': {
+      if (msg.threadId && state.activeThreadId && msg.threadId !== state.activeThreadId) break;
       // Never materialize synthetic "requires approval" echoes as step cards.
       if (
         isSyntheticApprovalEcho(msg.label) ||
@@ -5011,6 +5013,13 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     }
     case 'approval:request':
+      if (msg.approval.threadId && state.activeThreadId && msg.approval.threadId !== state.activeThreadId) {
+        if (!state.pendingApprovalThreadIds.includes(msg.approval.threadId)) {
+          state.pendingApprovalThreadIds = [...state.pendingApprovalThreadIds, msg.approval.threadId];
+        }
+        renderTabs();
+        break;
+      }
       state.pendingApprovals.upsert(msg.approval);
       if (msg.approval.threadId && !state.pendingApprovalThreadIds.includes(msg.approval.threadId)) {
         state.pendingApprovalThreadIds = [...state.pendingApprovalThreadIds, msg.approval.threadId];
@@ -5032,6 +5041,13 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       renderTabs();
       break;
     case 'approvals:sync':
+      if (msg.threadId && state.activeThreadId && msg.threadId !== state.activeThreadId) {
+        state.pendingApprovalThreadIds = Array.isArray(msg.pendingApprovalThreadIds)
+          ? msg.pendingApprovalThreadIds.filter(Boolean)
+          : state.pendingApprovalThreadIds;
+        renderTabs();
+        break;
+      }
       state.pendingApprovals.replaceAll(msg.approvals);
       state.pendingApprovalThreadIds = Array.isArray(msg.pendingApprovalThreadIds)
         ? msg.pendingApprovalThreadIds.filter(Boolean)
@@ -5344,11 +5360,11 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       const banner = el('div', 'banner mcp-restart-banner');
       banner.appendChild(el('span', '', msg.message));
       if (msg.canRestart) {
-        const action = el('button', 'mcp-restart-action', 'Restart & Continue') as HTMLButtonElement;
+        const action = el('button', 'mcp-restart-action', msg.external ? 'Restart Auggie CLI' : 'Restart & Continue') as HTMLButtonElement;
         action.type = 'button';
         action.addEventListener('click', () => {
           bannerHost.innerHTML = '';
-          post({ type: 'mcp:restartContinue', tabId: state.activeThreadId });
+          post({ type: 'mcp:restartContinue', tabId: state.activeThreadId, external: Boolean(msg.external) });
         });
         banner.appendChild(action);
       }

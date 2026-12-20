@@ -28,9 +28,10 @@ export function elicitationFields(request: ElicitationRequest): Array<{
   required: boolean;
   default?: unknown;
 }> {
-  const schema = request.requestedSchema;
-  const required = new Set(schema?.required ?? []);
-  return Object.entries(schema?.properties ?? {}).map(([key, prop]) => {
+  const schema = request?.requestedSchema;
+  if (!schema || typeof schema !== 'object' || !schema.properties || typeof schema.properties !== 'object') return [];
+  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+  return Object.entries(schema.properties).filter(([, prop]) => prop && typeof prop === 'object').map(([key, prop]) => {
     const type = Array.isArray(prop.enum)
       ? 'enum'
       : prop.type === 'boolean'
