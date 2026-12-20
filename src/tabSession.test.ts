@@ -65,15 +65,17 @@ test('idle hibernation respects active/threshold/disable', () => {
 test('new tab sessions start with empty live-task maps', () => {
   const s = createTabSessionState({ tabId: 't1', workspaceRoot: '/a' });
   assert.equal(s.activeTasks.size, 0);
-  assert.equal(s.terminalToTaskId.size, 0);
+  assert.equal(s.liveTaskLedger.terminalToTaskId.size, 0);
+  assert.equal(s.liveTaskLedger.activeTasks.size, 0);
   assert.equal(s.backgroundAgents.size, 0);
 });
 
 test('hibernate clears live tasks for the tab', () => {
   let s = createTabSessionState({ tabId: 't1', workspaceRoot: '/a' });
-  noteShellToolCall(s, { tabId: 't1', toolCallId: 'c1', command: 'npm test' });
-  assert.equal(s.activeTasks.size, 1);
+  noteShellToolCall(s.liveTaskLedger, { tabId: 't1', toolCallId: 'c1', command: 'npm test' });
+  assert.equal(s.liveTaskLedger.activeTasks.size, 1);
   s = hibernateTab(s);
   assert.equal(s.activeTasks.size, 0);
+  assert.equal(s.liveTaskLedger.activeTasks.size, 0);
   assert.equal(s.hibernated, true);
 });

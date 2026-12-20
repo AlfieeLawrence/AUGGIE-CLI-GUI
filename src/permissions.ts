@@ -4,6 +4,7 @@ import {
   evaluateInteractivePlusPermission,
   type InteractivePlusToolKind,
 } from './permissionPolicy';
+import { mcpSessionToolId, sessionAllowHit } from './sessionEscalation';
 
 export type PermissionPreset =
   | 'assisted'
@@ -16,6 +17,9 @@ export type ToolDecision =
   | 'allow_session'
   | 'allow_workspace'
   | 'allow_always'
+  | 'allow_for_session'
+  | 'allow_interactive_plus'
+  | 'allow_autopilot'
   | 'deny';
 
 /** Native file-ops Assisted may auto-approve (path-gated). */
@@ -228,6 +232,10 @@ export function shouldAutoAllowPermission(input: {
   mcpServer?: string;
   mcpRawInput?: unknown;
   mcpReadOnlyHint?: boolean;
+  /** Tab-scoped Allow for Session MCP ids (`server / tool`). */
+  sessionApprovedMcpTools?: ReadonlySet<string>;
+  /** Tab-scoped Allow for Session command prefixes (`git push`). */
+  sessionApprovedCommandPrefixes?: ReadonlySet<string>;
 }): 'allow_once' | undefined {
   const toolKey = input.toolName.trim();
   if (toolKey && input.sessionAllowed.has(toolKey)) {
@@ -248,6 +256,25 @@ export function shouldAutoAllowPermission(input: {
     return 'allow_once';
   }
   if (input.preset === 'autopilot') {
+    return 'allow_once';
+  }
+  const mcpId = mcpSessionToolId(input.mcpServer, input.mcpToolName);
+  const shell = isBashOrShellTool(input.kind, input.toolName, input.title) || Boolean(input.command);
+  const mcp = isMcpTool(input.kind, input.toolName, input.title) || Boolean(mcpId && input.mcpServer);
+  if (
+    sessionAllowHit({
+      isFile: !shell && !mcp && isAssistedFileOp(input.kind, input.toolName, input.title),
+      isShell: shell,
+      isMcp: mcp,
+      filePath: input.filePath,
+      command: input.command,
+      mcpId,
+      explicitlyAllowedPaths: input.explicitlyAllowedPaths,
+      sessionApprovedMcpTools: input.sessionApprovedMcpTools,
+      sessionApprovedCommandPrefixes: input.sessionApprovedCommandPrefixes,
+      workspaceRoot: input.workspaceRoot,
+    })
+  ) {
     return 'allow_once';
   }
   if (input.preset === 'strict') {

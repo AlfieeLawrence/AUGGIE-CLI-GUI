@@ -130,6 +130,7 @@
     "src/types.ts",
     "src/cli.ts",
     "src/auggiePath.ts",
+    "src/slashLocal.ts",
     "src/slashCommands.ts",
     "src/slashCommands.test.ts",
     "src/terminalHandoff.ts",
@@ -139,7 +140,17 @@
     "src/threadStore.ts",
     "src/subagentTracker.ts",
     "src/subagentTracker.test.ts",
-    "src/subagentReadable.ts"
+    "src/subagentReadable.ts",
+    "src/changeMonitor.ts",
+    "src/mcpInventory.ts",
+    "src/v263.test.ts",
+    "src/v264.test.ts",
+    "src/sessionEscalation.ts",
+    "src/escalationUi.ts",
+    "src/activeTasks.ts",
+    "src/liveTaskView.ts",
+    "src/backgroundAgent.ts",
+    "src/subagentOutputTail.ts"
   ],
   "exclude": [],
   "compilerOptions": {

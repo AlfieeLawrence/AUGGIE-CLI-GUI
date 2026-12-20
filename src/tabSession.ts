@@ -6,14 +6,24 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import type { ActiveTask } from './activeTasks';
+import type { BackgroundAgentRecord } from './backgroundAgent';
+import type { ChangedFileRecord } from './changeMonitor';
+import { emptyChangedFiles } from './changeMonitor';
 import type { QueueState } from './queueState';
 import { clearQueue } from './queueState';
 import type { PermissionPreset } from './permissions';
 import {
   createLiveTaskLedger,
-  type ActiveTask,
-  type BackgroundAgent,
+  type LiveTaskLedger,
 } from './liveTasks';
+
+export interface InteractiveHold {
+  id: string;
+  fullCommand: string;
+  displayLabel: string;
+  needsInteractiveTerminal: true;
+}
 
 export interface TabQueueItem {
   id: string;
@@ -32,6 +42,25 @@ export interface TabSessionState {
   pendingQueue: TabQueueItem[];
   queuePaused: boolean;
   explicitlyAllowedPaths: Set<string>;
+  /** Exact MCP ids approved via Allow for Session (`arcadedb / query`). */
+  sessionApprovedMcpTools: Set<string>;
+  /** Normalized shell prefixes approved via Allow for Session (`git push`). */
+  sessionApprovedCommandPrefixes: Set<string>;
+  /** Running shell / MCP / tool calls, keyed by toolCallId or terminalId. */
+  activeTasks: Map<string, ActiveTask>;
+  /** Live drawer open for this tab. Default collapsed. Survives hibernation. */
+  liveTaskExpanded: boolean;
+  /** Last task that ended needing an interactive terminal (Open in Terminal). */
+  interactiveHold?: InteractiveHold;
+  /** Background sub-agents keyed by agent id. */
+  backgroundAgents: Map<string, BackgroundAgentRecord>;
+  /**
+   * Files this tab's own ACP process edited, with pre-edit baselines and line stats.
+   * Never seeded from another tab or from workspace-wide git status.
+   */
+  changedFiles: Map<string, ChangedFileRecord>;
+  /** Change-monitor drawer open state. Collapsed until the user expands it. */
+  filesChangedExpanded: boolean;
   /** Last user/agent activity for idle hibernation. */
   lastActivityAt: number;
   /** True when auggie --acp child was shut down for idle. */
@@ -40,12 +69,8 @@ export interface TabSessionState {
   everSpawned: boolean;
   isTurning: boolean;
   hasPendingApproval: boolean;
-  /** Live shell tasks for this tab (toolCallId and terminalId alias the same record). */
-  activeTasks: Map<string, ActiveTask>;
-  terminalToTaskId: Map<string, string>;
-  toolCallToTaskId: Map<string, string>;
-  /** Background sub-agents — never mixed into the synchronous live-task bar. */
-  backgroundAgents: Map<string, BackgroundAgent>;
+  /** Local shell-task ledger, including toolCallId/terminalId aliases and child processes. */
+  liveTaskLedger: LiveTaskLedger;
   mcpConfigDirty: boolean;
   consecutiveAutoRestarts: number;
   lastModelId?: string;
@@ -76,12 +101,19 @@ export function createTabSessionState(input: {
     pendingQueue: [],
     queuePaused: false,
     explicitlyAllowedPaths: new Set(),
+    sessionApprovedMcpTools: new Set(),
+    sessionApprovedCommandPrefixes: new Set(),
+    activeTasks: new Map(),
+    liveTaskExpanded: false,
+    backgroundAgents: new Map(),
+    changedFiles: emptyChangedFiles(),
+    filesChangedExpanded: false,
     lastActivityAt: Date.now(),
     hibernated: false,
     everSpawned: false,
     isTurning: false,
     hasPendingApproval: false,
-    ...createLiveTaskLedger(),
+    liveTaskLedger: createLiveTaskLedger(),
     mcpConfigDirty: false,
     consecutiveAutoRestarts: 0,
     recentFailures: 0,
@@ -113,6 +145,13 @@ export function ensureTabLogDir(storageRoot: string, tabId: string, sessionId?: 
   const { dir } = tabScopedLogPaths(storageRoot, tabId, sessionId);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+/** Drop Allow-for-Session rules when the tab closes. Hibernate keeps them. */
+export function clearTabSessionScopedAllows(state: TabSessionState): void {
+  state.explicitlyAllowedPaths.clear();
+  state.sessionApprovedMcpTools.clear();
+  state.sessionApprovedCommandPrefixes.clear();
 }
 
 export function touchActivity(state: TabSessionState, now = Date.now()): TabSessionState {
@@ -164,8 +203,10 @@ export function shouldHibernateTab(input: {
 export function hibernateTab(state: TabSessionState): TabSessionState {
   const next = { ...state, hibernated: true, isTurning: false };
   next.activeTasks.clear();
-  next.terminalToTaskId.clear();
-  next.toolCallToTaskId.clear();
+  next.liveTaskLedger.activeTasks.clear();
+  next.liveTaskLedger.terminalToTaskId.clear();
+  next.liveTaskLedger.toolCallToTaskId.clear();
+  next.liveTaskLedger.backgroundAgents.clear();
   next.backgroundAgents.clear();
   return next;
 }

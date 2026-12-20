@@ -62,6 +62,12 @@ export interface SubagentRunView {
   childJsonlPath?: string;
   /** Assisted ask-user blocked write/shell inside a non-interactive subagent. */
   permissionHint?: string;
+  /** Set when the spawn returned immediately and the agent is still running. */
+  background?: {
+    agentId: string;
+    description: string;
+    outputFile?: string;
+  };
 }
 
 export type ReviewFileStatus = 'added' | 'modified' | 'deleted';
@@ -74,18 +80,7 @@ export interface SlashCommandView {
   name: string;
   description: string;
   group: 'actions' | 'commands';
-  action?:
-    | 'new'
-    | 'clear'
-    | 'compact'
-    | 'fork'
-    | 'terminal'
-    | 'export'
-    | 'models'
-    | 'stats'
-    | 'diagnostics'
-    | 'open-config'
-    | 'refresh-models';
+  action?: LocalSlashAction;
   takesArgs?: boolean;
   argumentHint?: string;
   /** `local` = 0 credits (GUI-only); `llm` = may use credits via ACP. */
@@ -95,6 +90,22 @@ export interface SlashCommandView {
 export type ThreadOp = 'rename' | 'delete' | 'open' | 'closeTab';
 
 export type ReviewOp = 'keep' | 'undo' | 'diff';
+
+/** Built-in slash actions. `restart-mcp` and `mcp` never reach session/prompt. */
+export type LocalSlashAction =
+  | 'new'
+  | 'clear'
+  | 'compact'
+  | 'fork'
+  | 'terminal'
+  | 'export'
+  | 'restart-mcp'
+  | 'mcp'
+  | 'models'
+  | 'stats'
+  | 'diagnostics'
+  | 'open-config'
+  | 'refresh-models';
 
 export type McpOp = 'refresh' | 'openConfig' | 'reloadSession';
 
@@ -158,6 +169,10 @@ export interface McpServerStatus {
   status: string;
   /** Where the server name was defined (never includes secrets). */
   origin?: McpOrigin;
+  /** stdio (command) or http (url). Never includes the command or URL itself. */
+  transport?: 'stdio' | 'http';
+  /** Active `--config` TOML source labels, e.g. `postgres (local)`. */
+  sources?: string[];
 }
 
 export interface CatalogModelInfo {
@@ -215,6 +230,8 @@ export interface TabAttentionFlags {
   streaming: boolean;
   approval: boolean;
   readOnly: boolean;
+  /** Running background sub-agents in this tab (0 when none). */
+  backgroundAgents?: number;
 }
 
 export interface ToolPermissionView {
@@ -340,6 +357,10 @@ export type WebviewToHostMessage =
       type: 'agent:restart';
     }
   | {
+      /** Restart every tab's auggie --acp process so MCP config reloads. */
+      type: 'agent:restartAll';
+    }
+  | {
       /** Open a new read-only task tab. */
       type: 'thread:newReadOnly';
     }
@@ -366,6 +387,11 @@ export type WebviewToHostMessage =
       type: 'review:action';
       op: ReviewOp;
       paths?: string[];
+    }
+  | {
+      /** Persist the active tab's files-changed drawer expanded flag. */
+      type: 'review:expanded';
+      expanded: boolean;
     }
   | {
       type: 'mcp:action';
@@ -480,24 +506,34 @@ export type WebviewToHostMessage =
   | {
       /** Execute a built-in GUI slash action. */
       type: 'slash:action';
-      action:
-        | 'new'
-        | 'clear'
-        | 'compact'
-        | 'fork'
-        | 'terminal'
-        | 'export'
-        | 'models'
-        | 'stats'
-        | 'diagnostics'
-        | 'open-config'
-        | 'refresh-models';
+      action: LocalSlashAction;
     }
   | {
       type: 'config:set';
       permissionPreset?: PermissionPreset;
       manualModel?: string;
       thinkingEffort?: ThinkingEffort;
+    }
+  | {
+      /** Live task drawer open/closed for the active tab. */
+      type: 'liveTask:expanded';
+      tabId?: string;
+      expanded: boolean;
+    }
+  | {
+      type: 'subscribeSubagentOutput';
+      tabId: string;
+      agentId: string;
+    }
+  | {
+      type: 'unsubscribeSubagentOutput';
+      tabId: string;
+      agentId?: string;
+    }
+  | {
+      /** Open the raw background-agent .output file in an editor tab. */
+      type: 'subagent:openFile';
+      filePath: string;
     };
 
 // ─── Host → Webview ──────────────────────────────────────────────────────────
@@ -583,6 +619,44 @@ export type HostToWebviewMessage =
       type: 'approval:clear';
     }
   | {
+      /** Sync one tab's composer permission mode (escalation or dropdown). */
+      type: 'permission:mode';
+      tabId: string;
+      permissionPreset: PermissionPreset;
+    }
+  | {
+      type: 'liveTask:state';
+      tabId: string;
+      expanded?: boolean;
+      /** Ring-buffer snapshot. Omitted on incremental updates. */
+      output?: string;
+      task: {
+        id: string;
+        kind: 'shell' | 'mcp' | 'tool';
+        fullCommand: string;
+        displayLabel: string;
+        startedAt: number;
+        extraCount: number;
+        needsInteractiveTerminal?: boolean;
+        sticky?: boolean;
+      } | null;
+    }
+  | {
+      type: 'liveTask:chunk';
+      tabId: string;
+      taskId: string;
+      text: string;
+    }
+  | {
+      type: 'subagent:tail';
+      tabId: string;
+      agentId: string;
+      text: string;
+      mode: 'replace' | 'append';
+      status?: 'running' | 'completed' | 'failed';
+      finishedAt?: number;
+    }
+  | {
       /** Streaming / approval / read-only flags per tab (inactive-tab pills). */
       type: 'tabs:attention';
       attention: Record<string, TabAttentionFlags>;
@@ -640,6 +714,10 @@ export type HostToWebviewMessage =
   | {
       type: 'review:files';
       files: ReviewFile[];
+      /** Owning tab. Webview ignores the payload when this is not the visible tab. */
+      tabId?: string;
+      /** Mirrors TabSession.filesChangedExpanded (default collapsed). */
+      expanded?: boolean;
     }
   | {
       type: 'sessions:list';
@@ -649,6 +727,20 @@ export type HostToWebviewMessage =
   | {
       type: 'mcp:status';
       servers: McpServerStatus[];
+      /** Compact bottom-bar label, e.g. `MCP: postgres(local), playwright`. */
+      label?: string;
+    }
+  | {
+      /** Local system card (restart notice or /mcp status). Not an LLM turn. */
+      type: 'feed:system';
+      tabId?: string;
+      kind: 'notice' | 'mcp';
+      text: string;
+      servers?: Array<{
+        name: string;
+        transport: 'stdio' | 'http';
+        sources: string[];
+      }>;
     }
   | {
       type: 'files:results';

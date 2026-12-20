@@ -3,7 +3,9 @@
  */
 
 import { AcpTransport, type AcpTransportHandlers, type AcpTransportOptions } from './acpTransport';
+import type { ChangedFileRecord } from './changeMonitor';
 import {
+  clearTabSessionScopedAllows,
   createTabSessionState,
   hibernateTab,
   markSpawned,
@@ -160,6 +162,54 @@ export class TabSessionManager {
     this.states.set(tabId, { ...s, isReadOnly });
   }
 
+  setChangeMonitor(
+    tabId: string,
+    monitor: { changedFiles: Map<string, ChangedFileRecord>; filesChangedExpanded?: boolean },
+  ): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, {
+      ...s,
+      changedFiles: monitor.changedFiles,
+      filesChangedExpanded:
+        monitor.filesChangedExpanded !== undefined
+          ? monitor.filesChangedExpanded
+          : s.filesChangedExpanded,
+    });
+  }
+
+  setFilesChangedExpanded(tabId: string, expanded: boolean): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, { ...s, filesChangedExpanded: expanded });
+  }
+
+  clearChangedFiles(tabId: string): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, {
+      ...s,
+      changedFiles: new Map(),
+      filesChangedExpanded: false,
+    });
+  }
+
+  /**
+   * Stop this tab's auggie child (SIGTERM, SIGKILL after 2s) without dropping
+   * session, queue, permissions, or the change monitor.
+   */
+  async shutdownTransport(tabId: string, opts?: { hibernate?: boolean }): Promise<void> {
+    const transport = this.transports.get(tabId);
+    if (transport) {
+      await transport.forceStop(2000);
+      this.transports.delete(tabId);
+    }
+    const state = this.states.get(tabId);
+    if (state && opts?.hibernate) {
+      this.states.set(tabId, hibernateTab(state));
+    }
+  }
+
   setPermissionMode(tabId: string, permissionMode: TabSessionState['permissionMode']): void {
     const s = this.states.get(tabId);
     if (!s) return;
@@ -177,14 +227,19 @@ export class TabSessionManager {
   /** Attention flags for inactive tab pills. */
   attentionByTab(activeTabId: string | undefined): Record<
     string,
-    { streaming: boolean; approval: boolean; readOnly: boolean }
+    { streaming: boolean; approval: boolean; readOnly: boolean; backgroundAgents: number }
   > {
-    const out: Record<string, { streaming: boolean; approval: boolean; readOnly: boolean }> = {};
+    const out: Record<
+      string,
+      { streaming: boolean; approval: boolean; readOnly: boolean; backgroundAgents: number }
+    > = {};
     for (const s of this.states.values()) {
       out[s.tabId] = {
         streaming: s.isTurning && s.tabId !== activeTabId,
         approval: s.hasPendingApproval && s.tabId !== activeTabId,
         readOnly: s.isReadOnly,
+        backgroundAgents: [...s.backgroundAgents.values()].filter((a) => a.status === 'running')
+          .length,
       };
     }
     return out;
@@ -220,6 +275,8 @@ export class TabSessionManager {
   }
 
   async disposeTab(tabId: string): Promise<void> {
+    const state = this.states.get(tabId);
+    if (state) clearTabSessionScopedAllows(state);
     const t = this.transports.get(tabId);
     if (t) {
       await t.dispose();

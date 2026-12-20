@@ -77,6 +77,11 @@
         "title": "Auggie: Run Startup Diagnostics"
       },
       {
+        "command": "auggieChat.restartCli",
+        "title": "Auggie: Restart Auggie CLI",
+        "icon": "$(debug-restart)"
+      },
+      {
         "command": "auggieChat.reloadSession",
         "title": "Auggie Chat: Reload Session",
         "icon": "$(refresh)"

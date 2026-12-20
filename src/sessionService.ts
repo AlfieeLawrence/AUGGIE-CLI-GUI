@@ -108,11 +108,11 @@ export class SessionService {
    * Read-only MCP status from `auggie mcp list`.
    * Empty list means unconfigured — never treat as "healthy".
    */
-  async listMcpServers(): Promise<McpServerStatus[]> {
+  async listMcpServers(timeoutMs = 20_000): Promise<McpServerStatus[]> {
     const result = await runAuggie(['mcp', 'list'], {
       cwd: this.workspaceRoot,
       auggiePath: this.auggiePath,
-      timeoutMs: 20_000,
+      timeoutMs,
     });
     const combined = `${result.stdout}\n${result.stderr}`.trim();
     if (/no mcp servers configured/i.test(combined)) {

@@ -83,6 +83,13 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       await provider.restartActiveAgentAndMcps();
     }),
+    vscode.commands.registerCommand('auggieChat.restartCli', async () => {
+      if (!provider) {
+        void vscode.window.showErrorMessage('Auggie is not active yet.');
+        return;
+      }
+      await provider.restartAllAuggieProcesses({ announce: true });
+    }),
   );
 
   context.subscriptions.push(
