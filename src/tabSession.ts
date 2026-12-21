@@ -28,7 +28,16 @@ export interface InteractiveHold {
 export interface TabQueueItem {
   id: string;
   text: string;
-  attachments?: Array<{ id: string; filePath: string; label: string }>;
+  attachments?: Array<{
+    id: string;
+    filePath: string;
+    label?: string;
+    name?: string;
+    kind?: 'image' | 'file';
+    ephemeral?: boolean;
+  }>;
+  manualModel?: string;
+  thinkingEffort?: string;
 }
 
 export interface TabSessionState {
@@ -41,6 +50,8 @@ export interface TabSessionState {
   permissionMode: PermissionPreset;
   pendingQueue: TabQueueItem[];
   queuePaused: boolean;
+  /** Increments whenever this tab replaces its ACP transport. */
+  transportGeneration: number;
   explicitlyAllowedPaths: Set<string>;
   /** Exact MCP ids approved via Allow for Session (`arcadedb / query`). */
   sessionApprovedMcpTools: Set<string>;
@@ -108,6 +119,7 @@ export function createTabSessionState(input: {
     permissionMode: input.permissionMode || 'interactive_plus',
     pendingQueue: [],
     queuePaused: false,
+    transportGeneration: 0,
     explicitlyAllowedPaths: new Set(),
     sessionApprovedMcpTools: new Set(),
     sessionApprovedCommandPrefixes: new Set(),

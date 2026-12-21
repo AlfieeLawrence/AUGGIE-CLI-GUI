@@ -18,6 +18,11 @@ export class TabSessionManager {
   private readonly states = new Map<string, TabSessionState>();
   private readonly transports = new Map<string, AcpTransport>();
   private hibernateTimer: ReturnType<typeof setInterval> | undefined;
+  private readonly pendingGenerations = new Map<string, number>();
+
+  generationOf(tabId: string): number {
+    return this.states.get(tabId)?.transportGeneration ?? this.pendingGenerations.get(tabId) ?? 0;
+  }
 
   getState(tabId: string): TabSessionState | undefined {
     return this.states.get(tabId);
@@ -34,6 +39,7 @@ export class TabSessionManager {
     let s = this.states.get(input.tabId);
     if (!s) {
       s = createTabSessionState(input);
+      s.transportGeneration = this.pendingGenerations.get(input.tabId) ?? 0;
       this.states.set(input.tabId, s);
     } else {
       if (input.title) s.title = input.title;
@@ -73,6 +79,9 @@ export class TabSessionManager {
     let t = this.transports.get(tabId);
     if (!t) {
       t = new AcpTransport();
+      const state = this.states.get(tabId);
+      if (state) state.transportGeneration += 1;
+      else this.pendingGenerations.set(tabId, (this.pendingGenerations.get(tabId) ?? 0) + 1);
       this.transports.set(tabId, t);
       this.onTransportCreated?.(tabId, t);
     }

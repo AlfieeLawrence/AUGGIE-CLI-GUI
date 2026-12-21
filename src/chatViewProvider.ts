@@ -8,6 +8,10 @@ import { toReviewKey } from './pathCanonical';
 import { AcpTransport, isVirtualAutoModel, type AcpTransportHandlers } from './acpTransport';
 import { readOnlyToolsArg } from './auggieArgs';
 import { TabSessionManager } from './tabSessionManager';
+import { ComposerDraftStore } from './composerDrafts';
+import { applyTabQueueAction, drainTabQueue, queueSnapshotFor, type TabQueueAction, type TabQueueEntry } from './tabQueue';
+import { formatDisconnectError, isClosedConnectionError } from './acpRecovery';
+import { killProcessTree } from './cli';
 import {
   allowToolInHomeSettings,
   augmentSettingsPaths,
@@ -376,6 +380,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private imagePreviewCounter = 0;
   /** Per-tab ACP transports + lifecycle state (multi-session isolation). */
   private readonly tabSessions = new TabSessionManager();
+  private readonly composerDrafts = new ComposerDraftStore();
+  private readonly sendNowByTab = new Map<string, TabQueueEntry>();
+  private readonly queueDraining = new Set<string>();
+  private readonly backgroundSendTabs = new Set<string>();
+  private readonly disconnectErrors = new Map<string, string>();
   /** Inert fallback transport — never started; used when the active tab has no transport yet. */
   private readonly legacyTransport = new AcpTransport();
   /** In-flight per-tab ACP start (dedupes concurrent ensureTabTransport calls). */
@@ -745,6 +754,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.setOpenTabIds(this.getOpenTabIds().filter((id) => id !== threadId));
     // Drop per-tab composer prefs so History reopen / new draft reseeds from defaults.
     this.openTabPrefs.delete(threadId);
+    this.composerDrafts.close(threadId);
+    this.sendNowByTab.delete(threadId);
+    this.post({ type: 'draft:state', tabId: threadId, text: '', closed: true });
     this.cleanupAttachmentsForTab(threadId);
     const closing = this.tabSessions.getState(threadId);
     if (closing) clearTabSessionScopedAllows(closing);
@@ -784,6 +796,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    * dropdown goes through setActiveTabPermissionMode only).
    */
   private syncActiveTabPrefsFromComposer(): void {
+    if (this.backgroundSendTabs.size > 0) return;
     const id = this.activeThreadId;
     if (!id) {
       return;
@@ -1420,7 +1433,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return {};
       },
     });
-    transport.setHandlers(this.buildTabHandlers(threadId));
+    const generation = this.tabSessions.generationOf(threadId);
+    transport.setHandlers({
+      ...this.buildTabHandlers(threadId),
+      transportGeneration: generation,
+      isGenerationCurrent: (gen) => gen === this.tabSessions.generationOf(threadId),
+    });
     const state = this.tabSessions.ensureState({
       tabId: threadId,
       workspaceRoot: this.workspaceRoot() || '',
@@ -1434,7 +1452,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   /** Handlers stamped with the owning threadId — chunks/steps/permissions never cross tabs. */
   private buildTabHandlers(threadId: string): AcpTransportHandlers {
-    return {
+    const handlers: AcpTransportHandlers = {
+      onDisconnect: (info) => {
+        const message = formatDisconnectError(info);
+        acpLog.error('ACP disconnected', { threadId, ...info });
+        if (this.isTabTurning(threadId) || this.tabSessions.getState(threadId)?.isTurning) {
+          this.disconnectErrors.set(threadId, message);
+        }
+        this.resetTabAfterDisconnect(threadId);
+      },
       onChunk: (turnId, delta) => {
         const ctx = this.turnCtx(threadId);
         if (turnId !== ctx.turnId) {
@@ -1570,6 +1596,189 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         void this.refreshMcp();
       },
     };
+    const current = () => {
+      const gen = handlers.transportGeneration;
+      return gen === undefined || !handlers.isGenerationCurrent || handlers.isGenerationCurrent(gen);
+    };
+    return {
+      ...handlers,
+      onChunk: (turnId, delta) => {
+        if (current()) handlers.onChunk(turnId, delta);
+      },
+      onStep: (event) => {
+        if (current()) handlers.onStep(event);
+      },
+      onPermission: (approval) => {
+        if (current()) handlers.onPermission(approval);
+      },
+      onError: (message, recoverable) => {
+        if (!current()) return;
+        if (isClosedConnectionError(message)) this.disconnectErrors.set(threadId, message);
+        handlers.onError(message, recoverable);
+      },
+      onDisconnect: (info) => {
+        if (current()) handlers.onDisconnect?.(info);
+      },
+    };
+  }
+
+  private queueOwners(): Map<string, import('./tabSession').TabSessionState> {
+    return new Map(this.tabSessions.listStates().map((state) => [state.tabId, state]));
+  }
+
+  private pushQueueState(tabId: string): void {
+    const state = this.tabSessions.getState(tabId);
+    if (!state) {
+      this.post({ type: 'queueUpdated', tabId, items: [], paused: false });
+      return;
+    }
+    const snapshot = queueSnapshotFor(state);
+    this.post({ type: 'queueUpdated', tabId, items: snapshot.items, paused: snapshot.paused });
+  }
+
+  private async handleQueueAction(
+    tabId: string,
+    action: TabQueueAction | { op: 'sendNow'; id: string },
+  ): Promise<void> {
+    if (!tabId) return;
+    const state = this.tabSessions.ensureState({
+      tabId,
+      workspaceRoot: this.workspaceRoot() || '',
+    });
+    if (action.op === 'sendNow') {
+      const item = state.pendingQueue.find((entry) => entry.id === action.id);
+      applyTabQueueAction(this.queueOwners(), tabId, { op: 'removeQueued', id: action.id });
+      state.queuePaused = true;
+      if (item) this.sendNowByTab.set(tabId, item);
+      this.pushQueueState(tabId);
+      if (this.isTabTurning(tabId)) {
+        const transport = this.tabSessions.getTransport(tabId);
+        this.tabSessions.setTurning(tabId, false);
+        if (transport?.isAlive()) {
+          void Promise.race([
+            transport.stop(),
+            new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+          ]).catch(() => undefined);
+        }
+      }
+      // Wait briefly for the interrupted turn to finish before sending the chosen item.
+      for (let i = 0; i < 30 && this.tabSessions.getTransport(tabId)?.isTurning; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      state.queuePaused = false;
+      await this.drainQueueForTab(tabId, true);
+      return;
+    }
+    applyTabQueueAction(this.queueOwners(), tabId, action);
+    this.pushQueueState(tabId);
+    if (action.op === 'resume') await this.drainQueueForTab(tabId);
+  }
+
+  /** Drain only the queue owned by `tabId`. */
+  private async drainQueueForTab(tabId: string, sendNow = false): Promise<void> {
+    if (!tabId || this.queueDraining.has(tabId)) return;
+    if (this.isTabTurning(tabId) || this.tabSessions.getTransport(tabId)?.isTurning) return;
+    const state = this.tabSessions.getState(tabId);
+    if (!state) return;
+    if (this.isTabBusy(tabId)) return;
+    let item: TabQueueEntry | undefined;
+    if (sendNow || this.sendNowByTab.has(tabId)) {
+      item = this.sendNowByTab.get(tabId);
+      this.sendNowByTab.delete(tabId);
+    } else {
+      item = drainTabQueue(state);
+    }
+    this.pushQueueState(tabId);
+    if (!item) return;
+    this.queueDraining.add(tabId);
+    queueMicrotask(() => this.queueDraining.delete(tabId));
+    const visibleModel = this.activeModel;
+    const visibleEffort = this.activeEffort;
+    const background = tabId !== this.activeThreadId;
+    if (background) this.backgroundSendTabs.add(tabId);
+    try {
+      this.post({ type: 'queue:dispatched', tabId, item });
+      const attachedFiles = [
+        ...new Set([
+          ...[...item.text.matchAll(/@([^\s]+)/g)].map((match) => match[1]!),
+          ...(item.attachments || []).map((attachment) => attachment.filePath),
+        ]),
+      ];
+      const prefs = this.openTabPrefs.get(tabId);
+      await this.handleSend({
+        type: 'turn:send',
+        tabId,
+        text: item.text,
+        attachedFiles,
+        manualModel: item.manualModel || prefs?.model || undefined,
+        thinkingEffort: (item.thinkingEffort || prefs?.effort) as ThinkingEffort | undefined,
+        submitId: `queued-${tabId}-${item.id}`,
+      });
+    } finally {
+      this.backgroundSendTabs.delete(tabId);
+      if (background) {
+        this.activeModel = visibleModel;
+        this.activeEffort = visibleEffort;
+      }
+    }
+  }
+
+  /** Reset a tab whose ACP process disconnected or whose turn failed. */
+  private resetTabAfterDisconnect(tabId: string, opts?: { killChildren?: boolean }): void {
+    const state = this.tabSessions.getState(tabId);
+    if (!state) return;
+    state.isTurning = false;
+    this.tabSessions.setTurning(tabId, false);
+    this.refreshTaskProcs(tabId);
+    if (opts?.killChildren) {
+      for (const task of state.liveTaskLedger.activeTasks.values()) {
+        const rec = this.terminals.getRecord(task.terminalId || task.id);
+        const pid = rec?.child && 'pid' in rec.child ? (rec.child as { pid?: number }).pid : undefined;
+        if (pid && isChildProcessLive(rec?.child ?? null)) killProcessTree(pid);
+      }
+    }
+    sweepDeadTasks(state.liveTaskLedger, (task) => !opts?.killChildren && isChildProcessLive(task.proc ?? null));
+    if (opts?.killChildren) state.liveTaskLedger.activeTasks.clear();
+    for (const [id, task] of [...state.activeTasks]) {
+      if (!task) state.activeTasks.delete(id);
+    }
+    state.activeTasks.clear();
+    const ctx = this.tabTurns.get(tabId);
+    if (ctx) {
+      for (const step of ctx.steps.values()) {
+        if (step.status === 'running' || step.status === 'pending_approval') {
+          step.status = 'error';
+          if (!/interrupted/i.test(step.label)) step.label = `${step.label} · interrupted`;
+        }
+      }
+    }
+    this.approvalsByThread.clearThread(tabId);
+    state.hasPendingApproval = false;
+    this.tabSessions.getTransport(tabId)?.cancelAllPendingPermissions();
+    for (const [requestId, waiter] of [...this.elicitationWaiters]) {
+      if (waiter.tabId && waiter.tabId !== tabId) continue;
+      if (!waiter.tabId && tabId !== this.activeThreadId) continue;
+      waiter.resolve({ action: 'cancel' });
+      this.elicitationWaiters.delete(requestId);
+      this.post({ type: 'elicitation:clear', requestId });
+    }
+    const transportAlive = Boolean(this.tabSessions.getTransport(tabId)?.isAlive());
+    for (const agent of state.backgroundAgents.values()) {
+      if (agent.status !== 'running') continue;
+      const outputMissing = Boolean(agent.outputFile) && !fs.existsSync(agent.outputFile!);
+      if (!transportAlive || outputMissing || opts?.killChildren) {
+        agent.status = 'failed';
+        agent.finishedAt = Date.now();
+      }
+    }
+    this.post({ type: 'streamEnded', tabId });
+    this.post({ type: 'liveTask:state', ...snapshotLiveTasks(state.liveTaskLedger, tabId) });
+    if (tabId === this.activeThreadId) {
+      this.post({ type: 'approval:clear' });
+      this.postTurnState('idle');
+    }
+    this.pushTabAttention(true);
+    this.pushAgentsState();
   }
 
   /**
@@ -1584,6 +1793,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const state = this.tabSessions.getState(threadId);
     const existing = this.tabSessions.getTransport(threadId);
     if (existing && state?.everSpawned && !state.hibernated) {
+      if (!existing.isAlive() && !existing.isTurning) {
+        const sessionId =
+          state.sessionId ||
+          this.resolveThread(threadId)?.nativeSessionId ||
+          existing.nativeSessionId;
+        acpLog.warn('acp transport dead before send; respawning', { threadId, sessionId });
+        await existing.reconnect(sessionId);
+      }
       return existing;
     }
     const inflight = this.tabStartPromises.get(threadId);
@@ -2076,9 +2293,37 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             }
           }
           break;
+        case 'queue:action':
+          await this.handleQueueAction(msg.tabId, msg.action);
+          break;
+        case 'draft:update':
+          if (msg.text) {
+            this.composerDrafts.save(msg.tabId, {
+              text: msg.text,
+              selectionStart: msg.selectionStart,
+              selectionEnd: msg.selectionEnd,
+            });
+          } else {
+            this.composerDrafts.clear(msg.tabId);
+          }
+          this.post({
+            type: 'draft:state',
+            tabId: msg.tabId,
+            text: msg.text,
+            selectionStart: msg.selectionStart,
+            selectionEnd: msg.selectionEnd,
+            source: msg.source,
+          });
+          break;
+        case 'draft:request':
+          for (const [tabId, draft] of this.composerDrafts.draftsByTabId) {
+            this.post({ type: 'draft:state', tabId, ...draft });
+          }
+          for (const tab of this.tabSessions.listStates()) this.pushQueueState(tab.tabId);
+          break;
         case 'turn:stop': {
           // Stop only the visible tab's turn — other tabs keep running.
-          const stopId = this.activeThreadId;
+          const stopId = msg.tabId || this.activeThreadId;
           for (const [requestId, waiter] of [...this.elicitationWaiters]) {
             if (waiter.tabId && stopId && waiter.tabId !== stopId) continue;
             waiter.resolve({ action: 'cancel' });
@@ -2091,7 +2336,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             this.tabSessions.setPendingApproval(stopId, false);
           }
           tabTransport?.cancelAllPendingPermissions();
-          await tabTransport?.stop();
+          if (stopId) {
+            const queueState = this.tabSessions.getState(stopId);
+            if (queueState && queueState.pendingQueue.length) {
+              queueState.queuePaused = true;
+              this.pushQueueState(stopId);
+            }
+            this.tabSessions.setTurning(stopId, false);
+            this.resetTabAfterDisconnect(stopId, { killChildren: true });
+          }
+          this.postTurnState('idle');
+          if (tabTransport) {
+            // Cancellation must not hold the composer while a dead process fails to answer.
+            const stopping = tabTransport.isAlive()
+              ? Promise.race([tabTransport.stop(), new Promise<void>((resolve) => setTimeout(resolve, 2500))])
+              : tabTransport.stopDead();
+            void stopping.catch(() => undefined);
+          }
           if (stopId) {
             const stopped = this.tabSessions.getState(stopId);
             if (stopped) stopped.wasInterrupted = true;
@@ -2298,6 +2559,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'tab:focus':
           this.syncActiveTabId(msg.threadId);
           this.tabSessions.touch(msg.threadId);
+          this.pushQueueState(msg.threadId);
+          const focusedDraft = this.composerDrafts.get(msg.threadId);
+          this.post({ type: 'draft:state', tabId: msg.threadId, ...focusedDraft });
+          void this.drainQueueForTab(msg.threadId);
           this.pushTabAttention();
           this.pushLiveTaskState(msg.threadId);
           this.replayElicitations(msg.threadId);
@@ -2326,6 +2591,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async handleSend(msg: Extract<WebviewToHostMessage, { type: 'turn:send' }>): Promise<void> {
+    const requestedTab = msg.tabId && (this.tabSessions.getState(msg.tabId) || this.resolveThread(msg.tabId) || this.draftThread?.id === msg.tabId)
+      ? msg.tabId
+      : undefined;
+    if (requestedTab) {
+      this.composerDrafts.clear(requestedTab);
+    } else if (this.activeThreadId) {
+      this.composerDrafts.clear(this.activeThreadId);
+    }
+    const sendTab = requestedTab || this.activeThreadId;
     // Credit safety: local GUI slash actions never reach ACP session/prompt.
     const leading = parseLeadingSlashCommand(msg.text || '');
     if (
@@ -2380,15 +2654,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     msg = { ...msg, text: await this.expandContextProviders(msg.text || '') };
 
     // Sending in a tab clears that tab's Terminal handoff banner.
-    this.clearTerminalHandoffForTab(this.activeThreadId);
+    this.clearTerminalHandoffForTab(sendTab);
 
     await this.ensureStarted();
     // Only THIS tab may block its own send — other tabs run concurrently.
-    if (!this.ready || this.isTabBusy(this.activeThreadId)) {
+    if (!this.ready || this.isTabBusy(sendTab)) {
       this.post({
         type: 'error:banner',
         message: this.ready
-          ? this.approvalsByThread.listForThread(this.activeThreadId ?? '').length > 0
+          ? this.approvalsByThread.listForThread(sendTab ?? '').length > 0
             ? 'This tab is awaiting approval — respond or stop it first.'
             : 'Turn already in progress in this tab.'
           : 'Auggie is not ready yet.',
@@ -2397,10 +2671,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
-    if (!this.activeThreadId) {
+    if (!sendTab) {
       await this.newTask();
     }
-    const threadId = this.activeThreadId;
+    const threadId = sendTab || this.activeThreadId;
     if (!threadId) {
       this.post({
         type: 'error:banner',
@@ -2422,10 +2696,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.pushTabAttention();
     let tabTransport: AcpTransport;
     try {
-      await this.promoteDraftIfNeeded();
+      if (threadId === this.activeThreadId) await this.promoteDraftIfNeeded();
       tabTransport = await this.ensureTabTransport(threadId);
+      if (!tabTransport.isAlive()) {
+        const sessionId = this.resolveThread(threadId)?.nativeSessionId || this.tabSessions.getState(threadId)?.sessionId;
+        await tabTransport.reconnect(sessionId);
+      }
     } catch (err) {
       this.tabSessions.setTurning(threadId, false);
+      this.resetTabAfterDisconnect(threadId);
       this.pushTabAttention();
       this.sweepAndPushLiveTasks(threadId);
       throw err;
@@ -2438,6 +2717,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.pushTabAttention();
       this.sweepAndPushLiveTasks(threadId);
       await this.runPendingPlanRestart(threadId);
+      const disconnect = this.disconnectErrors.get(threadId);
+      if (disconnect) {
+        this.disconnectErrors.delete(threadId);
+        this.resetTabAfterDisconnect(threadId);
+      }
+      void this.drainQueueForTab(threadId);
     }
   }
 
@@ -4267,6 +4552,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       preferredFamily: (['auto', 'claude', 'gpt', 'gemini'].includes(family)
         ? family
         : 'auto') as PreferredFamily,
+      newModelsMode: cfg.get<string>('newModelsMode') === 'heuristic' ? 'heuristic' : 'off',
     };
   }
 

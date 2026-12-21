@@ -341,9 +341,36 @@ export type WebviewToHostMessage =
       submitId?: string;
       retryStronger?: boolean;
       continuation?: boolean;
+      /** Tab that owns this prompt. Queued prompts name their tab explicitly. */
+      tabId?: string;
     }
   | {
       type: 'turn:stop';
+      tabId?: string;
+    }
+  | {
+      type: 'queue:action';
+      tabId: string;
+      action:
+        | { op: 'enqueue'; item: import('./tabQueue').TabQueueEntry }
+        | { op: 'editQueued'; id: string; text?: string }
+        | { op: 'moveQueued'; id: string; direction: 'up' | 'down' }
+        | { op: 'removeQueued'; id: string }
+        | { op: 'clear' }
+        | { op: 'pause' }
+        | { op: 'resume' }
+        | { op: 'sendNow'; id: string };
+    }
+  | {
+      type: 'draft:update';
+      tabId: string;
+      text: string;
+      selectionStart?: number;
+      selectionEnd?: number;
+      source?: string;
+    }
+  | {
+      type: 'draft:request';
     }
   | {
       type: 'turn:retryStronger';
@@ -861,6 +888,30 @@ export type HostToWebviewMessage =
     }
   | {
       type: 'queue:drain';
+      tabId: string;
+    }
+  | {
+      type: 'queueUpdated';
+      tabId: string;
+      items: import('./tabQueue').TabQueueEntry[];
+      paused: boolean;
+    }
+  | {
+      type: 'queue:dispatched';
+      tabId: string;
+      item: import('./tabQueue').TabQueueEntry;
+    }
+  | {
+      type: 'draft:state';
+      tabId: string;
+      text: string;
+      selectionStart?: number;
+      selectionEnd?: number;
+      source?: string;
+      closed?: boolean;
+    }
+  | {
+      type: 'streamEnded';
       tabId: string;
     }
   | {

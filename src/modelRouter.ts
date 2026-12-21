@@ -50,7 +50,7 @@ export type AutoProfileId = 'auto:efficient' | 'auto:regular' | 'auto:max';
 /** Legacy `auto` is treated as Auto Regular. */
 export type AutoSelection = AutoProfileId | 'auto';
 
-export type ModelVendor = 'anthropic' | 'openai' | 'google' | 'xai' | 'other';
+export type ModelVendor = 'anthropic' | 'openai' | 'google' | 'xai' | 'deepseek' | 'zhipu' | 'other';
 
 export type ModelTier = 1 | 2 | 3 | 4;
 
