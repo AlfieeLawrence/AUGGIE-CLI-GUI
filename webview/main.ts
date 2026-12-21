@@ -26,6 +26,13 @@ import {
   type QueueState,
 } from '../src/queueState';
 import { formatModelEffortBadge } from '../src/defaults';
+import { ComposerDraftStore } from '../src/composerDrafts';
+import { acceptQueueUpdate, type QueueSnapshot, type TabQueueAction, type TabQueueEntry } from '../src/tabQueue';
+
+const composerDrafts = new ComposerDraftStore();
+const queuesByTabId = new Map<string, QueueSnapshot>();
+const viewSourceId = `view_${Math.random().toString(36).slice(2, 10)}`;
+let draftOwnerTabId: string | undefined;
 import { planSummary } from '../src/planEntries';
 import {
   filterRailAgents,
@@ -379,6 +386,8 @@ const state = {
       kind: 'image' | 'file';
       ephemeral: boolean;
     }>;
+    manualModel?: string;
+    thinkingEffort?: string;
   }>,
   queuePaused: false,
   isSubmitting: false,
@@ -694,6 +703,7 @@ clearQueueBtn.addEventListener('click', () => {
   const cleared = clearQueue();
   state.pendingQueue = cleared.items;
   state.queuePaused = cleared.paused;
+  sendQueueAction({ op: 'clear' });
   renderQueueTray();
 });
 const resumeQueueBtn = el('button', 'pill-btn-subtle', 'Resume') as HTMLButtonElement;
@@ -702,8 +712,8 @@ resumeQueueBtn.id = 'resumeQueueBtn';
 resumeQueueBtn.hidden = true;
 resumeQueueBtn.addEventListener('click', () => {
   state.queuePaused = false;
+  sendQueueAction({ op: 'resume' });
   renderQueueTray();
-  drainQueueIfIdle();
 });
 queueHeaderActions.append(clearQueueBtn, resumeQueueBtn);
 queueTrayHeader.append(queueTrayTitle, queueHeaderActions);
@@ -768,7 +778,11 @@ function syncComposerTriggers(): void {
   closeSuggest();
 }
 
-textarea.addEventListener('input', () => syncComposerTriggers());
+textarea.addEventListener('input', () => {
+  syncComposerTriggers();
+  saveComposerDraft();
+});
+textarea.addEventListener('select', () => saveComposerDraft());
 textarea.addEventListener('keyup', () => syncComposerTriggers());
 textarea.addEventListener('click', () => syncComposerTriggers());
 textarea.addEventListener('keydown', (event) => {
@@ -977,8 +991,9 @@ stopBtn.addEventListener('click', () => {
   });
   state.queuePaused = paused.paused;
   state.sendNowItem = undefined;
+  sendQueueAction({ op: 'pause' });
   renderQueueTray();
-  post({ type: 'turn:stop' });
+  post({ type: 'turn:stop', tabId: state.activeThreadId });
 });
 const sendBtn = iconBtn('Send (Enter)', ICONS.send, 'submitPromptBtn');
 sendBtn.classList.add('flat-icon', 'send-btn');
@@ -1015,7 +1030,25 @@ costReadout.addEventListener('click', (e) => {
   e.stopPropagation();
   state.ctxOpen = !state.ctxOpen;
   renderCtxPopover();
-  post({ type: 'session:stats' });
+});
+costReadout.addEventListener('mouseenter', () => {
+  if (state.ctxOpen) return;
+  state.ctxOpen = true;
+  renderCtxPopover();
+});
+costReadout.addEventListener('mouseleave', (e) => {
+  const next = e.relatedTarget as Node | null;
+  if (next && ctxPopover.contains(next)) return;
+  if (!costReadout.matches(':focus-visible')) {
+    state.ctxOpen = false;
+    renderCtxPopover();
+  }
+});
+ctxPopover.addEventListener('mouseleave', (e) => {
+  const next = e.relatedTarget as Node | null;
+  if (next && costReadout.contains(next)) return;
+  state.ctxOpen = false;
+  renderCtxPopover();
 });
 const ctxBtn = costReadout; // reuse ctx popover trigger
 const statusDividerMcp = el('span', 'status-div', '|');
@@ -1406,6 +1439,7 @@ function dispatchTurnSend(
   state.isSubmitting = true;
   post({
     type: 'turn:send',
+    tabId: state.activeThreadId,
     text,
     attachedFiles,
     attachments: (attachments || []).map((att) => ({
@@ -1436,6 +1470,7 @@ function onSubmitPrompt(): void {
   textarea.value = '';
   clearComposerAttachments();
   autosize();
+  clearComposerDraft(state.activeThreadId);
 
   if (interceptLocalMcpSlash(text)) return;
 
@@ -1451,6 +1486,8 @@ function onSubmitPrompt(): void {
       id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       text,
       attachments: attachedSnapshot,
+      manualModel: modelSelect.value || state.manualModel || state.activeModel || undefined,
+      thinkingEffort: state.thinkingEffort,
     };
     const next = enqueueWhileStreaming(
       { items: state.pendingQueue, paused: state.queuePaused },
@@ -1458,6 +1495,7 @@ function onSubmitPrompt(): void {
     );
     state.pendingQueue = next.items;
     state.queuePaused = next.paused;
+    sendQueueAction({ op: 'enqueue', item });
     renderQueueTray();
     return;
   }
@@ -1516,6 +1554,8 @@ function renderQueueTray(): void {
       textarea.value = item.text;
       state.pendingAttachments = item.attachments.map((a) => ({ ...a }));
       state.attachedPills = [];
+      sendQueueAction({ op: 'editQueued', id: item.id });
+      saveComposerDraft();
       renderAttachStrip();
       renderQueueTray();
       autosize();
@@ -1529,13 +1569,9 @@ function renderQueueTray(): void {
       const next = removeQueueItem(queueControllerState(), item.id);
       state.pendingQueue = next.items;
       state.queuePaused = false;
-      state.sendNowItem = item;
+      state.sendNowItem = undefined;
       renderQueueTray();
-      if (state.running && isViewingRunningTab()) {
-        post({ type: 'turn:stop' });
-      } else {
-        drainQueueIfIdle();
-      }
+      sendQueueAction({ op: 'sendNow', id: item.id });
     });
     const removeBtn = el('button', 'icon-btn-muted') as HTMLButtonElement;
     removeBtn.type = 'button';
@@ -1545,6 +1581,7 @@ function renderQueueTray(): void {
       const next = removeQueueItem(queueControllerState(), item.id);
       state.pendingQueue = next.items;
       state.queuePaused = next.paused;
+      sendQueueAction({ op: 'removeQueued', id: item.id });
       for (const att of item.attachments) {
         if (att.ephemeral) {
           post({
@@ -1563,6 +1600,7 @@ function renderQueueTray(): void {
     upBtn.disabled = index === 0;
     upBtn.addEventListener('click', () => {
       state.pendingQueue = moveQueueItem(queueControllerState(), item.id, 'up').items;
+      sendQueueAction({ op: 'moveQueued', id: item.id, direction: 'up' });
       renderQueueTray();
     });
     const downBtn = el('button', 'icon-btn-muted', '↓') as HTMLButtonElement;
@@ -1571,6 +1609,7 @@ function renderQueueTray(): void {
     downBtn.disabled = index === state.pendingQueue.length - 1;
     downBtn.addEventListener('click', () => {
       state.pendingQueue = moveQueueItem(queueControllerState(), item.id, 'down').items;
+      sendQueueAction({ op: 'moveQueued', id: item.id, direction: 'down' });
       renderQueueTray();
     });
     actions.append(editBtn, upBtn, downBtn, sendNowBtn, removeBtn);
@@ -1579,31 +1618,104 @@ function renderQueueTray(): void {
   });
 }
 
-function drainQueueIfIdle(): void {
-  if (state.running || isBusyElsewhere()) return;
-  if (state.sendNowItem) {
-    const item = state.sendNowItem;
-    state.sendNowItem = undefined;
-    const attachedFiles = [
-      ...new Set([
-        ...extractAtFiles(item.text),
-        ...item.attachments.map((a) => a.filePath),
-      ]),
-    ];
-    dispatchTurnSend(item.text, attachedFiles, item.attachments);
-    return;
-  }
-  if (state.queuePaused) return;
-  const next = state.pendingQueue.shift();
-  if (!next) {
-    renderQueueTray();
-    return;
-  }
+type QueueActionMessage =
+  | TabQueueAction
+  | { op: 'sendNow'; id: string };
+
+function sendQueueAction(action: QueueActionMessage, tabId = state.activeThreadId): void {
+  if (!tabId) return;
+  queuesByTabId.set(tabId, {
+    tabId,
+    items: state.pendingQueue.map((item) => ({ ...item, attachments: item.attachments.map((a) => ({ ...a })) })),
+    paused: state.queuePaused,
+  });
+  post({ type: 'queue:action', tabId, action: action as Extract<WebviewToHostMessage, { type: 'queue:action' }>['action'] });
+}
+
+function queueItemsForView(items: TabQueueEntry[]): typeof state.pendingQueue {
+  return items.map((item) => ({
+    id: item.id,
+    text: item.text,
+    manualModel: item.manualModel,
+    thinkingEffort: item.thinkingEffort,
+    attachments: (item.attachments || []).map((a) => ({
+      id: a.id,
+      name: a.name || a.label || a.filePath,
+      filePath: a.filePath,
+      kind: a.kind || (/\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(a.filePath) ? 'image' : 'file'),
+      ephemeral: Boolean(a.ephemeral),
+    })),
+  }));
+}
+
+/** Replace the queue strip with the queue belonging to this tab. */
+function showQueueForTab(tabId: string | undefined): void {
+  const snapshot = tabId ? queuesByTabId.get(tabId) : undefined;
+  state.pendingQueue = snapshot ? queueItemsForView(snapshot.items) : [];
+  state.queuePaused = snapshot ? snapshot.paused : false;
   renderQueueTray();
-  const attachedFiles = [
-    ...new Set([...extractAtFiles(next.text), ...next.attachments.map((a) => a.filePath)]),
-  ];
-  dispatchTurnSend(next.text, attachedFiles, next.attachments);
+}
+
+/** The host dispatches each tab's queue. The webview only displays it. */
+function drainQueueIfIdle(): void {
+  renderQueueTray();
+}
+
+function saveComposerDraft(): void {
+  const tabId = draftOwnerTabId || state.activeThreadId;
+  if (!tabId) return;
+  composerDrafts.save(tabId, {
+    text: textarea.value,
+    selectionStart: textarea.selectionStart ?? undefined,
+    selectionEnd: textarea.selectionEnd ?? undefined,
+  });
+  post({
+    type: 'draft:update',
+    tabId,
+    text: textarea.value,
+    selectionStart: textarea.selectionStart ?? undefined,
+    selectionEnd: textarea.selectionEnd ?? undefined,
+    source: viewSourceId,
+  });
+}
+
+function clearComposerDraft(tabId: string | undefined): void {
+  if (!tabId) return;
+  composerDrafts.clear(tabId);
+  post({ type: 'draft:update', tabId, text: '', source: viewSourceId });
+}
+
+function restoreComposerDraft(tabId: string | undefined): void {
+  const draft = composerDrafts.get(tabId);
+  textarea.value = draft.text;
+  draftOwnerTabId = tabId;
+  autosize();
+  if (draft.text && draft.selectionStart != null) {
+    const end = draft.selectionEnd ?? draft.selectionStart;
+    try {
+      textarea.setSelectionRange(draft.selectionStart, end);
+    } catch {
+      // Selection is unavailable while the textarea is detached.
+    }
+  }
+  closeSuggest();
+  state.slashOpen = false;
+  renderSlashMenu();
+  resetComposerTriggerDismissal();
+}
+
+function switchComposerTab(nextTabId: string | undefined): void {
+  const previous = draftOwnerTabId;
+  if (previous && previous !== nextTabId) {
+    composerDrafts.save(previous, {
+      text: textarea.value,
+      selectionStart: textarea.selectionStart ?? undefined,
+      selectionEnd: textarea.selectionEnd ?? undefined,
+    });
+  }
+  if (!previous || previous !== nextTabId) restoreComposerDraft(nextTabId);
+  else draftOwnerTabId = nextTabId;
+  showQueueForTab(nextTabId);
 }
 
 /** @deprecated dual-purpose handler — prefer onSubmitPrompt / stopBtn */
@@ -1642,6 +1754,7 @@ function clearTranscript(): void {
 
 function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
   const switchingTab = Boolean(state.activeThreadId && state.activeThreadId !== thread.id);
+  switchComposerTab(thread.id);
   if (switchingTab || (state.liveTaskTabId && state.liveTaskTabId !== thread.id)) {
     clearLiveTaskBar();
   }
@@ -4014,6 +4127,7 @@ function renderTabs(): void {
       unsubscribeSubagentOutput();
       state.inspectingSubagentId = undefined;
       renderSubagentDrawer();
+      switchComposerTab(threadId);
       state.activeThreadId = threadId;
       state.review = [];
       state.isChangesDockCollapsed = true;
@@ -6172,7 +6286,52 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     }
     case 'queue:drain':
-      if (msg.tabId === state.activeThreadId) queueMicrotask(() => drainQueueIfIdle());
+      break;
+    case 'queueUpdated': {
+      queuesByTabId.set(msg.tabId, { tabId: msg.tabId, items: msg.items, paused: msg.paused });
+      if (!acceptQueueUpdate(msg, state.activeThreadId)) break;
+      state.pendingQueue = queueItemsForView(msg.items);
+      state.queuePaused = msg.paused;
+      renderQueueTray();
+      break;
+    }
+    case 'queue:dispatched': {
+      if (msg.tabId !== state.activeThreadId) break;
+      hideEmptyState();
+      appendUserMessage(
+        msg.item.text,
+        queueItemsForView([msg.item])[0]?.attachments,
+      );
+      pinAndScrollToBottom();
+      break;
+    }
+    case 'draft:state': {
+      if (msg.closed) {
+        composerDrafts.close(msg.tabId);
+        if (draftOwnerTabId === msg.tabId) {
+          textarea.value = '';
+          autosize();
+        }
+        break;
+      }
+      if (msg.source === viewSourceId) break;
+      composerDrafts.save(msg.tabId, {
+        text: msg.text,
+        selectionStart: msg.selectionStart,
+        selectionEnd: msg.selectionEnd,
+      });
+      if (msg.tabId === draftOwnerTabId && textarea.value !== msg.text) {
+        textarea.value = msg.text;
+        autosize();
+      }
+      break;
+    }
+    case 'streamEnded':
+      if (msg.tabId === state.activeThreadId) {
+        state.running = false;
+        renderChrome();
+        renderTabs();
+      }
       break;
     case 'composer:hint': {
       const hint = msg.message?.trim();
@@ -6418,6 +6577,7 @@ window.addEventListener(
 post({ type: 'session:action', op: 'list' });
 post({ type: 'slash:list' });
 post({ type: 'view:ready' });
+post({ type: 'draft:request' });
 renderAgentsRail();
 renderPlanStrip();
 

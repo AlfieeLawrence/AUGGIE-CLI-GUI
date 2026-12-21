@@ -39,6 +39,7 @@ export interface AutoRoutingSettings {
   tierOverrides?: Record<string, RegistryTier>;
   excludeModels?: string[];
   preferredFamily?: PreferredFamily;
+  newModelsMode?: 'off' | 'heuristic';
 }
 
 export interface LiveCatalogModel {
@@ -75,6 +76,8 @@ export interface RegistryModel {
   pricingVerified?: boolean;
   pinned?: boolean;
   family: PreferredFamily | 'other';
+  /** Live model absent from a loaded guide while new models stay off for Auto. */
+  unreviewed?: boolean;
 }
 
 export interface OrgDisabledRecord {
@@ -461,6 +464,16 @@ export function buildModelRegistry(input: {
       source = 'heuristic';
     }
 
+    const newModelsMode = input.settings?.newModelsMode === 'heuristic' ? 'heuristic' : 'off';
+    const unreviewed =
+      newModelsMode === 'off' &&
+      Boolean(input.guide) &&
+      !guideEntry &&
+      !override;
+    if (unreviewed) {
+      tier = 'excluded';
+    }
+
     const quarantinedDefault = heuristicTier(normalizedId, latest) === 'excluded' && source === 'heuristic';
     const orgDisabled = isOrgDisabled(normalizedId, input.orgDisabled ?? [], input.now);
     const filtered = excluded.has(normalizedId) || tier === 'excluded';
@@ -477,9 +490,12 @@ export function buildModelRegistry(input: {
       version: parseRegistryVersion(normalizedId),
       longContext: /-500k\b/.test(normalizedId) || (guideEntry?.maxContext ?? 0) >= 500_000,
       quarantined: quarantinedDefault || tier === 'excluded',
+      unreviewed,
       quarantineReason:
         tier === 'excluded'
-          ? /^butler_|prism/.test(normalizedId)
+          ? unreviewed
+            ? 'new / unreviewed'
+            : /^butler_|prism/.test(normalizedId)
             ? 'server-side meta-router'
             : quarantinedDefault
                 ? 'unrecognized codename'
@@ -500,6 +516,7 @@ export function buildModelRegistry(input: {
       pinned: guideEntry?.pinned,
       family: familyOf(normalizedId),
     });
+    if (unreviewed) out[out.length - 1]!.source = 'heuristic';
   }
   return sortRegistry(out, input.contextTokens ?? 0);
 }
@@ -650,7 +667,16 @@ export function renderRegistryMarkdown(input: {
       lines.push('');
     }
   }
-  const inactive = input.models.filter((m) => m.filtered || m.orgDisabled || m.quarantined);
+  const unreviewed = input.models.filter((m) => m.unreviewed);
+  if (unreviewed.length) {
+    lines.push('## New / Unreviewed (Auto Off)', '');
+    lines.push('These models are not listed in `models-guide.md`. Run `/refresh-models`, or opt one in with `auggie.autoRouting.tierOverrides`.', '');
+    for (const model of unreviewed) {
+      lines.push(`- \`${model.acpValue}\``);
+    }
+    lines.push('');
+  }
+  const inactive = input.models.filter((m) => !m.unreviewed && (m.filtered || m.orgDisabled || m.quarantined));
   lines.push('## Excluded', '');
   if (!inactive.length) lines.push('_None._', '');
   for (const model of inactive) {

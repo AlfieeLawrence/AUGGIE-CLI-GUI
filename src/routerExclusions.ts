@@ -2,7 +2,7 @@
  * Normalize + compare Auto / composer router exclusion lists (pure — no vscode).
  */
 
-export const ROUTER_VENDOR_IDS = ['anthropic', 'openai', 'google', 'xai', 'prism'] as const;
+export const ROUTER_VENDOR_IDS = ['anthropic', 'openai', 'google', 'xai', 'deepseek', 'zhipu', 'prism'] as const;
 export type RouterVendorId = (typeof ROUTER_VENDOR_IDS)[number];
 
 export const ROUTER_VENDOR_PILLS: ReadonlyArray<{ id: RouterVendorId; label: string }> = [
@@ -10,6 +10,8 @@ export const ROUTER_VENDOR_PILLS: ReadonlyArray<{ id: RouterVendorId; label: str
   { id: 'openai', label: 'OpenAI' },
   { id: 'google', label: 'Google' },
   { id: 'xai', label: 'xAI' },
+  { id: 'deepseek', label: 'DeepSeek' },
+  { id: 'zhipu', label: 'Zhipu' },
   { id: 'prism', label: 'Prism' },
 ];
 
@@ -68,10 +70,16 @@ export function underlyingVendorId(
   if (prism === 'other') return 'other';
 
   const s = `${id} ${label || ''}`.toLowerCase();
-  if (/claude|anthropic|haiku|sonnet|opus/.test(s)) return 'anthropic';
-  if (/gpt|openai|\bluna\b|\bterra\b|\bsol\b|o[1-9]/.test(s)) return 'openai';
-  if (/gemini|google|\bflash\b|\bargon\b|\bneon\b|\bcarbon\b/.test(s)) return 'google';
+  // Explicit vendor names win over tier words such as "flash".
+  if (/(^|[^a-z])deepseek/.test(s)) return 'deepseek';
+  if (/(^|[^a-z])glm|zhipu/.test(s)) return 'zhipu';
+  if (/claude|anthropic/.test(s)) return 'anthropic';
+  if (/gpt|openai|(^|[^a-z0-9])o[134]([^a-z0-9]|$)/.test(s)) return 'openai';
+  if (/gemini|google/.test(s)) return 'google';
   if (/grok|xai|x-ai/.test(s)) return 'xai';
+  if (/haiku|sonnet|opus/.test(s)) return 'anthropic';
+  if (/\bluna\b|\bterra\b|\bsol\b/.test(s)) return 'openai';
+  if (/\bflash\b|\bargon\b|\bneon\b|\bcarbon\b/.test(s)) return 'google';
   return 'other';
 }
 
@@ -259,9 +267,11 @@ export function exclusionVendorForModel(
   if (model.isPrism ?? isPrismModel(model.id, model.label)) {
     return 'prism';
   }
+  const detected = underlyingVendorId(model.id, model.label);
+  if (detected === 'deepseek' || detected === 'zhipu') return detected;
   const underlying =
     (model.vendor as RouterVendorId | 'other' | undefined) ||
-    underlyingVendorId(model.id, model.label);
+    detected;
   return underlying;
 }
 

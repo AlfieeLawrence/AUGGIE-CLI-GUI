@@ -1,5 +1,13 @@
 import type { Auggie } from '@augmentcode/auggie-sdk';
 import { acpLog } from './acpLog';
+import {
+  formatDisconnectError,
+  isCurrentTransportGeneration,
+  isProcessAlive,
+  shouldRetryClosedConnection,
+  isClosedConnectionError as isConnectionFailure,
+  type ProcessLivenessLike,
+} from './acpRecovery';
 import { buildAuggieAcpArgs } from './auggieArgs';
 import { resolveAuggiePath } from './auggiePath';
 import { escalateKillProcessTree, killProcessTree, terminateProcessTree } from './cli';
@@ -164,6 +172,11 @@ export interface AcpTransportHandlers {
     contextSize?: number;
   }) => void;
   onError: (message: string, recoverable: boolean) => void;
+  /** The ACP child exited or its connection closed. */
+  onDisconnect?: (info: { message: string; exitCode?: number | null; signalCode?: string | null; stderrTail?: string }) => void;
+  /** Generation assigned by the owning tab. Callbacks from older transports are ignored. */
+  transportGeneration?: number;
+  isGenerationCurrent?: (generation: number) => boolean;
   onReady?: (sessionId: string | undefined) => void;
   /** Native `--session` failed and ACP was restarted fresh (UI history unchanged). */
   onSoftResume?: () => void;
@@ -231,6 +244,12 @@ export class AcpTransport {
   /** Recent tool_call updates for correlating mismatched permission toolCallIds. */
   private readonly recentToolCalls: RecentToolCallHint[] = [];
   private startGeneration = 0;
+  private closed = false;
+  private stderrTail = '';
+  private lastExitCode: number | null | undefined;
+  private lastExitSignal: string | null | undefined;
+  private turnSawOutput = false;
+  private lastPromptError: string | undefined;
   private lifecycleQueue: Promise<void> = Promise.resolve();
   private configOptions: SessionConfigOption[] = [];
   private terminals: TaskTerminalService | undefined;
@@ -252,6 +271,109 @@ export class AcpTransport {
 
   get isTurning(): boolean {
     return this.turning;
+  }
+
+  private childProcess(): (ProcessLivenessLike & {
+    pid?: number;
+    on?: (event: string, listener: (...args: any[]) => void) => unknown;
+    stderr?: { on?: (event: string, listener: (chunk: unknown) => void) => unknown } | null;
+  }) | null {
+    const runtime = this.client as unknown as {
+      auggieProcess?: ProcessLivenessLike & {
+        pid?: number;
+        on?: (event: string, listener: (...args: any[]) => void) => unknown;
+        stderr?: { on?: (event: string, listener: (chunk: unknown) => void) => unknown } | null;
+      };
+    } | null;
+    return runtime?.auggieProcess ?? null;
+  }
+
+  /** True while the ACP child can still accept writes on stdin. */
+  isAlive(): boolean {
+    return isProcessAlive({
+      closed: this.closed,
+      hasClient: Boolean(this.client),
+      proc: this.childProcess(),
+    });
+  }
+
+  get exitDetails(): { exitCode?: number | null; signalCode?: string | null; stderrTail: string } {
+    const proc = this.childProcess();
+    return {
+      exitCode: proc?.exitCode ?? this.lastExitCode,
+      signalCode: proc?.signalCode ?? this.lastExitSignal,
+      stderrTail: this.stderrTail,
+    };
+  }
+
+  private generationIsCurrent(): boolean {
+    const generation = this.handlers?.transportGeneration;
+    if (generation === undefined || !this.handlers?.isGenerationCurrent) return true;
+    return isCurrentTransportGeneration(generation, this.handlers.isGenerationCurrent(generation) ? generation : generation + 1);
+  }
+
+  private watchChild(client: Auggie, generation: number): void {
+    const runtime = client as unknown as {
+      auggieProcess?: {
+        exitCode?: number | null;
+        signalCode?: string | null;
+        on?: (event: string, listener: (...args: any[]) => void) => unknown;
+        stderr?: { on?: (event: string, listener: (chunk: unknown) => void) => unknown } | null;
+      };
+      connection?: { closed?: Promise<unknown> };
+    };
+    const proc = runtime.auggieProcess;
+    proc?.stderr?.on?.('data', (chunk: unknown) => {
+      this.stderrTail = `${this.stderrTail}${String(chunk)}`.slice(-2000);
+    });
+    const ended = (code?: number | null, signal?: string | null) => {
+      if (generation !== this.startGeneration) return;
+      if (this.client !== client) return;
+      if (!this.generationIsCurrent()) return;
+      this.lastExitCode = code ?? proc?.exitCode ?? null;
+      this.lastExitSignal = signal ?? proc?.signalCode ?? null;
+      this.closed = true;
+      const wasTurning = this.turning;
+      this.turning = false;
+      if (wasTurning || !this.cancelRequested) {
+        this.handlers?.onDisconnect?.({
+          message: 'ACP connection closed',
+          exitCode: this.lastExitCode,
+          signalCode: this.lastExitSignal,
+          stderrTail: this.stderrTail,
+        });
+      }
+    };
+    proc?.on?.('exit', (code: number | null, signal: string | null) => ended(code, signal));
+    proc?.on?.('close', (code: number | null, signal: string | null) => ended(code, signal));
+    proc?.on?.('error', () => ended());
+    void runtime.connection?.closed?.then(() => ended()).catch(() => ended());
+  }
+
+  /** Respawn `auggie --acp` and attach it to the existing session. */
+  async reconnect(sessionId?: string): Promise<void> {
+    const keep = nativeSessionRef(sessionId) || this.pinnedSessionRef() || nativeSessionRef(this.options?.sessionId);
+    if (this.options && keep) {
+      this.options = { ...this.options, sessionId: keep, forkFrom: undefined };
+    }
+    this.closed = false;
+    await this.respawn('reconnect');
+    if (!this.isAlive()) {
+      throw new Error(formatDisconnectError({ message: 'ACP connection closed', ...this.exitDetails }));
+    }
+  }
+
+  /** Stop without waiting for a dead process to acknowledge cancellation. */
+  async stopDead(): Promise<void> {
+    this.cancelRequested = true;
+    this.cancelAllPendingPermissions();
+    this.turning = false;
+    this.currentTurnId = null;
+    if (!this.isAlive()) {
+      this.cancelRequested = false;
+      return;
+    }
+    await this.stop();
   }
 
   setReviewFsBridge(bridge: AcpFsBridge | undefined): void {
@@ -597,6 +719,15 @@ export class AcpTransport {
     },
   ): Promise<ModelSwitchResult> {
     this.lastConfigError = undefined;
+    if (this.options && !this.turning && !this.isAlive()) {
+      try {
+        await this.reconnect();
+      } catch (err) {
+        acpLog.warn('reconnect before set_config_option failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     const concrete = concreteModel(model);
     if (!concrete || this.turning) {
       return { switched: false, respawned: false, reason: 'busy or invalid model' };
@@ -876,6 +1007,8 @@ export class AcpTransport {
       });
 
       this.client = client;
+      this.closed = false;
+      this.watchChild(client, generation);
       const runtime = client as unknown as { sessionId?: string | null };
       // If we resumed a UUID, keep that id even if the runtime field is briefly unset.
       this.runtimeAcpSessionId =
@@ -994,11 +1127,12 @@ export class AcpTransport {
     text: string,
     opts?: { expectedSessionId?: string },
   ): Promise<void> {
-    if (!this.client) {
-      throw new Error('Auggie ACP is not ready.');
-    }
     if (this.turning) {
       throw new Error('Turn already in progress.');
+    }
+    if (!this.isAlive()) {
+      if (!this.options) throw new Error('Auggie ACP is not ready.');
+      await this.reconnect(opts?.expectedSessionId);
     }
 
     await this.ensureBoundForPrompt(opts?.expectedSessionId);
@@ -1010,23 +1144,58 @@ export class AcpTransport {
     this.subagents.clear();
     this.turnUpdateKinds.clear();
     this.usageReportedThisTurn = false;
+    this.turnSawOutput = false;
+    this.lastPromptError = undefined;
 
+    let retries = 0;
     try {
-      const result = await this.client.prompt(text);
-      this.logUsageProbe(result);
-      this.ingestPromptUsage(result);
-      if (!this.usageReportedThisTurn) {
-        // Auggie 1.2.3 often omits usage over ACP — keep UI at — (no fake estimates).
-        acpLog.info('acp.usage_probe.none', {
-          note: 'No native context/cost fields mapped this turn',
-        });
-      }
-    } catch (err) {
-      if (!this.cancelRequested) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (!/cancel|abort/i.test(message)) {
-          this.handlers?.onError(message, true);
+      for (;;) {
+        let failure: string | undefined;
+        try {
+          if (!this.client || !this.isAlive()) {
+            throw new Error('ACP connection closed');
+          }
+          const result = await this.client.prompt(text);
+          this.logUsageProbe(result);
+          this.ingestPromptUsage(result);
+          if (!this.usageReportedThisTurn) {
+            // Auggie 1.2.3 often omits usage over ACP — keep UI at — (no fake estimates).
+            acpLog.info('acp.usage_probe.none', {
+              note: 'No native context/cost fields mapped this turn',
+            });
+          }
+        } catch (err) {
+          failure = err instanceof Error ? err.message : String(err);
         }
+        if (!failure) break;
+        if (this.cancelRequested || /cancel|abort/i.test(failure)) break;
+        if (
+          shouldRetryClosedConnection({
+            message: failure,
+            attempts: retries,
+            assistantOutput: this.turnSawOutput,
+            cancelled: this.cancelRequested,
+          })
+        ) {
+          retries += 1;
+          acpLog.warn('ACP connection closed before output; respawning once', { turnId, failure });
+          try {
+            this.turning = false;
+            await this.reconnect(opts?.expectedSessionId);
+            await this.ensureBoundForPrompt(opts?.expectedSessionId);
+            this.turning = true;
+            continue;
+          } catch (retryErr) {
+            failure = retryErr instanceof Error ? retryErr.message : String(retryErr);
+          }
+        }
+        const message = isConnectionFailure(failure)
+          ? formatDisconnectError({ message: failure, ...this.exitDetails })
+          : failure;
+        this.lastPromptError = message;
+        this.handlers?.onError(message, true);
+        this.handlers?.onDisconnect?.({ message, ...this.exitDetails });
+        break;
       }
     } finally {
       this.turning = false;
@@ -1054,6 +1223,14 @@ export class AcpTransport {
 
     const pid = this.readChildPid();
     let cancelDone = false;
+
+    if (!this.isAlive()) {
+      if (pid) killProcessTree(pid);
+      this.turning = false;
+      this.currentTurnId = null;
+      this.cancelRequested = false;
+      return;
+    }
 
     const cancelPromise = (async () => {
       if (this.client) {
@@ -1192,6 +1369,7 @@ export class AcpTransport {
 
   async dispose(): Promise<void> {
     this.startGeneration += 1;
+    this.closed = true;
     this.sessionAllowedTools.clear();
     this.toolCallCache.clear();
     this.subagents.clear();
@@ -1206,6 +1384,7 @@ export class AcpTransport {
   }
 
   private async closeClient(): Promise<void> {
+    this.startGeneration += 1;
     const client = this.client;
     this.client = null;
     // Keep runtimeAcpSessionId until a successful respawn replaces it — callers may
@@ -1782,6 +1961,7 @@ export class AcpTransport {
       case 'agent_message': {
         const text = extractTextContent(update.content ?? update);
         if (text) {
+          if (text) this.turnSawOutput = true;
           this.handlers?.onChunk(turnId, text);
         }
         break;
