@@ -106,7 +106,8 @@ import {
   shouldApplyDefaultPermissionToTab,
   type OpenTabComposerPrefs,
 } from './openTabPrefs';
-import { runAuggie } from './cli';
+import { parseCliJson, runAuggie } from './cli';
+import { EMPTY_SESSION_STATS_MESSAGE, formatSessionStatsRows } from './sessionStatsCard';
 import { resumeTargetForThread } from './sessionFiles';
 import {
   appendTaskOutput,
@@ -148,10 +149,14 @@ import {
   shouldHoldWarmModel,
   stripRoutingNudge,
   tierForProfile,
+  classifyPromptComplexity,
   type EffortIntent,
 } from './autoRouter';
 import {
+  computeMcpConfigHash,
   decideMcpRestart,
+  mcpHashChanged,
+  type McpHashSource,
   isMcpCliMutation,
   isMcpConfigPath,
   noteAutoRestart,
@@ -479,8 +484,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       });
     });
     this.terminals.setStallHandler((info) => {
-      const tabId = this.activeThreadId;
-      if (tabId && info.needsInteractiveTerminal) {
+      const tabId = info.tabId;
+      if (!tabId) return;
+      if (info.needsInteractiveTerminal) {
         const state = this.tabSessions.getState(tabId);
         if (state) markTaskInteractive(state.liveTaskLedger, info.terminalId, true);
         this.pushLiveTaskState(tabId);
@@ -499,7 +505,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         terminalId: info.terminalId,
         stalledOnInput: info.stalledOnInput,
         needsInteractiveTerminal: info.needsInteractiveTerminal,
-        threadId: this.activeThreadId,
+        threadId: tabId,
       });
     });
     this.terminals.setLifecycleHandler((event) => this.handleTerminalLifecycle(event));
@@ -1070,6 +1076,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   async newTask(): Promise<void> {
     this.persistActiveReview();
+    this.saveUsageForTab(this.activeThreadId);
     // Per-tab ACP: switching to a draft is always a view-only change for other tabs.
     const { draft, created } = focusOrCreateDraft(this.draftThread, () => createDraftThread());
     this.draftThread = draft;
@@ -1095,12 +1102,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.activeSessionId = undefined;
     this.freshContext = false;
     this.lastRouteReason = undefined;
+    this.restoreUsageForTab(draft.id);
     this.pushThreads();
     this.post({
       type: 'thread:show',
       thread: this.toThreadSummary(draft),
       freshContext: false,
     });
+    this.postTurnState('idle');
+    this.publishLiveTask(draft.id, { snapshot: true });
     this.syncApprovalsForActiveThread();
     void vscode.window.setStatusBarMessage(
       created ? 'Auggie: New chat' : 'Auggie: Draft tab',
@@ -1484,7 +1494,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       },
       onUsage: (info) => {
         // Context/cost badges describe the visible tab only.
-        if (threadId !== this.activeThreadId) return;
+        if (threadId !== this.activeThreadId) {
+          const saved = this.usageByTab.get(threadId) || {};
+          const contextUsed = info.contextUsed ?? saved.contextUsed;
+          const contextSize = info.contextSize ?? saved.contextSize;
+          const contextPct = info.contextPct ?? saved.contextPct;
+          this.usageByTab.set(threadId, {
+            ...saved,
+            contextPct,
+            contextUsed,
+            contextSize,
+            cost: info.cost || saved.cost,
+            contextLabel: formatContextLabel(contextUsed, contextSize, contextPct),
+          });
+          return;
+        }
         if (info.contextPct != null) {
           this.contextPct = info.contextPct;
         }
@@ -1498,6 +1522,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.cost = info.cost;
         }
         this.contextLabel = formatContextLabel(this.contextUsed, this.contextSize, this.contextPct);
+        this.saveUsageForTab(threadId);
         this.postTurnState(this.isTabTurning(threadId) ? 'running' : 'idle');
       },
       onFileMutationHint: (hint) => {
@@ -1726,6 +1751,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           text: formatMcpRestartNotice(cards),
         });
       }
+      this.baselineMcpHash = this.currentMcpHash();
+      this.clearExternalMcpBannerState();
       void vscode.window.setStatusBarMessage('Auggie: CLI restarted', 2500);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -2017,9 +2044,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'session:stats':
           await this.showSessionStats();
           break;
+        case 'clipboard:write':
+          await vscode.env.clipboard.writeText(String(msg.text || ''));
+          break;
+        case 'mcp:restartDismiss':
+          this.acknowledgeMcpConfig();
+          break;
         case 'mcp:restartContinue':
           if (msg.external) {
             await this.restartAllAuggieProcesses({ announce: true });
+            this.acknowledgeMcpConfig();
             break;
           }
           await this.restartActiveAgentAndMcps();
@@ -2503,6 +2537,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       autoProfile,
       detectHasImages(msg.attachedFiles, msg.text),
       Boolean(msg.retryStronger),
+      msg.attachedFiles?.length ?? 0,
     );
     decision = adaptive.decision;
     msg = { ...msg, text: adaptive.promptText };
@@ -2886,11 +2921,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           cacheRead: usageTotals.cacheRead,
         };
       }
+      const turnCostLabel =
+        usageTotals && (usageTotals.input > 0 || usageTotals.output > 0)
+          ? formatEstimatedCost(sessionCostUsd)
+          : undefined;
       if (this.activeThreadId === threadId) {
-        this.estimatedCostLabel =
-          usageTotals && (usageTotals.input > 0 || usageTotals.output > 0)
-            ? formatEstimatedCost(sessionCostUsd)
-            : undefined;
+        this.estimatedCostLabel = turnCostLabel;
+        this.saveUsageForTab(threadId);
+      } else {
+        const saved = this.usageByTab.get(threadId) || {};
+        this.usageByTab.set(threadId, { ...saved, estimatedCostLabel: turnCostLabel });
       }
       this.appendTurnEvent(
         threadId,
@@ -3326,7 +3366,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     needsInteractiveTerminal?: boolean;
     child?: { exitCode: number | null; signalCode: NodeJS.Signals | null; killed: boolean };
   }): void {
-    const tabId = (event.tabId || this.activeThreadId || '').trim();
+    const tabId = (event.tabId || '').trim();
     if (!tabId) return;
     const state = this.ensureTabLedger(tabId);
     if (event.type === 'announced' && event.command) {
@@ -3721,7 +3761,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       timeoutMs: 20_000,
     });
     if (result.code !== 0) throw new Error(result.stderr.trim() || 'auggie session list failed');
-    const parsed = JSON.parse(result.stdout || '[]') as unknown;
+    const parsedResult = parseCliJson(result.stdout || '[]');
+    if (!parsedResult.ok) throw new Error(parsedResult.error);
+    const parsed = parsedResult.value;
     const rows = Array.isArray(parsed)
       ? parsed
       : Array.isArray((parsed as { sessions?: unknown }).sessions)
@@ -3741,7 +3783,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   async browseCliSessions(): Promise<void> {
     let all = false;
     for (;;) {
-      const sessions = await this.listCliSessions(all);
+      let sessions: Array<{ id: string; title: string; updatedAt: string }>;
+      try {
+        sessions = await this.listCliSessions(all);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        void vscode.window.showErrorMessage(`Could not open Session History: ${message}`);
+        return;
+      }
       type Item = vscode.QuickPickItem & { sessionId?: string; toggle?: boolean };
       const items: Item[] = [
         {
@@ -4144,6 +4193,50 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private readonly orgDisabledKey = 'auggieChat.orgDisabledModels';
   private estimatedCostLabel: string | undefined;
+  /** Context and cost shown for each tab, so switching tabs never shows another tab's usage. */
+  private readonly usageByTab = new Map<
+    string,
+    {
+      contextPct?: number;
+      contextUsed?: number;
+      contextSize?: number;
+      cost?: string;
+      contextLabel?: string;
+      estimatedCostLabel?: string;
+      contextBreakdown?: ChatViewProvider['contextBreakdown'];
+      sessionTotals?: ChatViewProvider['sessionTotals'];
+      sessionTotalsLabel?: string;
+    }
+  >();
+
+  private saveUsageForTab(tabId: string | undefined): void {
+    if (!tabId) return;
+    this.usageByTab.set(tabId, {
+      contextPct: this.contextPct,
+      contextUsed: this.contextUsed,
+      contextSize: this.contextSize,
+      cost: this.cost,
+      contextLabel: this.contextLabel,
+      estimatedCostLabel: this.estimatedCostLabel,
+      contextBreakdown: this.contextBreakdown,
+      sessionTotals: this.sessionTotals,
+      sessionTotalsLabel: this.sessionTotalsLabel,
+    });
+  }
+
+  /** Replace the visible context and cost with the values recorded for this tab. */
+  private restoreUsageForTab(tabId: string | undefined): void {
+    const saved = tabId ? this.usageByTab.get(tabId) : undefined;
+    this.contextPct = saved?.contextPct;
+    this.contextUsed = saved?.contextUsed;
+    this.contextSize = saved?.contextSize;
+    this.cost = saved?.cost;
+    this.contextLabel = saved?.contextLabel;
+    this.estimatedCostLabel = saved?.estimatedCostLabel;
+    this.contextBreakdown = saved?.contextBreakdown;
+    this.sessionTotals = saved?.sessionTotals;
+    this.sessionTotalsLabel = saved?.sessionTotalsLabel;
+  }
 
   private readOrgDisabled(): OrgDisabledRecord[] {
     return pruneOrgDisabled(
@@ -4201,6 +4294,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       models,
       preferredFamily: this.readAutoRoutingSettings().preferredFamily,
       staleReasons: [...stale.reasons, ...(loaded.warning ? [loaded.warning] : [])],
+      guideLoaded: Boolean(loaded.guide),
     });
     const globalGuide = path.join(os.homedir(), '.augment', 'models-guide.md');
     const guideMissing = !fs.existsSync(globalGuide);
@@ -4243,30 +4337,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   async showSessionStats(): Promise<void> {
+    const tabId = this.activeThreadId || '';
+    const thread = this.resolveThread(tabId);
     const sessionId =
-      this.resolveThread(this.activeThreadId)?.nativeSessionId || this.activeSessionId;
-    const args = ['session', 'stats', '--json'];
-    if (sessionId) args.splice(2, 0, sessionId);
+      resumeTargetForThread(thread?.nativeSessionId) ||
+      resumeTargetForThread(this.tabSessions.getState(tabId)?.sessionId);
+    const messages = thread?.messages || [];
+    if (!sessionId || messages.length === 0) {
+      this.post({
+        type: 'session:statsCard',
+        tabId,
+        text: EMPTY_SESSION_STATS_MESSAGE,
+      });
+      return;
+    }
+    const args = ['session', 'stats', sessionId, '--json'];
     try {
       const result = await runAuggie(args, {
         cwd: this.workspaceRoot(),
         auggiePath: vscode.workspace.getConfiguration('auggieChat').get<string>('auggiePath') || 'auggie',
         timeoutMs: 20_000,
       });
-      const body = result.stdout.trim() || result.stderr.trim() || 'No session stats returned.';
-      let pretty = body;
-      try {
-        pretty = JSON.stringify(JSON.parse(body), null, 2);
-      } catch {
-        // keep raw output
+      if (result.code !== 0) {
+        throw new Error(result.stderr.trim() || 'auggie session stats failed');
       }
+      const parsed = parseCliJson(result.stdout);
+      if (!parsed.ok) throw new Error(parsed.error);
+      const rows = formatSessionStatsRows(sessionId, parsed.value);
       this.post({
         type: 'session:statsCard',
-        text: `Session stats${sessionId ? ` · ${sessionId}` : ''}\n\n${pretty}`,
+        tabId,
+        text: rows.map((row) => `${row.label}: ${row.value}`).join('\n'),
+        rows,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.post({ type: 'session:statsCard', text: `Session stats failed: ${message}` });
+      this.post({ type: 'session:statsCard', tabId, text: `Session stats failed: ${message}` });
     }
   }
 
@@ -4346,6 +4452,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const markDirty = (uri: vscode.Uri) => {
       if (!this.isTrackedMcpConfig(uri.fsPath)) return;
       const normalized = path.resolve(uri.fsPath).toLowerCase();
+      const currentHash = this.currentMcpHash();
+      if (this.baselineMcpHash === undefined) {
+        this.baselineMcpHash = currentHash;
+        return;
+      }
+      if (!mcpHashChanged(this.baselineMcpHash, currentHash)) {
+        this.clearExternalMcpBannerState();
+        return;
+      }
       const recentTabEdit = this.tabMcpEdits.get(normalized);
       if (recentTabEdit && Date.now() - recentTabEdit.at < 15_000) {
         const owner = this.tabSessions.getState(recentTabEdit.tabId);
@@ -4367,6 +4482,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         external: true,
       });
     };
+    this.baselineMcpHash = this.currentMcpHash();
     for (const watcher of watchers.slice(2)) {
       watcher.onDidChange(markDirty);
       watcher.onDidCreate(markDirty);
@@ -4385,6 +4501,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     autoProfile: string | undefined,
     hasImages: boolean,
     stronger: boolean,
+    attachedFileCount = 0,
   ): { decision: import('./modelRouter').TurnRouteDecision; promptText: string } {
     const nudgeResult = stripRoutingNudge(promptText);
     if (!autoProfile) return { decision, promptText: nudgeResult.text };
@@ -4394,27 +4511,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       workspaceRoot: this.workspaceRoot() || '',
     });
     const settings = this.readAutoRoutingSettings();
+    const promptComplexity = classifyPromptComplexity({
+      promptText: nudgeResult.text,
+      attachedFileCount,
+      hasImages,
+    });
     const complexity =
-      decision.complexity === 'heavy'
+      promptComplexity === 'heavy'
         ? 3
-        : decision.complexity === 'complex'
+        : promptComplexity === 'complex'
           ? 2
-          : decision.complexity === 'standard'
+          : promptComplexity === 'standard'
             ? 1
             : 0;
-    let tier = tierForProfile(
-      autoProfile,
-      decision.complexity === 'heavy' ||
-        decision.complexity === 'complex' ||
-        decision.complexity === 'standard' ||
-        decision.complexity === 'simple'
-        ? decision.complexity
-        : 'standard',
-      nudgeResult.nudge,
-    );
+    let tier = tierForProfile(autoProfile, promptComplexity, nudgeResult.nudge);
     if (stronger) tier = oneTierHigher(tier);
 
-    const sticky = !stronger && shouldHoldWarmModel({
+    const sticky = !stronger && promptComplexity !== 'simple' && shouldHoldWarmModel({
       memory: {
         lastModelId: state.lastModelId,
         lastTurnAt: state.lastTurnAt,
@@ -4437,6 +4550,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       : undefined;
     if (picked && (picked.filtered || picked.orgDisabled || picked.quarantined)) picked = undefined;
     if (picked && hasImages && picked.multimodal === false) picked = undefined;
+    const tierRank: Record<string, number> = { T0: 0, T1: 1, T2: 2, T3: 3 };
+    if (picked && (tierRank[picked.tier] ?? -1) < (tierRank[tier] ?? 0)) {
+      // A jump in prompt complexity always escalates past the warm model.
+      picked = undefined;
+    }
 
     const current = models.find(
       (model) =>
@@ -4460,7 +4578,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     if (!picked) return { decision, promptText: nudgeResult.text };
 
-    const intent: EffortIntent = sticky
+    const intent: EffortIntent = promptComplexity === 'simple'
+      ? 'low'
+      : sticky
       ? 'low'
       : nudgeResult.nudge === 'fast'
         ? 'low'
@@ -4648,7 +4768,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const switching = this.activeThreadId !== id;
     if (switching) {
       this.persistActiveReview();
+      this.saveUsageForTab(this.activeThreadId);
       this.activeThreadId = id;
+      this.restoreUsageForTab(id);
       this.ensureTabOpen(id);
       const thread = this.resolveThread(id);
       // Bind host activeSessionId to THIS tab only — never keep a stale global UUID.
@@ -4676,6 +4798,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Always re-push the per-tab Terminal banner for the visible tab.
     this.pushTerminalHandoffBanner(id);
     this.pushLiveTaskState(id);
+    if (switching) this.postTurnState(this.isTabTurning(id) ? 'running' : 'idle');
   }
 
   private async pushSlashCommands(): Promise<void> {
@@ -5152,7 +5275,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (thread) {
       // Save outgoing tab prefs, then restore or re-seed the incoming tab.
       this.syncActiveTabPrefsFromComposer();
+      if (this.activeThreadId !== thread.id) this.saveUsageForTab(this.activeThreadId);
       this.activeThreadId = thread.id;
+      this.restoreUsageForTab(thread.id);
       this.ensureTabOpen(thread.id);
       this.tabSessions.touch(thread.id);
       // Closed → History reopen: no map entry → seed defaults. Still-open: restore.
@@ -5179,6 +5304,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.pushReviewForActiveThread();
       this.syncApprovalsForActiveThread();
       this.pushTabAttention();
+      this.postTurnState(this.isTabTurning(thread.id) ? 'running' : 'idle');
+      this.publishLiveTask(thread.id, { snapshot: true });
+      this.pushLiveTaskState(thread.id);
     }
 
     if (viewOnly) {
@@ -6746,7 +6874,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const activeTabId = this.activeThreadId;
     const activeThread = activeTabId ? this.resolveThread(activeTabId) : undefined;
     // Telemetry always targets the visible tab's session — never a stale transport UUID.
-    const tabSessionId = resumeTargetForThread(activeThread?.nativeSessionId);
+    const tabSessionId =
+      resumeTargetForThread(activeThread?.nativeSessionId) ||
+      resumeTargetForThread(activeTabId ? this.tabSessions.getState(activeTabId)?.sessionId : undefined);
+    if (!tabSessionId && !(activeThread?.messages?.length)) {
+      // A blank tab has no usage. Never fall back to another session's stats.
+      this.restoreUsageForTab(undefined);
+      this.saveUsageForTab(activeTabId);
+      return;
+    }
     const telem = await resolveSessionTelemetry({
       acp,
       sessionId: tabSessionId,
@@ -6754,6 +6890,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       auggiePath,
       cwd: this.workspaceRoot(),
     });
+    if (this.activeThreadId !== activeTabId) {
+      // The user switched tabs while telemetry loaded. Keep the result for its own tab only.
+      return;
+    }
 
     if (telem.contextPct != null) this.contextPct = telem.contextPct;
     else if (telem.source !== 'acp') this.contextPct = undefined;
@@ -6783,6 +6923,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.contextSize,
       this.contextPct,
     );
+    this.saveUsageForTab(activeTabId);
 
     acpLog.info('telemetry.session_usage', {
       activeTabId,
@@ -6850,6 +6991,57 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private baselineMcpHash: string | undefined;
+
+  private currentMcpHash(): string {
+    const sources: McpHashSource[] = [];
+    const jsonFiles = [
+      path.join(os.homedir(), '.augment', 'settings.json'),
+      path.join(this.workspaceRoot() || '', '.augment', 'settings.json'),
+      path.join(this.workspaceRoot() || '', '.augment', 'settings.local.json'),
+    ];
+    for (const file of jsonFiles) {
+      let content = '';
+      try {
+        content = fs.readFileSync(file, 'utf8');
+      } catch {
+        content = '';
+      }
+      sources.push({ path: file, content, kind: 'json' });
+    }
+    for (const file of this.referencedTomlConfigs()) {
+      let content = '';
+      try {
+        content = fs.readFileSync(file, 'utf8');
+      } catch {
+        content = '';
+      }
+      sources.push({ path: file, content, kind: 'toml' });
+    }
+    return computeMcpConfigHash(sources, parseJsonc);
+  }
+
+  private clearExternalMcpBannerState(): void {
+    for (const state of this.tabSessions.listStates()) {
+      if (!state.mcpExternalChange) continue;
+      state.mcpExternalChange = false;
+      if (!state.mcpChangeFromTab) state.mcpConfigDirty = false;
+    }
+  }
+
+  /** Accept the current MCP configuration so dismissed changes stay dismissed on every tab. */
+  private acknowledgeMcpConfig(): void {
+    this.baselineMcpHash = this.currentMcpHash();
+    this.clearExternalMcpBannerState();
+    this.post({
+      type: 'mcp:restartBanner',
+      tabId: this.activeThreadId || '',
+      message: '',
+      canRestart: false,
+      external: true,
+    });
+  }
+
   private referencedTomlConfigs(): string[] {
     const files = [
       path.join(os.homedir(), '.augment', 'settings.json'),
@@ -6910,6 +7102,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     acpLog.warn('context break', { reason, freshContext: this.freshContext });
     this.post({
       type: 'feed:divider',
+      tabId: ownerThreadId || this.activeThreadId,
       text: isForkSwitch ? 'Model switched' : 'Fresh agent session',
       reason,
     });

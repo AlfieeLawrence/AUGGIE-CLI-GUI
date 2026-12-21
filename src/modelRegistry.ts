@@ -287,8 +287,11 @@ export function loadModelsGuide(input: {
 export function heuristicTier(modelId: string, latestSolId?: string): RegistryTier {
   const id = normalizeRegistryModelId(modelId);
   if (/^butler_/.test(id) || /^prism/.test(id) || /prism/.test(id)) return 'excluded';
-  if (/^grok-/.test(id) || /(^|-)grok(-|$)/.test(id)) return 'excluded';
   if (/opus/.test(id)) return 'T3';
+  if (/grok/.test(id)) {
+    if (/mini|fast|lite|flash/.test(id)) return 'T1';
+    return 'T2';
+  }
   if (/sol/.test(id)) {
     if (latestSolId && normalizeRegistryModelId(latestSolId) === id) return 'T3';
     return 'T2';
@@ -427,9 +430,7 @@ export function buildModelRegistry(input: {
         tier === 'excluded'
           ? /^butler_|prism/.test(normalizedId)
             ? 'server-side meta-router'
-            : /grok/.test(normalizedId)
-              ? 'grok excluded by default'
-              : quarantinedDefault
+            : quarantinedDefault
                 ? 'unrecognized codename'
                 : 'excluded'
           : undefined,
@@ -561,8 +562,14 @@ export function renderRegistryMarkdown(input: {
   models: RegistryModel[];
   preferredFamily?: PreferredFamily;
   staleReasons?: string[];
+  guideLoaded?: boolean;
 }): string {
-  const lines = ['# Auggie Auto Tiers', ''];
+  const lines = [
+    '# Auggie Auto Tiers',
+    '',
+    `models-guide.md: ${input.guideLoaded ? 'loaded successfully' : 'not loaded; using heuristics'}`,
+    '',
+  ];
   for (const tier of ['T0', 'T1', 'T2', 'T3'] as RegistryTier[]) {
     const chain = fallbackChain(input.models, tier, input.preferredFamily);
     lines.push(`## ${tier}`, '');
@@ -576,7 +583,7 @@ export function renderRegistryMarkdown(input: {
     }
   }
   const inactive = input.models.filter((m) => m.filtered || m.orgDisabled || m.quarantined);
-  lines.push('## Filtered, org-disabled, and quarantined', '');
+  lines.push('## Excluded', '');
   if (!inactive.length) lines.push('_None._', '');
   for (const model of inactive) {
     const flags = [

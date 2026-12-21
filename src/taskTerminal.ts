@@ -116,6 +116,7 @@ export class TaskTerminalService {
   private onStallChange:
     | ((info: {
         terminalId: string;
+        tabId?: string;
         stalledOnInput: boolean;
         needsInteractiveTerminal: boolean;
         command: string;
@@ -163,6 +164,7 @@ export class TaskTerminalService {
     handler:
       | ((info: {
           terminalId: string;
+          tabId?: string;
           stalledOnInput: boolean;
           needsInteractiveTerminal: boolean;
           command: string;
@@ -208,12 +210,29 @@ export class TaskTerminalService {
   }
 
   private rememberRecordTab(id: string, tabId?: string): void {
-    const owner = (tabId || this.defaultTabId || '').trim();
-    if (id && owner) this.tabByRecordId.set(id, owner);
+    if (!id) return;
+    const explicit = (tabId || '').trim();
+    // Keep the tab that first owned this command. A later call without an owner
+    // must not move it to whichever tab was created most recently.
+    if (explicit && !this.tabByRecordId.has(id)) {
+      this.tabByRecordId.set(id, explicit);
+      const rec = this.records.get(id);
+      if (rec) rec.tabId = explicit;
+      return;
+    }
+    if (this.tabByRecordId.has(id)) return;
+    const owner = (this.records.get(id)?.tabId || this.defaultTabId || '').trim();
+    if (owner) this.tabByRecordId.set(id, owner);
   }
 
   private tabForRecord(id: string, tabId?: string): string | undefined {
-    return (tabId || this.tabByRecordId.get(id) || this.defaultTabId || '').trim() || undefined;
+    return (
+      this.tabByRecordId.get(id) ||
+      this.records.get(id)?.tabId ||
+      tabId ||
+      this.defaultTabId ||
+      ''
+    ).trim() || undefined;
   }
 
   private emitLifecycle(
@@ -242,7 +261,7 @@ export class TaskTerminalService {
       if (meta.command?.trim()) existing.command = meta.command.trim();
       if (meta.cwd) existing.cwd = meta.cwd;
       if (meta.tabLabel) existing.tabLabel = meta.tabLabel;
-      if (meta.tabId) existing.tabId = meta.tabId;
+      if (meta.tabId && !existing.tabId) existing.tabId = meta.tabId;
       if (meta.status) {
         existing.status = mapStatus(meta.status, meta.exitCode);
       }
@@ -260,7 +279,7 @@ export class TaskTerminalService {
       chunks: [],
       subscribers: new Set(),
       tabLabel: meta.tabLabel || this.defaultTabLabel || undefined,
-      tabId: meta.tabId || this.ownerTabId,
+      tabId: meta.tabId || this.ownerTabId || this.defaultTabId || undefined,
       logBody: [],
       stall: command ? createStallTracker(command) : undefined,
     });
@@ -371,6 +390,7 @@ export class TaskTerminalService {
   private emitStall(rec: CommandRecord): void {
     this.onStallChange?.({
       terminalId: rec.terminalId,
+      tabId: this.tabForRecord(rec.terminalId, rec.tabId),
       stalledOnInput: Boolean(rec.stall?.stalledOnInput),
       needsInteractiveTerminal: Boolean(rec.needsInteractiveTerminal),
       command: rec.command,
@@ -549,7 +569,7 @@ export class TaskTerminalService {
       cwd: params.cwd,
       startedAt: Date.now(),
       status: 'running',
-      tabId: this.ownerTabId,
+      tabId: params.tabId || this.ownerTabId,
       chunks: [],
       subscribers: new Set(),
       tabLabel: params.tabLabel || this.defaultTabLabel || undefined,
@@ -975,10 +995,11 @@ export class TaskTerminalService {
     rec: CommandRecord,
     extra: { chunk?: string; ended?: boolean },
   ): void {
-    if (!this.activityHandler || !rec.tabId) return;
+    const activityTabId = this.tabForRecord(rec.terminalId, rec.tabId);
+    if (!this.activityHandler || !activityTabId) return;
     this.activityHandler({
       callId: rec.terminalId,
-      tabId: rec.tabId,
+      tabId: activityTabId,
       kind: 'shell',
       fullCommand: rec.command,
       cwd: rec.cwd,

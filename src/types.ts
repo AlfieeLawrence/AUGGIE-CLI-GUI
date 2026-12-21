@@ -353,6 +353,14 @@ export type WebviewToHostMessage =
       type: 'session:stats';
     }
   | {
+      type: 'clipboard:write';
+      text: string;
+    }
+  | {
+      type: 'mcp:restartDismiss';
+      tabId?: string;
+    }
+  | {
       type: 'mcp:restartContinue';
       tabId?: string;
       external?: boolean;
@@ -817,7 +825,9 @@ export type HostToWebviewMessage =
     }
   | {
       type: 'session:statsCard';
+      tabId: string;
       text: string;
+      rows?: Array<{ label: string; value: string }>;
     }
   | {
       type: 'plan:state';
@@ -887,6 +897,7 @@ export type HostToWebviewMessage =
     }
   | {
       type: 'feed:divider';
+      tabId?: string;
       text: string;
       reason?: string;
     }

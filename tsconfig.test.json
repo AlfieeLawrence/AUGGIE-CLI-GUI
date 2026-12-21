@@ -149,6 +149,8 @@
     "src/v281.test.ts",
     "src/v282.test.ts",
     "src/v300.test.ts",
+    "src/v301.test.ts",
+    "src/sessionStatsCard.ts",
     "src/viewBridge.ts",
     "src/planEntries.ts",
     "src/inlinePreview.ts",

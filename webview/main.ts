@@ -1629,10 +1629,24 @@ function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
   if (switchingTab || (state.liveTaskTabId && state.liveTaskTabId !== thread.id)) {
     clearLiveTaskBar();
   }
+  const switchingUsageTab = state.activeThreadId !== thread.id;
   state.activeThreadId = thread.id;
   if (freshContext != null) state.freshContext = freshContext;
   clearTranscript();
   clearLiveTurn();
+  if (switchingUsageTab) {
+    state.liveTask = undefined;
+    clearLiveTaskBar();
+    state.contextPct = undefined;
+    state.contextUsed = undefined;
+    state.contextSize = undefined;
+    state.contextLabel = undefined;
+    state.cost = undefined;
+    state.contextBreakdown = undefined;
+    state.sessionTotals = undefined;
+    state.sessionTotalsLabel = undefined;
+    renderCtxRing();
+  }
   post({ type: 'tab:focus', threadId: thread.id });
   resetComposerTriggerDismissal();
   pinAndScrollToBottom();
@@ -1744,7 +1758,42 @@ function appendUserMessage(
 
 function modelLabelFor(id: string | undefined): string {
   if (!id) return '';
-  return state.models.find((m) => m.id === id)?.label || id;
+  return (state.models.find((m) => m.id === id)?.label || id).replace(/^augment\//i, '');
+}
+
+function assistantFooter(node: HTMLElement): HTMLDivElement {
+  let footer = node.querySelector(':scope > .assistant-footer') as HTMLDivElement | null;
+  if (!footer) {
+    footer = el('div', 'assistant-footer') as HTMLDivElement;
+    const actions = el('div', 'assistant-footer-actions');
+    footer.appendChild(actions);
+    node.appendChild(footer);
+  }
+  return footer;
+}
+
+function addResponseCopyButton(node: HTMLElement): void {
+  const actions = assistantFooter(node).querySelector('.assistant-footer-actions') as HTMLElement;
+  if (actions.querySelector('.response-copy')) return;
+  const copy = el('button', 'response-copy', 'Copy') as HTMLButtonElement;
+  copy.type = 'button';
+  copy.title = 'Copy the full response as Markdown';
+  copy.setAttribute('aria-label', 'Copy the full response');
+  copy.addEventListener('click', async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const text = node.dataset.rawMarkdown || node.querySelector('.md')?.textContent || '';
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      post({ type: 'clipboard:write', text });
+    }
+    copy.textContent = 'Copied ✓';
+    window.setTimeout(() => {
+      copy.textContent = 'Copy';
+    }, 1500);
+  });
+  actions.prepend(copy);
 }
 
 function setAssistantBadge(
@@ -1765,6 +1814,7 @@ function setAssistantBadge(
   const text = profile
     ? formatModelEffortBadge(base, meta?.effort)
     : base;
+  addResponseCopyButton(node);
   if (!text || text === 'Model') {
     badge?.remove();
     return;
@@ -1773,8 +1823,11 @@ function setAssistantBadge(
     badge = el('div', 'msg-model-badge') as HTMLDivElement;
     node.appendChild(badge);
   }
-  badge.textContent = text;
-  badge.title = meta?.routeReason || text;
+  badge.textContent = text.replace(/\baugment\//gi, '');
+  badge.title = meta?.routeReason ? `${meta.routeReason}` : text;
+  if (badge.title !== text && meta?.routeReason) badge.title = `${text} · ${meta.routeReason}`;
+  const footer = assistantFooter(node);
+  if (badge.parentElement !== footer) footer.prepend(badge);
 }
 
 function renderMarkdownHtml(text: string): string {
@@ -2252,6 +2305,7 @@ function appendAssistantMessage(
     md.textContent = text;
   }
   node.appendChild(md);
+  node.dataset.rawMarkdown = text;
   setAssistantBadge(node, meta);
   if (meta?.routeProfile) {
     const retry = el('button', 'retry-stronger', 'Retry stronger') as HTMLButtonElement;
@@ -2259,7 +2313,7 @@ function appendAssistantMessage(
     retry.addEventListener('click', () => {
       post({ type: 'turn:retryStronger', tabId: state.activeThreadId });
     });
-    node.appendChild(retry);
+    assistantFooter(node).querySelector('.assistant-footer-actions')?.appendChild(retry);
   }
   transcript.appendChild(node);
   maybeAutoScrollTranscript();
@@ -2326,6 +2380,7 @@ function collapseLiveStepsIntoHistory(): void {
 
 function finalizeStreamBadge(): void {
   if (!assistantEl) return;
+  assistantEl.dataset.rawMarkdown = state.streamPlain;
   setAssistantBadge(assistantEl, {
     model: state.streamModel || state.activeModel,
     effort: state.streamEffort || state.activeEffort || state.thinkingEffort,
@@ -2338,7 +2393,7 @@ function finalizeStreamBadge(): void {
     retry.addEventListener('click', () => {
       post({ type: 'turn:retryStronger', tabId: state.activeThreadId });
     });
-    assistantEl.appendChild(retry);
+    assistantFooter(assistantEl).querySelector('.assistant-footer-actions')?.appendChild(retry);
   }
 }
 
@@ -5521,7 +5576,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
   const msg = event.data;
   switch (msg.type) {
     case 'stream:chunk':
-      if (msg.threadId && state.activeThreadId && msg.threadId !== state.activeThreadId) break;
+      if (!msg.threadId || msg.threadId !== state.activeThreadId) break;
       hideEmptyState();
       if (msg.turnId !== state.streamTurnId) {
         state.streamTurnId = msg.turnId;
@@ -5533,7 +5588,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       scheduleMarkdown();
       break;
     case 'step:update': {
-      if (msg.threadId && state.activeThreadId && msg.threadId !== state.activeThreadId) break;
+      if (!msg.threadId || msg.threadId !== state.activeThreadId) break;
       // Never materialize synthetic "requires approval" echoes as step cards.
       if (
         isSyntheticApprovalEcho(msg.label) ||
@@ -5604,6 +5659,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     }
     case 'liveTask:state': {
+      if (!msg.tabId || msg.tabId !== state.activeThreadId) break;
       if (Array.isArray((msg as { tasks?: unknown }).tasks)) {
         if (msg.tabId !== state.activeThreadId) break;
         applyLiveTaskState(msg as unknown as {
@@ -5631,6 +5687,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     }
     case 'liveTask:chunk': {
+      if (!msg.tabId || msg.tabId !== state.activeThreadId) break;
       const next = reduceLiveTaskChunk(state.liveTask, state.activeThreadId || '', msg);
       if (next === state.liveTask) break;
       state.liveTask = next;
@@ -5747,6 +5804,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       if (state.mcpOpen || state.settingsOpen) renderPanels();
       break;
     case 'turn:state':
+      if (!msg.activeThreadId || msg.activeThreadId !== state.activeThreadId) break;
       state.running = msg.status === 'running';
       if (msg.status === 'running' && !state.turnStartedAt) {
         state.turnStartedAt = Date.now();
@@ -5776,7 +5834,6 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       state.sessionTotalsLabel = msg.sessionTotalsLabel;
       if (msg.cliVersion != null) state.cliVersion = msg.cliVersion;
       if (msg.freshContext != null) state.freshContext = msg.freshContext;
-      if (msg.activeThreadId) state.activeThreadId = msg.activeThreadId;
       if (msg.status === 'running') {
         state.runningThreadId =
           msg.runningThreadId || state.runningThreadId || msg.activeThreadId || state.activeThreadId;
@@ -5823,7 +5880,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     }
     case 'feed:system': {
-      if (msg.tabId && state.activeThreadId && msg.tabId !== state.activeThreadId) break;
+      if (!msg.tabId || msg.tabId !== state.activeThreadId) break;
       appendSystemCard(msg);
       break;
     }
@@ -6037,17 +6094,30 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       document.querySelector(`[data-elicitation-id="${msg.requestId}"]`)?.remove();
       break;
     case 'session:statsCard': {
+      if (!msg.tabId || msg.tabId !== state.activeThreadId) break;
       const card = el('div', 'msg system-card');
-      const pre = el('pre', 'session-stats-card', msg.text);
-      card.appendChild(pre);
+      if (msg.rows?.length) {
+        const table = el('div', 'session-stats-card session-stats-table');
+        table.appendChild(el('div', 'session-stats-title', 'Session stats'));
+        for (const row of msg.rows) {
+          const line = el('div', 'session-stats-row');
+          line.appendChild(el('span', 'session-stats-key', row.label));
+          line.appendChild(el('span', 'session-stats-value', row.value));
+          table.appendChild(line);
+        }
+        card.appendChild(table);
+      } else {
+        card.appendChild(el('div', 'session-stats-card session-stats-notice', msg.text));
+      }
       hideEmptyState();
       transcript.appendChild(card);
       maybeAutoScrollTranscript();
       break;
     }
     case 'mcp:restartBanner': {
-      if (msg.tabId !== state.activeThreadId) break;
+      if (msg.tabId !== state.activeThreadId && !msg.external) break;
       bannerHost.innerHTML = '';
+      if (!msg.message) break;
       const banner = el('div', 'banner mcp-restart-banner');
       banner.appendChild(el('span', '', msg.message));
       if (msg.canRestart) {
@@ -6058,6 +6128,17 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
           post({ type: 'mcp:restartContinue', tabId: state.activeThreadId, external: Boolean(msg.external) });
         });
         banner.appendChild(action);
+      }
+      if (msg.external) {
+        const dismiss = el('button', 'mcp-restart-dismiss', '×') as HTMLButtonElement;
+        dismiss.type = 'button';
+        dismiss.title = 'Dismiss';
+        dismiss.setAttribute('aria-label', 'Dismiss MCP restart notice');
+        dismiss.addEventListener('click', () => {
+          bannerHost.innerHTML = '';
+          post({ type: 'mcp:restartDismiss', tabId: state.activeThreadId });
+        });
+        banner.appendChild(dismiss);
       }
       bannerHost.appendChild(banner);
       break;
@@ -6087,6 +6168,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       bannerHost.innerHTML = '';
       break;
     case 'feed:divider':
+      if (!msg.tabId || msg.tabId !== state.activeThreadId) break;
       appendDivider(msg.text, msg.reason);
       state.freshContext = true;
       renderChrome();

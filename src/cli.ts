@@ -25,9 +25,23 @@ export function runAuggie(
       shell: false,
     });
 
-    let stdout = '';
-    let stderr = '';
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let overflow = false;
     let settled = false;
+    const collect = (chunks: Buffer[], chunk: Buffer | string, current: number): number => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const next = current + buf.length;
+      if (next > CLI_OUTPUT_LIMIT_BYTES) {
+        overflow = true;
+        return current;
+      }
+      chunks.push(buf);
+      return next;
+    };
+    const decode = (chunks: Buffer[]) => Buffer.concat(chunks).toString('utf8');
 
     const timer =
       options?.timeoutMs && options.timeoutMs > 0
@@ -35,16 +49,16 @@ export function runAuggie(
             if (!settled) {
               child.kill();
               settled = true;
-              resolvePromise({ code: null, stdout, stderr: `${stderr}\n[timeout]` });
+              resolvePromise({ code: null, stdout: decode(stdoutChunks), stderr: `${decode(stderrChunks)}\n[timeout]` });
             }
           }, options.timeoutMs)
         : undefined;
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString();
+      stdoutBytes = collect(stdoutChunks, chunk, stdoutBytes);
     });
     child.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString();
+      stderrBytes = collect(stderrChunks, chunk, stderrBytes);
     });
     child.on('error', (err) => {
       if (settled) {
@@ -54,7 +68,7 @@ export function runAuggie(
       if (timer) {
         clearTimeout(timer);
       }
-      resolvePromise({ code: 1, stdout, stderr: err.message });
+      resolvePromise({ code: 1, stdout: decode(stdoutChunks), stderr: err.message });
     });
     child.on('close', (code) => {
       if (settled) {
@@ -64,9 +78,48 @@ export function runAuggie(
       if (timer) {
         clearTimeout(timer);
       }
-      resolvePromise({ code, stdout, stderr });
+      const stderrText = decode(stderrChunks);
+      resolvePromise({
+        code: overflow ? 1 : code,
+        stdout: decode(stdoutChunks),
+        stderr: overflow ? `${stderrText}\nAuggie CLI output exceeded 32 MB and was not read completely.`.trim() : stderrText,
+      });
     });
   });
+}
+
+/** Safety cap for one-shot CLI output. Session lists can exceed 64 KiB. */
+export const CLI_OUTPUT_LIMIT_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Parse JSON printed by the Auggie CLI. Warning lines before the first `[` or `{`
+ * are ignored. A parse failure returns a short message instead of throwing.
+ */
+export function parseCliJson(stdout: string): { ok: true; value: unknown } | { ok: false; error: string } {
+  const text = String(stdout || '').replace(/^\uFEFF/, '');
+  const starts = [text.indexOf('['), text.indexOf('{')].filter((index) => index >= 0);
+  if (!starts.length) {
+    return { ok: false, error: 'Auggie did not return JSON output.' };
+  }
+  const start = Math.min(...starts);
+  const candidate = text.slice(start).trim();
+  try {
+    return { ok: true, value: JSON.parse(candidate) as unknown };
+  } catch {
+    // Trailing chatter after the JSON document: try the span up to the last closing bracket.
+    const end = Math.max(candidate.lastIndexOf(']'), candidate.lastIndexOf('}'));
+    if (end > 0) {
+      try {
+        return { ok: true, value: JSON.parse(candidate.slice(0, end + 1)) as unknown };
+      } catch {
+        // fall through
+      }
+    }
+    return {
+      ok: false,
+      error: `Could not read Auggie's JSON output (${candidate.length.toLocaleString('en-US')} characters). Try again, or run the command in a terminal to see the full output.`,
+    };
+  }
 }
 
 /** Kill a process and its descendants (Windows taskkill tree / POSIX process group). */

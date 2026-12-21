@@ -1,6 +1,6 @@
 import * as os from 'os';
 import * as path from 'path';
-import { runAuggie } from './cli';
+import { parseCliJson, runAuggie } from './cli';
 import { resolveMcpServerOrigins } from './mcpGuardrails';
 import type { McpServerStatus, SessionSummary } from './types';
 
@@ -34,7 +34,9 @@ export class SessionService {
     if (result.code !== 0) {
       throw new Error(result.stderr.trim() || 'auggie session list failed');
     }
-    const parsed = JSON.parse(result.stdout || '[]') as unknown;
+    const parsedResult = parseCliJson(result.stdout || '[]');
+    if (!parsedResult.ok) throw new Error(parsedResult.error);
+    const parsed = parsedResult.value;
     if (!Array.isArray(parsed)) {
       return [];
     }
@@ -66,7 +68,9 @@ export class SessionService {
     if (!text) {
       return null;
     }
-    const raw = JSON.parse(text) as Record<string, unknown>;
+    const parsedStats = parseCliJson(text);
+    if (!parsedStats.ok) throw new Error(parsedStats.error);
+    const raw = parsedStats.value as Record<string, unknown>;
     const credits =
       typeof raw.creditsUsed === 'number'
         ? raw.creditsUsed
