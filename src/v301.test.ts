@@ -189,7 +189,7 @@ describe('v3.0.1 adaptive Auto routing', () => {
       guideLoaded: true,
     });
     for (const heading of ['## T0', '## T1', '## T2', '## T3', '## Excluded']) assert.ok(markdown.includes(heading));
-    assert.match(markdown, /models-guide\.md: loaded successfully/);
+    assert.match(markdown, /models-guide\.md: loaded: ~\/\.augment\/models-guide\.md/);
     assert.match(markdown, /grok-4/);
   });
 

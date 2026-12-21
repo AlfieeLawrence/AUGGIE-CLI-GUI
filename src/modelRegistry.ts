@@ -89,11 +89,12 @@ export const LONG_CONTEXT_SESSION_TOKENS = 160_000;
 const TIERS = new Set<RegistryTier>(['T0', 'T1', 'T2', 'T3', 'excluded']);
 
 export function normalizeRegistryModelId(modelId: string | undefined): string {
-  let id = String(modelId || '').trim().toLowerCase();
+  let id = String(modelId || '').trim().toLowerCase().replace(/^["'`]+|["'`]+$/g, '');
   if (id.startsWith('augment/')) id = id.slice('augment/'.length);
   const slash = id.lastIndexOf('/');
   if (slash >= 0) id = id.slice(slash + 1);
-  return id;
+  // Guide keys sometimes use the dotted display form (gemini-3.1-pro-preview).
+  return id.replace(/(\d)\.(\d)/g, '$1-$2');
 }
 
 export function registryIdsMatch(a: string | undefined, b: string | undefined): boolean {
@@ -122,9 +123,93 @@ function boolOrUndefined(value: unknown): boolean | undefined {
 }
 
 export function extractGuideJsonBlock(markdown: string): string | undefined {
-  const re = /```json\s+auggie-auto-registry\s*\r?\n([\s\S]*?)```/i;
+  const re = /```(?:json)?\s*auggie[-_ ]auto[-_ ]registry\s*\r?\n([\s\S]*?)```/i;
   const match = re.exec(markdown);
-  return match?.[1]?.trim();
+  if (match?.[1]) return match[1].trim();
+  // Accept a plain ```json block when it contains the registry fields.
+  const plain = /```json\s*\r?\n([\s\S]*?)```/gi;
+  let candidate: RegExpExecArray | null;
+  while ((candidate = plain.exec(markdown))) {
+    if (/"models"\s*:/.test(candidate[1]) && /"schemaVersion"\s*:/.test(candidate[1])) {
+      return candidate[1].trim();
+    }
+  }
+  return undefined;
+}
+
+const FIELD_ALIASES: Record<string, keyof GuideModelEntry> = {
+  tier: 'tier',
+  rankintier: 'rankInTier',
+  rank: 'rankInTier',
+  inputper1m: 'inputPer1M',
+  inputprice: 'inputPer1M',
+  cachedinputper1m: 'cachedInputPer1M',
+  outputper1m: 'outputPer1M',
+  outputprice: 'outputPer1M',
+  maxcontext: 'maxContext',
+  contextwindow: 'maxContext',
+  surchargethreshold: 'surchargeThreshold',
+  multimodal: 'multimodal',
+  pricingverified: 'pricingVerified',
+  pinned: 'pinned',
+};
+
+function canonicalField(key: string): keyof GuideModelEntry | undefined {
+  return FIELD_ALIASES[key.toLowerCase().replace(/[_\-\s]/g, '')];
+}
+
+function normalizeTier(value: unknown): RegistryTier | undefined {
+  if (typeof value !== 'string') return undefined;
+  const tier = value.trim().toUpperCase();
+  if (TIERS.has(tier as RegistryTier)) return tier as RegistryTier;
+  if (/^TIER[\s_-]*([0-3])$/.test(tier)) return `T${tier.replace(/\D/g, '')}` as RegistryTier;
+  if (tier === 'EXCLUDE') return 'excluded';
+  return undefined;
+}
+
+function readGuideEntry(raw: unknown): GuideModelEntry | undefined {
+  if (typeof raw === 'string') {
+    const tier = normalizeTier(raw);
+    return tier ? { tier } : undefined;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const entry: GuideModelEntry = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const field = canonicalField(key);
+    if (!field || value === undefined || value === null) continue;
+    if (field === 'tier') {
+      const tier = normalizeTier(value);
+      if (tier) entry.tier = tier;
+    } else if (field === 'multimodal' || field === 'pricingVerified' || field === 'pinned') {
+      const bool = typeof value === 'string' ? value.toLowerCase() === 'true' : boolOrUndefined(value);
+      if (bool !== undefined && (typeof value === 'boolean' || typeof value === 'string')) entry[field] = bool;
+    } else {
+      const num = typeof value === 'string' && value.trim() !== '' ? Number(value) : numberOrUndefined(value);
+      if (num !== undefined && Number.isFinite(num)) entry[field] = num;
+    }
+  }
+  return entry;
+}
+
+/** Read guide models from either a map keyed by model id or an array of entries with an id. */
+function guideModelEntries(models: unknown): Array<[string, unknown]> | undefined {
+  if (Array.isArray(models)) {
+    const entries: Array<[string, unknown]> = [];
+    for (const item of models) {
+      if (!item || typeof item !== 'object') continue;
+      const record = item as Record<string, unknown>;
+      const idKey = Object.keys(record).find((key) =>
+        ['id', 'modelid', 'model', 'value', 'name', 'acpvalue'].includes(key.toLowerCase().replace(/[_\-]/g, '')),
+      );
+      const id = idKey ? record[idKey] : undefined;
+      if (typeof id === 'string' && id.trim()) entries.push([id, item]);
+    }
+    return entries;
+  }
+  if (models && typeof models === 'object') {
+    return Object.entries(models as Record<string, unknown>);
+  }
+  return undefined;
 }
 
 export function parseModelsGuide(markdown: string, source?: string): GuideParseResult {
@@ -145,89 +230,31 @@ export function parseModelsGuide(markdown: string, source?: string): GuideParseR
       source,
     };
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  if (!parsed || typeof parsed !== 'object') {
     return { warning: 'models-guide.md registry must be a JSON object; using heuristics.', source };
   }
-  const obj = parsed as Record<string, unknown>;
-  if (obj.schemaVersion !== 1) {
+  const obj: Record<string, unknown> = Array.isArray(parsed)
+    ? { schemaVersion: 1, models: parsed }
+    : (parsed as Record<string, unknown>);
+  const versionKey = Object.keys(obj).find((key) => key.toLowerCase() === 'schemaversion');
+  const version = versionKey ? obj[versionKey] : undefined;
+  if (version !== undefined && Number(version) !== 1) {
     return {
       warning: 'models-guide.md registry schemaVersion must be 1; using heuristics.',
       source,
     };
   }
-  if (!obj.models || typeof obj.models !== 'object' || Array.isArray(obj.models)) {
-    return { warning: 'models-guide.md registry models must be an object; using heuristics.', source };
+  const modelsKey = Object.keys(obj).find((key) => key.toLowerCase() === 'models');
+  const entries = guideModelEntries(modelsKey ? obj[modelsKey] : undefined);
+  if (!entries) {
+    return { warning: 'models-guide.md registry models must be an object or an array; using heuristics.', source };
   }
   const models: Record<string, GuideModelEntry> = {};
-  for (const [rawId, rawEntry] of Object.entries(obj.models as Record<string, unknown>)) {
-    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
-      return {
-        warning: `models-guide.md entry "${rawId}" must be an object; using heuristics.`,
-        source,
-      };
-    }
-    const entry = rawEntry as Record<string, unknown>;
-    const allowed = new Set([
-      'tier',
-      'rankInTier',
-      'inputPer1M',
-      'cachedInputPer1M',
-      'outputPer1M',
-      'maxContext',
-      'surchargeThreshold',
-      'multimodal',
-      'pricingVerified',
-      'pinned',
-    ]);
-    for (const key of Object.keys(entry)) {
-      if (!allowed.has(key)) {
-        return {
-          warning: `models-guide.md entry "${rawId}" has unknown field "${key}"; using heuristics.`,
-          source,
-        };
-      }
-    }
-    if (entry.tier !== undefined && !TIERS.has(entry.tier as RegistryTier)) {
-      return {
-        warning: `models-guide.md entry "${rawId}" has invalid tier; using heuristics.`,
-        source,
-      };
-    }
-    for (const key of [
-      'rankInTier',
-      'inputPer1M',
-      'cachedInputPer1M',
-      'outputPer1M',
-      'maxContext',
-      'surchargeThreshold',
-    ]) {
-      if (entry[key] !== undefined && numberOrUndefined(entry[key]) === undefined) {
-        return {
-          warning: `models-guide.md entry "${rawId}" field "${key}" must be a number; using heuristics.`,
-          source,
-        };
-      }
-    }
-    for (const key of ['multimodal', 'pricingVerified', 'pinned']) {
-      if (entry[key] !== undefined && boolOrUndefined(entry[key]) === undefined) {
-        return {
-          warning: `models-guide.md entry "${rawId}" field "${key}" must be a boolean; using heuristics.`,
-          source,
-        };
-      }
-    }
-    models[normalizeRegistryModelId(rawId)] = {
-      tier: entry.tier as RegistryTier | undefined,
-      rankInTier: numberOrUndefined(entry.rankInTier),
-      inputPer1M: numberOrUndefined(entry.inputPer1M),
-      cachedInputPer1M: numberOrUndefined(entry.cachedInputPer1M),
-      outputPer1M: numberOrUndefined(entry.outputPer1M),
-      maxContext: numberOrUndefined(entry.maxContext),
-      surchargeThreshold: numberOrUndefined(entry.surchargeThreshold),
-      multimodal: boolOrUndefined(entry.multimodal),
-      pricingVerified: boolOrUndefined(entry.pricingVerified),
-      pinned: boolOrUndefined(entry.pinned),
-    };
+  for (const [rawId, rawEntry] of entries) {
+    const id = normalizeRegistryModelId(rawId);
+    const entry = readGuideEntry(rawEntry);
+    if (!id || !entry) continue;
+    models[id] = { ...(models[id] || {}), ...entry };
   }
   return {
     guide: {
@@ -296,9 +323,11 @@ export function heuristicTier(modelId: string, latestSolId?: string): RegistryTi
     if (latestSolId && normalizeRegistryModelId(latestSolId) === id) return 'T3';
     return 'T2';
   }
-  if (/haiku|luna|flash|mini|nano|lite/.test(id)) return 'T0';
-  if (/terra|sonnet/.test(id)) return 'T1';
-  if (/\bpro\b|(^|-)pro(-|$)/.test(id)) return 'T2';
+  // Pro models are strong models. Check them before fast-tier names because
+  // "gemini" itself contains the substring "mini".
+  if (/(^|-)pro(-|$)/.test(id)) return 'T2';
+  if (/(^|-)(haiku|luna|flash|mini|nano|lite|carbon|neon|helium)(-|$|\d)/.test(id)) return 'T0';
+  if (/(^|-)(terra|sonnet)(-|$)/.test(id)) return 'T1';
   return 'excluded';
 }
 
@@ -365,6 +394,28 @@ export function isModelUnauthorizedError(message: string): boolean {
   );
 }
 
+export function lookupGuideEntry(guide: ModelsGuide | undefined, modelId: string): GuideModelEntry | undefined {
+  if (!guide) return undefined;
+  const want = normalizeRegistryModelId(modelId);
+  if (guide.models[want]) return guide.models[want];
+  const key = Object.keys(guide.models).find((candidate) => normalizeRegistryModelId(candidate) === want);
+  return key ? guide.models[key] : undefined;
+}
+
+/** Count live models that have a matching entry in the guide. */
+export function guideMatchStats(
+  guide: ModelsGuide | undefined,
+  models: readonly Pick<RegistryModel, 'normalizedId'>[],
+): { matched: number; unmatched: number; guideEntries: number } {
+  const ids = [...new Set(models.map((model) => normalizeRegistryModelId(model.normalizedId)).filter(Boolean))];
+  const matched = guide ? ids.filter((id) => lookupGuideEntry(guide, id)).length : 0;
+  return {
+    matched,
+    unmatched: ids.length - matched,
+    guideEntries: guide ? Object.keys(guide.models).length : 0,
+  };
+}
+
 export function buildModelRegistry(input: {
   liveModels: LiveCatalogModel[];
   acpValues?: string[];
@@ -393,7 +444,7 @@ export function buildModelRegistry(input: {
     }
     seen.add(normalizedId);
     const live = input.liveModels.find((m) => registryIdsMatch(m.id, acpValue));
-    const guideEntry = input.guide?.models[normalizedId];
+    const guideEntry = lookupGuideEntry(input.guide, normalizedId);
     const overrideKey = Object.keys(overrides).find((key) => registryIdsMatch(key, normalizedId));
     const override = overrideKey ? overrides[overrideKey] : undefined;
 
@@ -563,11 +614,28 @@ export function renderRegistryMarkdown(input: {
   preferredFamily?: PreferredFamily;
   staleReasons?: string[];
   guideLoaded?: boolean;
+  guidePath?: string;
+  guideMatches?: { matched: number; unmatched: number; guideEntries: number };
+  guideFileUri?: string;
 }): string {
+  const guidePath = input.guidePath || '~/.augment/models-guide.md';
+  let status: string;
+  if (!input.guideLoaded) {
+    status = `not loaded: ${guidePath} (using heuristics)`;
+  } else if (input.guideMatches && input.guideMatches.matched === 0) {
+    status = `warning: ${guidePath} loaded, but 0 live models matched its ${input.guideMatches.guideEntries} entries (${input.guideMatches.unmatched} unmatched); using heuristics`;
+  } else if (input.guideMatches) {
+    status = `loaded: ${guidePath} (${input.guideMatches.matched} matched, ${input.guideMatches.unmatched} unmatched)`;
+  } else {
+    status = `loaded: ${guidePath}`;
+  }
+  const fileLink = input.guideFileUri ? `[${guidePath}](${input.guideFileUri})` : `\`${guidePath}\``;
   const lines = [
     '# Auggie Auto Tiers',
     '',
-    `models-guide.md: ${input.guideLoaded ? 'loaded successfully' : 'not loaded; using heuristics'}`,
+    `models-guide.md: ${status}`,
+    '',
+    `Edit the guide at ${fileLink}, or use \`/open-config\` in chat to open configuration files and [/refresh-models](command:auggieChat.refreshModelsGuide) to regenerate it.`,
     '',
   ];
   for (const tier of ['T0', 'T1', 'T2', 'T3'] as RegistryTier[]) {

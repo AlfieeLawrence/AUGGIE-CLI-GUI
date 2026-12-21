@@ -107,6 +107,11 @@ import {
   type OpenTabComposerPrefs,
 } from './openTabPrefs';
 import { parseCliJson, runAuggie } from './cli';
+import {
+  AUTO_TIERS_VIEW_PATH,
+  STARTUP_DIAGNOSTICS_VIEW_PATH,
+  getAuggieViewDocumentProvider,
+} from './auggieViewDocuments';
 import { EMPTY_SESSION_STATS_MESSAGE, formatSessionStatsRows } from './sessionStatsCard';
 import { resumeTargetForThread } from './sessionFiles';
 import {
@@ -130,6 +135,7 @@ import {
   estimateCostUsd,
   expandModelsGuidePrompt,
   guideStaleness,
+  guideMatchStats,
   isModelUnauthorizedError,
   loadModelsGuide,
   MODELS_GUIDE_UPDATE_PROMPT,
@@ -4290,20 +4296,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       guide: loaded.guide,
       liveIds: this.catalog.models.map((model) => model.id),
     });
+    const globalGuide = path.join(os.homedir(), '.augment', 'models-guide.md');
+    const guideFile = loaded.source || globalGuide;
+    const home = os.homedir();
+    const displayGuidePath = guideFile.toLowerCase().startsWith(home.toLowerCase())
+      ? `~${guideFile.slice(home.length).replace(/\\/g, '/')}`
+      : guideFile;
     let markdown = renderRegistryMarkdown({
       models,
       preferredFamily: this.readAutoRoutingSettings().preferredFamily,
       staleReasons: [...stale.reasons, ...(loaded.warning ? [loaded.warning] : [])],
       guideLoaded: Boolean(loaded.guide),
+      guidePath: displayGuidePath,
+      guideMatches: guideMatchStats(loaded.guide, models),
+      guideFileUri: fs.existsSync(guideFile) ? vscode.Uri.file(guideFile).toString() : undefined,
     });
-    const globalGuide = path.join(os.homedir(), '.augment', 'models-guide.md');
     const guideMissing = !fs.existsSync(globalGuide);
     if (guideMissing) {
       markdown += '\n## Generate the models guide\n\n`~/.augment/models-guide.md` is not on this device. Built-in heuristics are in use.\n\n[Run /refresh-models](command:auggieChat.refreshModelsGuide)\n';
     }
-    const doc = await vscode.workspace.openTextDocument({ content: markdown, language: 'markdown' });
-    await vscode.window.showTextDocument(doc, { preview: true });
-    await vscode.commands.executeCommand('markdown.showPreview', doc.uri);
+    await this.openAuggieView(AUTO_TIERS_VIEW_PATH, markdown, 'markdown');
     if (guideMissing) {
       void vscode.window.showInformationMessage(
         'Auggie: ~/.augment/models-guide.md is missing. Built-in heuristics are in use.',
@@ -4384,13 +4396,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
     const body = result.stdout.trim() || result.stderr.trim() || '{}';
     let pretty = body;
-    try {
-      pretty = JSON.stringify(JSON.parse(body), null, 2);
-    } catch {
-      // keep raw
+    const parsedDiagnostics = parseCliJson(body);
+    if (parsedDiagnostics.ok) {
+      pretty = JSON.stringify(parsedDiagnostics.value, null, 2);
     }
-    const doc = await vscode.workspace.openTextDocument({ content: pretty, language: 'json' });
-    await vscode.window.showTextDocument(doc, { preview: false });
+    await this.openAuggieView(STARTUP_DIAGNOSTICS_VIEW_PATH, pretty, 'json');
+  }
+
+  /** Open generated content as a read-only virtual document that refreshes in place. */
+  private async openAuggieView(viewPath: string, content: string, language: string): Promise<void> {
+    const documents = getAuggieViewDocumentProvider();
+    if (!documents) {
+      const doc = await vscode.workspace.openTextDocument({ content: content, language });
+      await vscode.window.showTextDocument(doc, { preview: true });
+      return;
+    }
+    const uri = documents.setContent(viewPath, content) as vscode.Uri;
+    const doc = await vscode.workspace.openTextDocument(uri);
+    if (doc.languageId !== language) {
+      await vscode.languages.setTextDocumentLanguage(doc, language);
+    }
+    await vscode.window.showTextDocument(doc, { preview: true });
   }
 
   async openConfigQuickPick(): Promise<void> {
