@@ -4145,6 +4145,7 @@ function renderTabs(): void {
       renderSubagentDrawer();
       switchComposerTab(threadId);
       state.activeThreadId = threadId;
+      bannerHost.innerHTML = '';
       state.review = [];
       state.isChangesDockCollapsed = true;
       renderReview();
@@ -6141,6 +6142,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         state.openThreadIds = [...state.openThreadIds, msg.thread.id];
       }
       state.activeThreadId = msg.thread.id;
+      bannerHost.innerHTML = '';
       paintThread(msg.thread, msg.freshContext);
       if (pendingSubagentOpen) {
         const pending = pendingSubagentOpen;
@@ -6369,6 +6371,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       break;
     }
     case 'error:banner':
+      if (msg.tabId && state.activeThreadId && msg.tabId !== state.activeThreadId) break;
       if (msg.restoreComposerText) {
         restoreComposerAfterAbort(msg.restoreComposerText);
       }
@@ -6378,6 +6381,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       });
       break;
     case 'error:clear':
+      if (msg.tabId && state.activeThreadId && msg.tabId !== state.activeThreadId) break;
       bannerHost.innerHTML = '';
       break;
     case 'feed:divider':

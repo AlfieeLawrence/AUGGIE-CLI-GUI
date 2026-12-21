@@ -303,6 +303,14 @@ export class AcpTransport {
     });
   }
 
+  private async waitForExitDetails(): Promise<void> {
+    for (let i = 0; i < 10; i++) {
+      const details = this.exitDetails;
+      if (details.exitCode != null || details.signalCode) return;
+      await sleep(20);
+    }
+  }
+
   get exitDetails(): { exitCode?: number | null; signalCode?: string | null; stderrTail: string } {
     const proc = this.childProcess();
     return {
@@ -921,8 +929,10 @@ export class AcpTransport {
     if (!options?.workspaceRoot) {
       throw new Error('Open a workspace folder before starting Auggie.');
     }
-    const generation = ++this.startGeneration;
+    // closeClient() bumps startGeneration to invalidate watchers of the previous child.
+    // Snapshot AFTER that bump so this spawn is not treated as stale and immediately closed.
     await this.closeClient();
+    const generation = this.startGeneration;
 
     // Native Auggie --permission flags only (no prompt-stuffed modes).
     const preset: PermissionPreset =
@@ -1055,6 +1065,9 @@ export class AcpTransport {
       }
 
       this.handlers?.onReady?.(this.nativeSessionId);
+      if (!this.client || !this.isAlive()) {
+        throw new Error(formatDisconnectError({ message: 'ACP connection closed', ...this.exitDetails }));
+      }
     } catch (err) {
       if (generation !== this.startGeneration) {
         return;
@@ -1202,6 +1215,9 @@ export class AcpTransport {
           } catch (retryErr) {
             failure = retryErr instanceof Error ? retryErr.message : String(retryErr);
           }
+        }
+        if (isConnectionFailure(failure)) {
+          await this.waitForExitDetails();
         }
         const message = isConnectionFailure(failure)
           ? formatDisconnectError({ message: failure, ...this.exitDetails })

@@ -833,6 +833,8 @@ export type HostToWebviewMessage =
       type: 'error:banner';
       message: string;
       recoverable: boolean;
+      /** Owning tab. Omitted banners apply to the active tab only. */
+      tabId?: string;
       /** Restore composer draft after an aborted send (optimistic clear). */
       restoreComposerText?: string;
       /** Show an "Open Settings" action on the banner. */
@@ -843,6 +845,7 @@ export type HostToWebviewMessage =
   | {
       /** Clear the sticky error banner (e.g. after exclusions unblock Auto). */
       type: 'error:clear';
+      tabId?: string;
     }
   | {
       /** Subtle non-blocking hint above the composer (e.g. unsaved editor). */

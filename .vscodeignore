@@ -14,8 +14,10 @@ scripts/**
 tsconfig.json
 tsconfig.test.json
 tsconfig.webview.json
+tsconfig.acp-test.json
 esbuild.js
 esbuild.webview.js
+esbuild.acp-test.js
 package-lock.json
 V2_REBUILD_PLAN.md
 TRANSPORT.md

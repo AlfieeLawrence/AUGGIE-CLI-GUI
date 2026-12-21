@@ -88,7 +88,9 @@ export class ThreadStore {
    * the first user message.
    */
   persist(thread: ThreadRecord): ThreadRecord {
-    const others = pruneEmptyThreads(this.read().filter((t) => t.id !== thread.id));
+    // Keep other open tabs even when they still have 0 messages (failed first send).
+    // History UI already hides empty rows; pruning them here closed the previous tab.
+    const others = this.read().filter((t) => t.id !== thread.id);
     const record: ThreadRecord = {
       id: thread.id,
       title: thread.title,
@@ -124,6 +126,19 @@ export class ThreadStore {
     }
     this.update(threadId, (t) => {
       t.nativeSessionId = nativeSessionId;
+    });
+  }
+
+  setLastUserTurn(
+    threadId: string,
+    turnId: string,
+    attachments?: ThreadMessageAttachment[],
+  ): void {
+    this.update(threadId, (t) => {
+      const current = t.messages[t.messages.length - 1];
+      if (current?.role !== 'user') return;
+      current.turnId = turnId;
+      if (attachments?.length) current.attachments = attachments;
     });
   }
 

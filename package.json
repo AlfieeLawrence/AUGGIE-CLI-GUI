@@ -461,7 +461,7 @@
     "compile": "tsc -p ./ --noEmit && tsc -p tsconfig.webview.json --noEmit && node esbuild.js",
     "watch": "node esbuild.js --watch",
     "typecheck": "tsc -p ./ --noEmit && tsc -p tsconfig.webview.json --noEmit",
-    "test": "tsc -p ./ --noEmit && tsc -p tsconfig.webview.json --noEmit && tsc -p tsconfig.test.json && node --test dist-test/*.test.js",
+    "test": "tsc -p ./ --noEmit && tsc -p tsconfig.webview.json --noEmit && tsc -p tsconfig.test.json && tsc -p tsconfig.acp-test.json --noEmit && node esbuild.acp-test.js && node --require ./scripts/vscode-mock.cjs --test dist-test/*.test.js",
     "spike:session-resume": "node scripts/spike-session-resume.mjs",
     "vscode:prepublish": "tsc -p ./ --noEmit && tsc -p tsconfig.webview.json --noEmit && node esbuild.js --production",
     "package": "npx --yes @vscode/vsce package --no-dependencies"
