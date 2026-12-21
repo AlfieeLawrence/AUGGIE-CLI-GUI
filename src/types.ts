@@ -449,7 +449,7 @@ export type WebviewToHostMessage =
   | {
       type: 'settings:action';
       op: SettingsOp;
-      value?: string | boolean | string[];
+      value?: string | boolean | string[] | number;
       toolName?: string;
       /** toggleRouterExcludedVendor */
       vendorId?: string;
@@ -713,7 +713,7 @@ export type HostToWebviewMessage =
       expanded?: boolean;
       /** Ring-buffer snapshot. Omitted on incremental updates. */
       output?: string;
-      task: {
+      task?: {
         id: string;
         kind: 'shell' | 'mcp' | 'tool';
         fullCommand: string;
@@ -723,6 +723,10 @@ export type HostToWebviewMessage =
         needsInteractiveTerminal?: boolean;
         sticky?: boolean;
       } | null;
+      tasks?: LiveTaskView[];
+      backgroundAgents?: LiveTaskStateView['backgroundAgents'];
+      visible?: boolean;
+      keepExpanded?: boolean;
     }
   | {
       type: 'liveTask:chunk';
@@ -840,6 +844,8 @@ export type HostToWebviewMessage =
       type: 'error:banner';
       message: string;
       recoverable: boolean;
+      /** Owning tab. Omitted banners apply to the active tab only. */
+      tabId?: string;
       /** Restore composer draft after an aborted send (optimistic clear). */
       restoreComposerText?: string;
       /** Show an "Open Settings" action on the banner. */
@@ -850,6 +856,7 @@ export type HostToWebviewMessage =
   | {
       /** Clear the sticky error banner (e.g. after exclusions unblock Auto). */
       type: 'error:clear';
+      tabId?: string;
     }
   | {
       /** Subtle non-blocking hint above the composer (e.g. unsaved editor). */
@@ -975,15 +982,6 @@ export type HostToWebviewMessage =
       showRefresh?: boolean;
       /** Full per-tab handoff map so the webview never leaks banners across tabs. */
       handedOffTabIds?: string[];
-    }
-  | {
-      /** Per-tab live running-task bar. Webview ignores mismatched tabId. */
-      type: 'liveTask:state';
-      tabId: string;
-      tasks: LiveTaskView[];
-      backgroundAgents: LiveTaskStateView['backgroundAgents'];
-      visible: boolean;
-      keepExpanded: boolean;
     }
   | {
       type: 'plan:entries';

@@ -11,6 +11,8 @@ import { TabSessionManager } from './tabSessionManager';
 import { ComposerDraftStore } from './composerDrafts';
 import { applyTabQueueAction, drainTabQueue, queueSnapshotFor, type TabQueueAction, type TabQueueEntry } from './tabQueue';
 import { formatDisconnectError, isClosedConnectionError } from './acpRecovery';
+import { guardTransportHandlers } from './tabHandlers';
+import { resolvePostedTurnStatus } from './turnStatePost';
 import { killProcessTree } from './cli';
 import {
   allowToolInHomeSettings,
@@ -313,7 +315,7 @@ import {
   focusOrCreateDraft,
   type DraftThreadRecord,
 } from './threadDrafts';
-import { ThreadStore, type SyncedJsonlStat, type ThreadRecord } from './threadStore';
+import { ThreadStore, type SyncedJsonlStat, type ThreadMessageAttachment, type ThreadRecord } from './threadStore';
 import type {
   HostToWebviewMessage,
   PendingApproval,
@@ -394,6 +396,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readonly queueDraining = new Set<string>();
   private readonly backgroundSendTabs = new Set<string>();
   private readonly disconnectErrors = new Map<string, string>();
+  private readonly tabErrorBanners = new Map<string, Extract<HostToWebviewMessage, { type: 'error:banner' }>>();
+  private readonly pendingUserRecord = new Set<string>();
   /** Inert fallback transport — never started; used when the active tab has no transport yet. */
   private readonly legacyTransport = new AcpTransport();
   /** In-flight per-tab ACP start (dedupes concurrent ensureTabTransport calls). */
@@ -1102,11 +1106,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     void this.ensureStarted();
   }
 
-  async newTask(): Promise<void> {
+  async newTask(opts?: { forceNew?: boolean }): Promise<void> {
     this.persistActiveReview();
     this.saveUsageForTab(this.activeThreadId);
+    // Tab-bar + must open another tab even when the current draft is still blank.
+    if (opts?.forceNew && this.draftThread && this.activeThreadId === this.draftThread.id) {
+      this.threads.persist({
+        id: this.draftThread.id,
+        title: this.draftThread.title,
+        updatedAt: this.draftThread.updatedAt,
+        nativeSessionId: this.draftThread.nativeSessionId,
+        messages: this.draftThread.messages.slice() as ThreadRecord['messages'],
+      });
+      this.ensureTabOpen(this.draftThread.id);
+      this.draftThread = undefined;
+    }
     // Per-tab ACP: switching to a draft is always a view-only change for other tabs.
-    const { draft, created } = focusOrCreateDraft(this.draftThread, () => createDraftThread());
+    const { draft, created } = opts?.forceNew
+      ? { draft: createDraftThread(), created: true }
+      : focusOrCreateDraft(this.draftThread, () => createDraftThread());
     this.draftThread = draft;
     // Persist outgoing tab composer before switching to the draft.
     this.syncActiveTabPrefsFromComposer();
@@ -1137,6 +1155,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       thread: this.toThreadSummary(draft),
       freshContext: false,
     });
+    this.syncErrorBannerForActiveTab();
     this.postTurnState('idle');
     this.publishLiveTask(draft.id, { snapshot: true });
     this.syncApprovalsForActiveThread();
@@ -1443,11 +1462,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       },
     });
     const generation = this.tabSessions.generationOf(threadId);
-    transport.setHandlers({
-      ...this.buildTabHandlers(threadId),
-      transportGeneration: generation,
-      isGenerationCurrent: (gen) => gen === this.tabSessions.generationOf(threadId),
-    });
+    transport.setHandlers(
+      guardTransportHandlers({
+        ...this.buildTabHandlers(threadId),
+        transportGeneration: generation,
+        isGenerationCurrent: (gen) => gen === this.tabSessions.generationOf(threadId),
+      }),
+    );
     const state = this.tabSessions.ensureState({
       tabId: threadId,
       workspaceRoot: this.workspaceRoot() || '',
@@ -1469,6 +1490,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.disconnectErrors.set(threadId, message);
         }
         this.resetTabAfterDisconnect(threadId);
+        if (threadId === this.activeThreadId) {
+          this.post({ type: 'error:banner', tabId: threadId, message, recoverable: true });
+        } else {
+          this.tabErrorBanners.set(threadId, { type: 'error:banner', tabId: threadId, message, recoverable: true });
+        }
       },
       onChunk: (turnId, delta) => {
         const ctx = this.turnCtx(threadId);
@@ -1579,6 +1605,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.markFreshContext(message, threadId);
           return;
         }
+        if (isClosedConnectionError(message)) this.disconnectErrors.set(threadId, message);
         if (threadId !== this.activeThreadId) {
           acpLog.warn('background tab error', { threadId, message });
           return;
@@ -1605,30 +1632,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         void this.refreshMcp();
       },
     };
-    const current = () => {
-      const gen = handlers.transportGeneration;
-      return gen === undefined || !handlers.isGenerationCurrent || handlers.isGenerationCurrent(gen);
-    };
-    return {
-      ...handlers,
-      onChunk: (turnId, delta) => {
-        if (current()) handlers.onChunk(turnId, delta);
-      },
-      onStep: (event) => {
-        if (current()) handlers.onStep(event);
-      },
-      onPermission: (approval) => {
-        if (current()) handlers.onPermission(approval);
-      },
-      onError: (message, recoverable) => {
-        if (!current()) return;
-        if (isClosedConnectionError(message)) this.disconnectErrors.set(threadId, message);
-        handlers.onError(message, recoverable);
-      },
-      onDisconnect: (info) => {
-        if (current()) handlers.onDisconnect?.(info);
-      },
-    };
+    return handlers;
   }
 
   private queueOwners(): Map<string, import('./tabSession').TabSessionState> {
@@ -2574,6 +2578,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           void this.drainQueueForTab(msg.threadId);
           this.pushTabAttention();
           this.pushLiveTaskState(msg.threadId);
+          this.syncErrorBannerForActiveTab();
           this.replayElicitations(msg.threadId);
           void this.refreshStats().then(() =>
             this.postTurnState(this.isTabTurning(this.activeThreadId) ? 'running' : 'idle'),
@@ -2604,9 +2609,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       ? msg.tabId
       : undefined;
     if (requestedTab) {
-      this.composerDrafts.clear(requestedTab);
+      this.clearComposerDraftAndBroadcast(requestedTab);
     } else if (this.activeThreadId) {
-      this.composerDrafts.clear(this.activeThreadId);
+      this.clearComposerDraftAndBroadcast(this.activeThreadId);
     }
     const sendTab = requestedTab || this.activeThreadId;
     // Credit safety: local GUI slash actions never reach ACP session/prompt.
@@ -2706,6 +2711,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     let tabTransport: AcpTransport;
     try {
       if (threadId === this.activeThreadId) await this.promoteDraftIfNeeded();
+      this.recordOutgoingUserMessage(threadId, msg);
+      this.pendingUserRecord.add(threadId);
+      this.clearTabErrorBanner(threadId);
       tabTransport = await this.ensureTabTransport(threadId);
       if (!tabTransport.isAlive()) {
         const sessionId = this.resolveThread(threadId)?.nativeSessionId || this.tabSessions.getState(threadId)?.sessionId;
@@ -3007,12 +3015,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       resolvePath: (filePath) => resolveAttachmentPath(filePath, root),
     });
     const attachedAbs = messageAttachments.map((att) => att.path);
-    this.threads.appendMessage(threadId, {
-      role: 'user',
-      text: msg.text,
-      turnId,
-      ...(messageAttachments.length ? { attachments: messageAttachments } : {}),
-    });
+    this.recordOutgoingUserMessage(threadId, msg, { turnId, attachments: messageAttachments });
     this.recordAttachmentEvents(threadId, messageAttachments);
     this.consumeSentAttachments(threadId, msg.attachments);
     this.pushThreads();
@@ -3020,7 +3023,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.review?.startTurn({ attachedPaths: attachedAbs });
     });
     this.maybeHintUnsavedActiveEditor();
-    this.postTurnState('running', decision.reason);
+    this.postTurnState('running', decision.reason, threadId);
 
     // User text + @-file references only — never assemble system prompts.
     tabTransport.setAttachedReadAllowlist(attachedAbs);
@@ -3338,7 +3341,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     this.lastRouteReason = retry.reason;
     this.lastResolvedModelId = retry.model;
-    this.postTurnState('running', retry.reason);
+    this.postTurnState('running', retry.reason, input.threadId);
     try {
       await retryTransport.sendTurn(input.turnId, input.prompt, {
         expectedSessionId: input.expectedSessionId,
@@ -3458,7 +3461,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // Active tab only — marks permissionModeOverridden; never touches Global.
       this.setActiveTabPermissionMode(next);
     }
-    this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
+    this.postTurnState(this.isTabTurning(this.activeThreadId) ? 'running' : 'idle');
   }
 
   private async handleToolApprove(
@@ -3881,7 +3884,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   ): Promise<void> {
     // Draft tabs must appear immediately — never block + on ACP startup.
     if (op === 'new') {
-      await this.newTask();
+      await this.newTask({ forceNew: true });
       return;
     }
     if (op === 'clear') {
@@ -7125,7 +7128,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       isDraft: this.isActiveTabDraft(),
     });
     await this.refreshModels({ applyDefaults: seed });
-    this.postTurnState(this.transport.isTurning ? 'running' : 'idle');
+    this.postTurnState(this.isTabTurning(this.activeThreadId) ? 'running' : 'idle');
   }
 
   /** Message count for the focused tab (draft or persisted). */
@@ -7433,11 +7436,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.postTurnState(this.isTabTurning(this.activeThreadId) ? 'running' : 'idle');
   }
 
-  private postTurnState(status: 'idle' | 'running', routeReason?: string): void {
+  private clearComposerDraftAndBroadcast(tabId: string | undefined): void {
+    if (!tabId) return;
+    this.composerDrafts.clear(tabId);
+    this.post({ type: 'draft:state', tabId, text: '' });
+  }
+
+  private postTurnState(status: 'idle' | 'running', routeReason?: string, sourceTabId?: string): void {
     // Concurrent tabs: "running" reflects the VISIBLE tab only, so other busy tabs
-    // never lock this tab's composer.
-    const activeBusy = this.isTabTurning(this.activeThreadId) || this.transport.isTurning;
-    const effective: 'idle' | 'running' = activeBusy ? 'running' : status;
+    // never lock this tab's composer. Do not consult transport.isTurning — Stop
+    // clears the tab flag before the ACP cancel handshake finishes.
+    const visibleTabTurning = this.isTabTurning(this.activeThreadId);
+    const effective = resolvePostedTurnStatus({
+      requested: status,
+      visibleTabTurning,
+      sourceTabId,
+      activeTabId: this.activeThreadId,
+    });
+    const activeBusy = effective === 'running';
     this.post({
       type: 'turn:state',
       status: effective,
@@ -8257,7 +8273,66 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private post(msg: HostToWebviewMessage): void {
+    if (msg.type === 'error:banner') {
+      const tabId = msg.tabId || this.activeThreadId;
+      if (tabId) this.tabErrorBanners.set(tabId, { ...msg, tabId });
+      if (tabId && this.activeThreadId && tabId !== this.activeThreadId) return;
+      this.viewBridge.post(tabId ? { ...msg, tabId } : msg);
+      return;
+    }
+    if (msg.type === 'error:clear') {
+      const tabId = msg.tabId || this.activeThreadId;
+      if (tabId) this.tabErrorBanners.delete(tabId);
+      if (tabId && this.activeThreadId && tabId !== this.activeThreadId) return;
+      this.viewBridge.post(tabId ? { ...msg, tabId } : msg);
+      return;
+    }
     this.viewBridge.post(msg);
+  }
+
+  private clearTabErrorBanner(tabId: string | undefined): void {
+    if (!tabId) return;
+    this.tabErrorBanners.delete(tabId);
+    if (tabId === this.activeThreadId) {
+      this.viewBridge.post({ type: 'error:clear', tabId });
+    }
+  }
+
+  private syncErrorBannerForActiveTab(): void {
+    const tabId = this.activeThreadId;
+    const banner = tabId ? this.tabErrorBanners.get(tabId) : undefined;
+    if (banner) this.viewBridge.post(banner);
+    else this.viewBridge.post({ type: 'error:clear', tabId });
+  }
+
+  /** Persist the user prompt before ACP start so a failed first send cannot drop the tab. */
+  private recordOutgoingUserMessage(
+    threadId: string,
+    msg: Extract<WebviewToHostMessage, { type: 'turn:send' }>,
+    extra?: { turnId?: string; attachments?: ThreadMessageAttachment[] },
+  ): void {
+    if (extra?.turnId && this.pendingUserRecord.has(threadId)) {
+      this.pendingUserRecord.delete(threadId);
+      this.threads.setLastUserTurn(threadId, extra.turnId, extra.attachments);
+      this.pushThreads();
+      return;
+    }
+    if (!this.threads.get(threadId) && this.draftThread?.id === threadId) {
+      this.threads.persist({
+        id: this.draftThread.id,
+        title: this.draftThread.title,
+        updatedAt: this.draftThread.updatedAt,
+        nativeSessionId: this.draftThread.nativeSessionId,
+        messages: this.draftThread.messages.slice() as ThreadRecord['messages'],
+      });
+    }
+    this.threads.appendMessage(threadId, {
+      role: 'user',
+      text: msg.text,
+      turnId: extra?.turnId,
+      ...(extra?.attachments?.length ? { attachments: extra.attachments } : {}),
+    });
+    this.pushThreads();
   }
 
   private webviewResourceRoots(): vscode.Uri[] {

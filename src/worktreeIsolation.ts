@@ -6,10 +6,13 @@ export interface WorktreeEntry {
   branch: string;
 }
 
+/** Treat `\` as a separator so Windows-style paths compare equal on POSIX too. */
+export function normalizeFilesystemPath(target: string): string {
+  return String(target || '').replace(/\\/g, '/');
+}
+
 export function realPathOrResolved(target: string): string {
-  // Git worktree paths may use either slash style. Normalize before resolve so
-  // Linux does not treat `\` as a literal filename character.
-  const resolved = path.resolve(target.replace(/\\/g, '/'));
+  const resolved = path.resolve(normalizeFilesystemPath(target));
   try {
     return fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
   } catch {
