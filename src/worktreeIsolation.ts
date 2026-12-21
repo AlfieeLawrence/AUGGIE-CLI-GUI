@@ -6,8 +6,13 @@ export interface WorktreeEntry {
   branch: string;
 }
 
+/** Treat `\` as a separator so Windows-style paths compare equal on POSIX too. */
+export function normalizeFilesystemPath(target: string): string {
+  return String(target || '').replace(/\\/g, '/');
+}
+
 export function realPathOrResolved(target: string): string {
-  const resolved = path.resolve(target);
+  const resolved = path.resolve(normalizeFilesystemPath(target));
   try {
     return fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
   } catch {

@@ -284,7 +284,7 @@
           "type": "array",
           "default": [],
           "items": { "type": "string" },
-          "description": "Vendors excluded from Auto routing and the composer picker (anthropic, openai, google, xai, prism)."
+          "description": "Vendors excluded from Auto routing and the composer picker (anthropic, openai, google, xai, deepseek, zhipu, prism)."
         },
         "auggieChat.routerInclude500k": {
           "type": "boolean",
@@ -458,11 +458,12 @@
     }
   },
   "scripts": {
-    "compile": "tsc -p ./ --noEmit && node esbuild.js",
+    "compile": "tsc -p ./ --noEmit && tsc -p tsconfig.webview.json --noEmit && node esbuild.js",
     "watch": "node esbuild.js --watch",
-    "test": "tsc -p ./ --noEmit && tsc -p tsconfig.test.json && node --test dist-test/*.test.js",
+    "typecheck": "tsc -p ./ --noEmit && tsc -p tsconfig.webview.json --noEmit",
+    "test": "tsc -p ./ --noEmit && tsc -p tsconfig.webview.json --noEmit && tsc -p tsconfig.test.json && node --test dist-test/*.test.js",
     "spike:session-resume": "node scripts/spike-session-resume.mjs",
-    "vscode:prepublish": "tsc -p ./ --noEmit && node esbuild.js --production",
+    "vscode:prepublish": "tsc -p ./ --noEmit && tsc -p tsconfig.webview.json --noEmit && node esbuild.js --production",
     "package": "npx --yes @vscode/vsce package --no-dependencies"
   },
   "dependencies": {

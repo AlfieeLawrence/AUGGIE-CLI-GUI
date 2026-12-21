@@ -13,6 +13,7 @@ scripts/**
 **/*.vsix
 tsconfig.json
 tsconfig.test.json
+tsconfig.webview.json
 esbuild.js
 esbuild.webview.js
 package-lock.json

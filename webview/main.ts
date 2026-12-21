@@ -110,15 +110,24 @@ import { escalationButtons } from '../src/escalationUi';
 import {
   reduceLiveTaskChunk,
   reduceLiveTaskState,
-  type LiveTaskView,
+  type LiveTaskView as LiveTaskChipView,
 } from '../src/liveTaskView';
 import {
   ATTACH_MENU_ITEMS,
   plusClickOpensAttachMenu,
   shouldAcceptTabScopedAttachment,
 } from '../src/attachMenu';
-import { hydrateLiveTasksForTab } from '../src/liveTasks';
-import type { LiveTaskView } from '../src/types';
+import { hydrateLiveTasksForTab, type LiveTaskView } from '../src/liveTasks';
+import {
+  CTX_POPOVER_GRACE_MS,
+  onCtxDismiss,
+  onCtxGraceElapsed,
+  onCtxHoverLeave,
+  onCtxPopoverEnter,
+  onCtxReadoutClick,
+  onCtxReadoutEnter,
+  type CtxPopoverUiState,
+} from '../src/ctxPopover';
 import {
   beginProgrammaticScroll,
   createScrollPinState,
@@ -328,7 +337,7 @@ const state = {
   /** Per-tab permission preset (for Autopilot tab marker). */
   tabPermissionModes: {} as Record<string, PermissionPreset>,
   /** Live running task for the visible tab (host ring buffer is the source of truth). */
-  liveTask: null as LiveTaskView | null,
+  liveTask: null as LiveTaskChipView | null,
   liveTaskExpandedByTab: {} as Record<string, boolean>,
   liveTaskStick: true,
   /** Tailed background-agent output keyed by agent id. */
@@ -360,6 +369,7 @@ const state = {
   mcpOpen: false,
   settingsOpen: false,
   ctxOpen: false,
+  ctxPinned: false,
   slashCommands: [] as import('../src/types').SlashCommandView[],
   slashOpen: false,
   slashQuery: '',
@@ -528,6 +538,7 @@ btnSettings.addEventListener('click', () => {
   state.historyOpen = false;
   state.mcpOpen = false;
   state.ctxOpen = false;
+  state.ctxPinned = false;
   state.slashOpen = false;
   renderPanels();
   renderCtxPopover();
@@ -704,7 +715,7 @@ clearQueueBtn.addEventListener('click', () => {
       }
     }
   }
-  const cleared = clearQueue();
+  const cleared = clearQueue<(typeof state.pendingQueue)[number]>();
   state.pendingQueue = cleared.items;
   state.queuePaused = cleared.paused;
   sendQueueAction({ op: 'clear' });
@@ -787,8 +798,15 @@ textarea.addEventListener('input', () => {
   saveComposerDraft();
 });
 textarea.addEventListener('select', () => saveComposerDraft());
-textarea.addEventListener('keyup', () => syncComposerTriggers());
-textarea.addEventListener('click', () => syncComposerTriggers());
+textarea.addEventListener('keyup', () => {
+  syncComposerTriggers();
+  saveComposerDraft();
+});
+textarea.addEventListener('click', () => {
+  syncComposerTriggers();
+  saveComposerDraft();
+});
+textarea.addEventListener('mouseup', () => saveComposerDraft());
 textarea.addEventListener('keydown', (event) => {
   if (state.slashOpen) {
     const filtered = filteredSlashCommands();
@@ -1018,29 +1036,59 @@ const statusDivider1 = el('span', 'status-div', '|');
 const costReadout = el('button', 'status-telemetry') as HTMLButtonElement;
 costReadout.type = 'button';
 costReadout.title = 'Context & cost';
+const ctxPopover = el('div', 'ctx-popover');
+ctxPopover.id = 'ctx-popover';
+let ctxCloseTimer: number | undefined;
+function ctxUiState(): CtxPopoverUiState {
+  return { open: state.ctxOpen, pinned: state.ctxPinned };
+}
+function applyCtxUiState(next: CtxPopoverUiState): void {
+  state.ctxOpen = next.open;
+  state.ctxPinned = next.pinned;
+  renderCtxPopover();
+}
+function cancelCtxCloseTimer(): void {
+  if (ctxCloseTimer != null) {
+    window.clearTimeout(ctxCloseTimer);
+    ctxCloseTimer = undefined;
+  }
+}
+function pointerInsideCtxUi(): boolean {
+  return costReadout.matches(':hover') || ctxPopover.matches(':hover');
+}
+function scheduleCtxClose(): void {
+  cancelCtxCloseTimer();
+  ctxCloseTimer = window.setTimeout(() => {
+    ctxCloseTimer = undefined;
+    applyCtxUiState(onCtxGraceElapsed(ctxUiState(), pointerInsideCtxUi()));
+  }, CTX_POPOVER_GRACE_MS);
+}
 costReadout.addEventListener('click', (e) => {
   e.stopPropagation();
-  state.ctxOpen = !state.ctxOpen;
-  renderCtxPopover();
+  cancelCtxCloseTimer();
+  applyCtxUiState(onCtxReadoutClick(ctxUiState()));
 });
 costReadout.addEventListener('mouseenter', () => {
-  if (state.ctxOpen) return;
-  state.ctxOpen = true;
-  renderCtxPopover();
+  cancelCtxCloseTimer();
+  applyCtxUiState(onCtxReadoutEnter(ctxUiState()));
 });
 costReadout.addEventListener('mouseleave', (e) => {
   const next = e.relatedTarget as Node | null;
-  if (next && ctxPopover.contains(next)) return;
-  if (!costReadout.matches(':focus-visible')) {
-    state.ctxOpen = false;
-    renderCtxPopover();
-  }
+  const relatedInside = Boolean(next && (ctxPopover.contains(next) || costReadout.contains(next)));
+  const decision = onCtxHoverLeave(ctxUiState(), relatedInside);
+  applyCtxUiState(decision.next);
+  if (decision.scheduleClose) scheduleCtxClose();
+});
+ctxPopover.addEventListener('mouseenter', () => {
+  cancelCtxCloseTimer();
+  applyCtxUiState(onCtxPopoverEnter(ctxUiState()));
 });
 ctxPopover.addEventListener('mouseleave', (e) => {
   const next = e.relatedTarget as Node | null;
-  if (next && costReadout.contains(next)) return;
-  state.ctxOpen = false;
-  renderCtxPopover();
+  const relatedInside = Boolean(next && (costReadout.contains(next) || ctxPopover.contains(next)));
+  const decision = onCtxHoverLeave(ctxUiState(), relatedInside);
+  applyCtxUiState(decision.next);
+  if (decision.scheduleClose) scheduleCtxClose();
 });
 const ctxBtn = costReadout; // reuse ctx popover trigger
 const statusDividerMcp = el('span', 'status-div', '|');
@@ -1064,8 +1112,6 @@ approvePlanBtn.addEventListener('click', () => {
 });
 statusStrip.append(permSelect, planToggle, statusDivider1, costReadout, statusDividerMcp, mcpStatusLabel);
 
-const ctxPopover = el('div', 'ctx-popover');
-ctxPopover.id = 'ctx-popover';
 const suggest = el('div', 'suggest');
 const slashMenu = el('div', 'slash-menu');
 slashMenu.id = 'slash-menu';
@@ -1236,7 +1282,10 @@ function placePopoverNear(
 ): void {
   if (!anchor.isConnected) {
     node.classList.remove('open');
-    if (openPopoverKind === 'ctx') state.ctxOpen = false;
+    if (openPopoverKind === 'ctx') {
+      state.ctxOpen = false;
+      state.ctxPinned = false;
+    }
     if (openPopoverKind === 'slash') state.slashOpen = false;
     if (openPopoverKind === 'attach') closeAttachMenu();
     openPopoverKind = null;
@@ -1311,9 +1360,9 @@ let liveStepsHost: HTMLDivElement | null = null;
 let mdTimer: number | undefined;
 
 document.addEventListener('click', () => {
-  if (state.ctxOpen) {
-    state.ctxOpen = false;
-    renderCtxPopover();
+  if (state.ctxOpen || state.ctxPinned) {
+    cancelCtxCloseTimer();
+    applyCtxUiState(onCtxDismiss(ctxUiState()));
   }
   if (attachMenu.classList.contains('open')) {
     closeAttachMenu();
@@ -1674,7 +1723,7 @@ function restoreComposerDraft(tabId: string | undefined): void {
   textarea.value = draft.text;
   draftOwnerTabId = tabId;
   autosize();
-  if (draft.text && draft.selectionStart != null) {
+  if (draft.selectionStart != null) {
     const end = draft.selectionEnd ?? draft.selectionStart;
     try {
       textarea.setSelectionRange(draft.selectionStart, end);
@@ -1691,11 +1740,7 @@ function restoreComposerDraft(tabId: string | undefined): void {
 function switchComposerTab(nextTabId: string | undefined): void {
   const previous = draftOwnerTabId;
   if (previous && previous !== nextTabId) {
-    composerDrafts.save(previous, {
-      text: textarea.value,
-      selectionStart: textarea.selectionStart ?? undefined,
-      selectionEnd: textarea.selectionEnd ?? undefined,
-    });
+    saveComposerDraft();
   }
   if (!previous || previous !== nextTabId) restoreComposerDraft(nextTabId);
   else draftOwnerTabId = nextTabId;
@@ -1748,7 +1793,7 @@ function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
   clearTranscript();
   clearLiveTurn();
   if (switchingUsageTab) {
-    state.liveTask = undefined;
+    state.liveTask = null;
     clearLiveTaskBar();
     state.contextPct = undefined;
     state.contextUsed = undefined;
@@ -2818,8 +2863,8 @@ function renderCtxPopover(): void {
   compact.style.marginTop = '6px';
   compact.addEventListener('click', (e) => {
     e.stopPropagation();
-    state.ctxOpen = false;
-    renderCtxPopover();
+    cancelCtxCloseTimer();
+    applyCtxUiState(onCtxDismiss(ctxUiState()));
     post({ type: 'session:action', op: 'compact' });
   });
   ctxPopover.append(compact);
@@ -3282,8 +3327,8 @@ document.addEventListener('keydown', (e) => {
   }
   if (state.ctxOpen) {
     e.preventDefault();
-    state.ctxOpen = false;
-    renderCtxPopover();
+    cancelCtxCloseTimer();
+    applyCtxUiState(onCtxDismiss(ctxUiState()));
     return;
   }
   if (state.settingsOpen) {
@@ -4228,7 +4273,7 @@ function renderTabs(): void {
 
   tabsRow.scrollLeft = tabStripScrollLeft;
   const activeChanged = tabStripActiveId !== state.activeThreadId;
-  tabStripActiveId = state.activeThreadId;
+  tabStripActiveId = state.activeThreadId || '';
   requestAnimationFrame(() => {
     if (activeChanged || tabStripScrollLeft === 0) {
       const activeTab = tabsRow.querySelector<HTMLElement>('.tab.active');
@@ -5721,7 +5766,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         label: msg.label || prev?.label || 'Tool',
         command: msg.command ?? prev?.command,
         path: msg.path ?? prev?.path,
-        kind: msg.kind ?? prev?.kind,
+        kind: msg.kind ?? prev?.kind ?? 'other',
         toolName: msg.toolName ?? prev?.toolName,
         argsPreview: msg.argsPreview ?? prev?.argsPreview,
         terminalId: msg.terminalId ?? prev?.terminalId,
@@ -5774,19 +5819,18 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     }
     case 'liveTask:state': {
       if (!msg.tabId || msg.tabId !== state.activeThreadId) break;
-      if (Array.isArray((msg as { tasks?: unknown }).tasks)) {
-        if (msg.tabId !== state.activeThreadId) break;
-        applyLiveTaskState(msg as unknown as {
-          tabId: string;
-          tasks: LiveTaskView[];
-          visible: boolean;
-          keepExpanded: boolean;
+      if (Array.isArray(msg.tasks)) {
+        applyLiveTaskState({
+          tabId: msg.tabId,
+          tasks: msg.tasks,
+          visible: Boolean(msg.visible),
+          keepExpanded: Boolean(msg.keepExpanded),
         });
         break;
       }
       const next = reduceLiveTaskState(state.liveTask, state.activeThreadId || '', {
         tabId: msg.tabId,
-        task: msg.task,
+        task: msg.task ?? null,
         output: msg.output,
       });
       if (next === state.liveTask && msg.tabId !== state.activeThreadId) break;
@@ -6292,9 +6336,19 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         selectionStart: msg.selectionStart,
         selectionEnd: msg.selectionEnd,
       });
-      if (msg.tabId === draftOwnerTabId && textarea.value !== msg.text) {
-        textarea.value = msg.text;
-        autosize();
+      if (msg.tabId === draftOwnerTabId) {
+        if (textarea.value !== msg.text) {
+          textarea.value = msg.text;
+          autosize();
+        }
+        if (msg.selectionStart != null) {
+          const end = msg.selectionEnd ?? msg.selectionStart;
+          try {
+            textarea.setSelectionRange(msg.selectionStart, end);
+          } catch {
+            // Selection is unavailable while the textarea is detached.
+          }
+        }
       }
       break;
     }

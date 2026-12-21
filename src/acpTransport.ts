@@ -8,6 +8,8 @@ import {
   isClosedConnectionError as isConnectionFailure,
   type ProcessLivenessLike,
 } from './acpRecovery';
+import { bindChildProcessWatch, shouldNotifyChildDisconnect } from './acpChildWatch';
+import { guardTransportHandlers } from './tabHandlers';
 import { buildAuggieAcpArgs } from './auggieArgs';
 import { resolveAuggiePath } from './auggiePath';
 import { escalateKillProcessTree, killProcessTree, terminateProcessTree } from './cli';
@@ -235,6 +237,10 @@ export class AcpTransport {
   private currentTurnId: string | null = null;
   private turning = false;
   private cancelRequested = false;
+  /** True while Stop/forceStop is tearing the child down. */
+  private suppressDisconnectNotify = false;
+  /** True during sendTurn so a pre-output death can be retried without a host idle reset. */
+  private holdDisconnectForRetry = false;
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   /** In-memory "Allow for session" tool names — cleared on New Chat / dispose. */
   private readonly sessionAllowedTools = new Set<string>();
@@ -323,31 +329,35 @@ export class AcpTransport {
       connection?: { closed?: Promise<unknown> };
     };
     const proc = runtime.auggieProcess;
-    proc?.stderr?.on?.('data', (chunk: unknown) => {
-      this.stderrTail = `${this.stderrTail}${String(chunk)}`.slice(-2000);
+    bindChildProcessWatch({
+      proc,
+      connectionClosed: runtime.connection?.closed,
+      isCurrent: () => generation === this.startGeneration && this.client === client && this.generationIsCurrent(),
+      onStderr: (chunk) => {
+        this.stderrTail = `${this.stderrTail}${chunk}`.slice(-2000);
+      },
+      onEnded: (info) => {
+        this.lastExitCode = info.exitCode ?? proc?.exitCode ?? null;
+        this.lastExitSignal = info.signalCode ?? proc?.signalCode ?? null;
+        this.closed = true;
+        this.turning = false;
+        if (
+          shouldNotifyChildDisconnect({
+            cancelRequested: this.cancelRequested,
+            suppressDisconnectNotify: this.suppressDisconnectNotify,
+            holdDisconnectForRetry: this.holdDisconnectForRetry,
+            sawOutput: this.turnSawOutput,
+          })
+        ) {
+          this.handlers?.onDisconnect?.({
+            message: 'ACP connection closed',
+            exitCode: this.lastExitCode,
+            signalCode: this.lastExitSignal,
+            stderrTail: this.stderrTail,
+          });
+        }
+      },
     });
-    const ended = (code?: number | null, signal?: string | null) => {
-      if (generation !== this.startGeneration) return;
-      if (this.client !== client) return;
-      if (!this.generationIsCurrent()) return;
-      this.lastExitCode = code ?? proc?.exitCode ?? null;
-      this.lastExitSignal = signal ?? proc?.signalCode ?? null;
-      this.closed = true;
-      const wasTurning = this.turning;
-      this.turning = false;
-      if (wasTurning || !this.cancelRequested) {
-        this.handlers?.onDisconnect?.({
-          message: 'ACP connection closed',
-          exitCode: this.lastExitCode,
-          signalCode: this.lastExitSignal,
-          stderrTail: this.stderrTail,
-        });
-      }
-    };
-    proc?.on?.('exit', (code: number | null, signal: string | null) => ended(code, signal));
-    proc?.on?.('close', (code: number | null, signal: string | null) => ended(code, signal));
-    proc?.on?.('error', () => ended());
-    void runtime.connection?.closed?.then(() => ended()).catch(() => ended());
   }
 
   /** Respawn `auggie --acp` and attach it to the existing session. */
@@ -366,11 +376,13 @@ export class AcpTransport {
   /** Stop without waiting for a dead process to acknowledge cancellation. */
   async stopDead(): Promise<void> {
     this.cancelRequested = true;
+    this.suppressDisconnectNotify = true;
     this.cancelAllPendingPermissions();
     this.turning = false;
     this.currentTurnId = null;
     if (!this.isAlive()) {
       this.cancelRequested = false;
+      this.suppressDisconnectNotify = false;
       return;
     }
     await this.stop();
@@ -455,7 +467,7 @@ export class AcpTransport {
   }
 
   setHandlers(handlers: AcpTransportHandlers): void {
-    this.handlers = handlers;
+    this.handlers = guardTransportHandlers(handlers);
   }
 
   setWorkspaceRoot(root: string): void {
@@ -1138,6 +1150,8 @@ export class AcpTransport {
     await this.ensureBoundForPrompt(opts?.expectedSessionId);
 
     this.cancelRequested = false;
+    this.suppressDisconnectNotify = false;
+    this.holdDisconnectForRetry = true;
     this.turning = true;
     this.currentTurnId = turnId;
     this.seenToolCalls.clear();
@@ -1193,6 +1207,7 @@ export class AcpTransport {
           ? formatDisconnectError({ message: failure, ...this.exitDetails })
           : failure;
         this.lastPromptError = message;
+        this.holdDisconnectForRetry = false;
         this.handlers?.onError(message, true);
         this.handlers?.onDisconnect?.({ message, ...this.exitDetails });
         break;
@@ -1201,6 +1216,7 @@ export class AcpTransport {
       this.turning = false;
       this.currentTurnId = null;
       this.cancelRequested = false;
+      this.holdDisconnectForRetry = false;
       this.turnUpdateKinds.clear();
       this.clearAttachedReadAllowlist();
     }
@@ -1219,6 +1235,7 @@ export class AcpTransport {
 
   async stop(): Promise<void> {
     this.cancelRequested = true;
+    this.suppressDisconnectNotify = true;
     this.cancelAllPendingPermissions();
 
     const pid = this.readChildPid();
@@ -1229,6 +1246,7 @@ export class AcpTransport {
       this.turning = false;
       this.currentTurnId = null;
       this.cancelRequested = false;
+      this.suppressDisconnectNotify = false;
       return;
     }
 
@@ -1274,6 +1292,7 @@ export class AcpTransport {
     this.turning = false;
     this.currentTurnId = null;
     this.cancelRequested = false;
+    this.suppressDisconnectNotify = false;
   }
 
   resolvePermission(callId: string, decision: ToolDecision): void {
@@ -1354,6 +1373,7 @@ export class AcpTransport {
   async forceStop(graceMs = 2000): Promise<void> {
     await this.enqueueLifecycle(async () => {
       this.cancelRequested = true;
+      this.suppressDisconnectNotify = true;
       this.cancelAllPendingPermissions();
       const pid = this.readChildPid();
       if (pid) {
@@ -1363,6 +1383,7 @@ export class AcpTransport {
       this.turning = false;
       this.currentTurnId = null;
       this.cancelRequested = false;
+      this.suppressDisconnectNotify = false;
       this.options = null;
     });
   }
