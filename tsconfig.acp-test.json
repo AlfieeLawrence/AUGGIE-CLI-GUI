@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/acpTransport.e2e.test.ts",
+    "src/acpTransport.ts",
+    "src/threadStore.ts"
+  ],
+  "exclude": [],
+  "compilerOptions": {
+    "outDir": "dist-test",
+    "rootDir": "src",
+    "module": "commonjs",
+    "noEmit": false,
+    "declaration": false,
+    "sourceMap": false,
+    "types": ["node", "vscode"]
+  }
+}

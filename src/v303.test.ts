@@ -122,7 +122,7 @@ describe('v3.0.3 footer usage readout', () => {
     const start = webview.indexOf("costReadout.addEventListener('click'");
     const handler = webview.slice(start, webview.indexOf('const ctxBtn', start));
     assert.doesNotMatch(handler, /session:stats/);
-    assert.match(handler, /renderCtxPopover\(\)/);
+    assert.match(handler, /onCtxReadoutClick/);
     assert.doesNotMatch(webview, /post\(\{ type: 'session:stats' \}\)/);
   });
 });
@@ -282,15 +282,16 @@ describe('v3.0.3 ACP connection recovery', () => {
     const manager = read('src/tabSessionManager.ts');
     assert.match(manager, /state\.transportGeneration \+= 1;/);
     const transport = read('src/acpTransport.ts');
-    assert.match(transport, /if \(generation !== this\.startGeneration\) return;/);
-    assert.match(transport, /if \(!this\.generationIsCurrent\(\)\) return;/);
+    assert.match(transport, /generation === this\.startGeneration/);
+    assert.match(transport, /this\.generationIsCurrent\(\)/);
     onClose(first);
     assert.equal(cleared, false);
     onClose(second);
     assert.equal(cleared, true);
     assert.equal(createTabSessionState({ tabId: 'x', workspaceRoot: root }).transportGeneration, 0);
     const host = read('src/chatViewProvider.ts');
-    assert.match(host, /if \(current\(\)\) handlers\.onDisconnect\?\.\(info\);/);
+    assert.match(host, /guardTransportHandlers\(\{/);
+    assert.match(host, /transportGeneration: generation/);
   });
 
   it('Stop on a tab with a dead transport returns immediately and clears streaming', () => {
