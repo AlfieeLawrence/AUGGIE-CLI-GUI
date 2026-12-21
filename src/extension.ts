@@ -3,6 +3,11 @@ import { acpLog } from './acpLog';
 import { ChatViewProvider } from './chatViewProvider';
 import { ReviewHunkCodeLensProvider, relFromUri } from './reviewCodeLens';
 import { BeforeBaselineContentProvider, ReviewContentProvider } from './workspaceReview';
+import {
+  AUGGIE_VIEW_SCHEME,
+  AuggieViewDocumentProvider,
+  setAuggieViewDocumentProvider,
+} from './auggieViewDocuments';
 
 let provider: ChatViewProvider | undefined;
 let reviewCodeLens: ReviewHunkCodeLensProvider | undefined;
@@ -23,6 +28,17 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.registerTextDocumentContentProvider('auggie-review', new ReviewContentProvider()),
     vscode.workspace.registerTextDocumentContentProvider('auggie-before', beforeProvider),
     beforeProvider,
+  );
+
+  const viewDocuments = new AuggieViewDocumentProvider<vscode.Uri>(
+    new vscode.EventEmitter<vscode.Uri>(),
+    (parts) => vscode.Uri.from(parts),
+  );
+  setAuggieViewDocumentProvider(viewDocuments);
+  context.subscriptions.push(
+    vscode.workspace.registerTextDocumentContentProvider(AUGGIE_VIEW_SCHEME, viewDocuments),
+    viewDocuments,
+    { dispose: () => setAuggieViewDocumentProvider(undefined) },
   );
 
   reviewCodeLens = new ReviewHunkCodeLensProvider(provider);

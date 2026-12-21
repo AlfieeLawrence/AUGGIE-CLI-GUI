@@ -119,9 +119,70 @@ export function tierForProfile(
   if (nudge === 'deep') return 'T2';
   if (nudge === 'max') return 'T3';
   const heavy = complexity === 'complex' || complexity === 'heavy';
-  if (profile === 'auto:efficient') return heavy ? 'T1' : 'T0';
+  if (complexity === 'simple') return 'T0';
+  if (profile === 'auto:efficient') {
+    if (complexity === 'heavy') return 'T2';
+    return complexity === 'complex' ? 'T1' : 'T0';
+  }
   if (profile === 'auto:max') return heavy ? 'T3' : 'T2';
   return heavy ? 'T2' : 'T1';
+}
+
+const TRIVIAL_PROMPT =
+  /^(hi|hello|hey|yo|hiya|howdy|thanks|thank you|thx|ok|okay|cool|great|nice|yes|no|sure|good morning|good afternoon|good evening|bye|goodbye)[\s!.,?]*$/i;
+
+const CODE_OR_TOOL_INTENT =
+  /```|`[^`]+`|\b(fix|edit|change|update|implement|write|create|add|remove|delete|refactor|run|execute|test|tests|debug|install|build|commit|search|find|read|open|review|deploy|migrate|optimi[sz]e|benchmark)\b|\.(ts|tsx|js|jsx|py|go|rs|java|json|css|html|md|sql)\b|@[\w./\\-]+/i;
+
+const ERROR_CONTEXT =
+  /traceback|stack trace|exception|\berror\b|\bfailed\b|\bfailure\b|\bcrash(ed)?\b|SQLSTATE|^\s*at\s+\S+\s*\(/im;
+
+const HEAVY_TASK =
+  /\b(multi[- ]file|multiple files|across (the )?(files|codebase|project)|architecture|architect|benchmark(ing)?|database|test suites?|large test|entire codebase|whole (project|codebase)|redesign|migrat(e|ion)|root cause)\b/i;
+
+export type PromptComplexity = 'simple' | 'standard' | 'complex' | 'heavy';
+
+/** Classify a prompt for adaptive Auto tiers from its own text and attachments. */
+export function classifyPromptComplexity(input: {
+  promptText: string;
+  attachedFileCount?: number;
+  hasImages?: boolean;
+}): PromptComplexity {
+  const text = stripRoutingNudge(input.promptText || '').text.trim();
+  const files = Math.max(0, input.attachedFileCount ?? 0);
+  const mentions = (text.match(/(?:^|\s)@[\w./\\-]+\.\w+/g) || []).length;
+  const fileNames = new Set(
+    (text.match(/\b[\w./\\-]+\.(?:ts|tsx|js|jsx|py|go|rs|java|json|css|html|sql)\b/g) || []).map((name) =>
+      name.toLowerCase(),
+    ),
+  );
+  if (
+    text.length > 1200 ||
+    files >= 3 ||
+    mentions >= 3 ||
+    fileNames.size >= 3 ||
+    HEAVY_TASK.test(text) ||
+    ERROR_CONTEXT.test(text) ||
+    /\b(multi[- ]file|refactor)\b/i.test(text)
+  ) {
+    return text.length > 3000 ? 'heavy' : 'complex';
+  }
+  if (
+    text.length <= 160 &&
+    !text.includes('\n') &&
+    files === 0 &&
+    !input.hasImages &&
+    !CODE_OR_TOOL_INTENT.test(text) &&
+    (TRIVIAL_PROMPT.test(text) || text.split(/\s+/).length <= 12)
+  ) {
+    return 'simple';
+  }
+  return 'standard';
+}
+
+/** Display form of a model id without the provider prefix. Wire values keep the prefix. */
+export function displayModelName(id: string | undefined): string {
+  return String(id || '').replace(/^augment\//i, '');
 }
 
 export function oneTierHigher(tier: RegistryTier): RegistryTier {

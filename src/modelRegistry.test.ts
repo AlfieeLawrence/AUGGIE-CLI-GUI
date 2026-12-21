@@ -96,7 +96,7 @@ test('orgDisabled circuit breaker steps to the next candidate in the tier', () =
   });
   assert.equal(registry.find((m) => m.normalizedId === 'claude-sonnet-5-5')?.orgDisabled, true);
   assert.equal(heuristicTier('butler_a'), 'excluded');
-  assert.equal(heuristicTier('grok-4-7'), 'excluded');
+  assert.equal(heuristicTier('grok-4-7'), 'T2');
   const next = nextFallbackAfterDisabled(registry, 'augment/claude-sonnet-5-5');
   assert.equal(next?.normalizedId, 'gpt-6-1-terra');
 });

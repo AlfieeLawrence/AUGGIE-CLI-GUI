@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { runAuggie } from './cli';
+import { parseCliJson, runAuggie } from './cli';
 import { parseAcpUsageFields, type ParsedUsage } from './usageParse';
 
 export type ContextBreakdown = {
@@ -221,7 +221,9 @@ export async function refreshModelContextWindows(options?: {
     if (result.code !== 0) {
       return new Map(modelWindows);
     }
-    const parsed = JSON.parse(stripBom(result.stdout).trim()) as {
+    const parsedList = parseCliJson(stripBom(result.stdout));
+    if (!parsedList.ok) throw new Error(parsedList.error);
+    const parsed = parsedList.value as {
       models?: Array<Record<string, unknown>>;
     };
     const next = new Map<string, number>();
@@ -717,7 +719,9 @@ export async function fetchSessionStatsCost(options: {
       timeoutMs: 5_000,
     });
     if (json.code === 0 && json.stdout.trim()) {
-      const raw = JSON.parse(stripBom(json.stdout).trim()) as Record<string, unknown>;
+      const parsedStats = parseCliJson(stripBom(json.stdout));
+      if (!parsedStats.ok) throw new Error(parsedStats.error);
+      const raw = parsedStats.value as Record<string, unknown>;
       cost = formatSessionStatsCost(raw);
     }
   } catch {
