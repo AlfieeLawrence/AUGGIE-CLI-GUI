@@ -145,10 +145,18 @@ import {
   type PopoverPlacement,
 } from '../src/popoverPosition';
 import {
-  collectDropUris,
+  collectClipboardFiles,
+  dragTypesIncludeFiles,
+  encodeBase64Chunked,
+  harvestDropItems,
+  inferDroppedMime,
   maxDropFileBytes,
-  urisToDropItems,
 } from '../src/dropTransfer';
+import {
+  appendPendingAttachment,
+  visibleAttachmentChips,
+  type PendingAttachment,
+} from '../src/pendingAttachments';
 import {
   detectComposerTrigger,
   resetTriggerDismissal,
@@ -376,14 +384,8 @@ const state = {
   slashQuery: '',
   slashIndex: 0,
   attachedPills: [] as string[],
-  /** Rich composer attachments (paths only — never base64). */
-  attachments: [] as Array<{
-    id: string;
-    name: string;
-    filePath: string;
-    kind: 'image' | 'file';
-    ephemeral: boolean;
-  }>,
+  /** Composer chips. Always append; identical workspace paths are the only duplicates. */
+  pendingAttachments: [] as PendingAttachment[],
   /** Per-tab FIFO follow-ups while a turn is streaming. */
   pendingQueue: [] as Array<{
     id: string;
@@ -432,13 +434,7 @@ let agentsRailItems: import('../src/types').AgentRailItem[] = [];
 /** Sticky-bottom transcript scroll pin (global transcript). */
 let scrollPin: ScrollPinState = createScrollPinState(true);
 
-type AttachmentChip = {
-  id: string;
-  name: string;
-  filePath: string;
-  kind: 'image' | 'file';
-  ephemeral: boolean;
-};
+type AttachmentChip = PendingAttachment;
 
 type OpenPopoverKind = 'ctx' | 'suggest' | 'slash' | 'attach' | null;
 let openPopoverKind: OpenPopoverKind = null;
@@ -678,7 +674,7 @@ const dropOverlay = el('div', 'drop-overlay') as HTMLDivElement;
 dropOverlay.id = 'dropOverlay';
 dropOverlay.hidden = true;
 dropOverlay.innerHTML =
-  `<div class="drop-overlay-box">${ICONS.upload}<span>Drop files or images to attach</span></div>`;
+  `<div class="drop-overlay-box">${ICONS.upload}<span class="drop-overlay-text">Drop files or images to attach</span></div>`;
 
 const queueTray = el('div', 'queue-tray') as HTMLDivElement;
 queueTray.id = 'queueTray';
@@ -837,29 +833,41 @@ textarea.addEventListener('keydown', (event) => {
 });
 
 textarea.addEventListener('paste', (event) => {
-  const items = event.clipboardData?.items;
-  if (!items?.length) return;
-  const imageItems = [...items].filter((item) => item.type.startsWith('image/'));
-  if (!imageItems.length) return;
+  const data = event.clipboardData;
+  if (!data) return;
+  const items = data.items
+    ? Array.from(data.items).map((item) => ({
+        kind: item.kind,
+        type: item.type,
+        file: item.kind === 'file' ? item.getAsFile() : null,
+      }))
+    : [];
+  const files = collectClipboardFiles({
+    items,
+    files: data.files ? Array.from(data.files) : [],
+  });
+  if (!files.length) return;
   event.preventDefault();
-  // APPEND every pasted image — never replace existing attachments.
-  for (const item of imageItems) {
-    const file = item.getAsFile();
-    if (!file) continue;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result || '');
-      const base64 = result.includes(',') ? result.slice(result.indexOf(',') + 1) : result;
-      if (!base64) return;
+  // Every clipboard file is staged. Distinct image.png pastes append; nothing stops after the first.
+  for (const file of files) {
+    void readBrowserFile(file).then((payload) => {
+      if (!payload) return;
+      if (payload.mimeType.startsWith('image/')) {
+        post({
+          type: 'stagePastedImage',
+          mimeType: payload.mimeType,
+          base64: payload.base64,
+          filename: payload.name,
+          tabId: state.activeThreadId,
+        });
+        return;
+      }
       post({
-        type: 'stagePastedImage',
-        mimeType: item.type || file.type || 'image/png',
-        base64,
-        filename: file.name || `paste-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`,
+        type: 'stageDroppedFiles',
+        files: [{ name: payload.name, mimeType: payload.mimeType, base64: payload.base64 }],
         tabId: state.activeThreadId,
       });
-    };
-    reader.readAsDataURL(file);
+    });
   }
 });
 
@@ -910,8 +918,8 @@ function closeAttachMenu(): void {
   if (openPopoverKind === 'attach') openPopoverKind = null;
 }
 function toggleAttachMenu(): void {
-  const next = plusClickOpensAttachMenu(state.attachments);
-  state.attachments = next.pendingAttachments;
+  const next = plusClickOpensAttachMenu(state.pendingAttachments);
+  state.pendingAttachments = next.pendingAttachments;
   if (attachMenu.classList.contains('open')) {
     closeAttachMenu();
     return;
@@ -1398,14 +1406,14 @@ function collectAttachedPaths(text: string): string[] {
     ...new Set([
       ...extractAtFiles(text),
       ...state.attachedPills,
-      ...state.attachments.map((a) => a.filePath),
+      ...state.pendingAttachments.map((a) => a.filePath),
     ]),
   ];
 }
 
 function clearComposerAttachments(): void {
   state.attachedPills = [];
-  state.attachments = [];
+  state.pendingAttachments = [];
   resetComposerTriggerDismissal();
   renderAttachStrip();
 }
@@ -1470,6 +1478,14 @@ function dispatchTurnSend(
     tabId: state.activeThreadId,
     text,
     attachedFiles,
+    attachments: (attachments || []).map((att) => ({
+      id: att.id,
+      name: att.name,
+      filePath: att.filePath,
+      kind: att.kind,
+      ephemeral: att.ephemeral,
+      mimeType: att.mimeType,
+    })),
     submitId,
     manualModel: selectedModel || undefined,
     ...(isAutoProfileId(selectedModel) ? {} : { thinkingEffort: state.thinkingEffort }),
@@ -1481,10 +1497,10 @@ function dispatchTurnSend(
 function onSubmitPrompt(): void {
   if (isBusyElsewhere()) return;
   const text = textarea.value.trim();
-  if (!text && !state.attachments.length && !state.attachedPills.length) return;
+  if (!text && !state.pendingAttachments.length && !state.attachedPills.length) return;
 
   // Clear composer synchronously before any postMessage to avoid double-submit races.
-  const attachedSnapshot = state.attachments.map((a) => ({ ...a }));
+  const attachedSnapshot = state.pendingAttachments.map((a) => ({ ...a }));
   const attachedFiles = collectAttachedPaths(text);
   if (isDuplicateSubmit(text, attachedFiles)) return;
   textarea.value = '';
@@ -1572,7 +1588,7 @@ function renderQueueTray(): void {
       state.pendingQueue = next.items;
       state.queuePaused = next.paused;
       textarea.value = item.text;
-      state.attachments = item.attachments.map((a) => ({ ...a }));
+      state.pendingAttachments = item.attachments.map((a) => ({ ...a }));
       state.attachedPills = [];
       sendQueueAction({ op: 'editQueued', id: item.id });
       saveComposerDraft();
@@ -1871,27 +1887,40 @@ function appendUserMessage(
   });
   actionsRow.append(copy, revert, editFork);
   node.append(body, actionsRow);
-  if (attachments?.length) {
+  const visible = visibleAttachmentChips(attachments);
+  if (visible.length) {
     const chips = el('div', 'msg-attach-chips');
-    for (const raw of attachments) {
+    for (const raw of visible) {
       const filePath = raw.filePath || raw.path || '';
-      if (!filePath) continue;
       const name = raw.name || basename(filePath);
       const kind =
         raw.kind ||
         (/\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name) ? 'image' : 'file');
-      const chip = el('button', 'msg-attach-chip') as HTMLButtonElement;
-      chip.type = 'button';
+      const chip = el('div', 'msg-attach-chip') as HTMLDivElement;
       chip.title = filePath;
+      const open = el('button', 'msg-attach-open') as HTMLButtonElement;
+      open.type = 'button';
+      open.title = `Open ${filePath}`;
       const attachIcon = el('span', 'msg-attach-icon');
       attachIcon.innerHTML = fileKindIcon(kind === 'image' ? 'image' : 'file');
-      chip.appendChild(attachIcon);
-      chip.appendChild(el('span', 'msg-attach-name', name));
-      chip.addEventListener('click', (e) => {
+      open.appendChild(attachIcon);
+      open.appendChild(el('span', 'msg-attach-name', name));
+      open.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
         post({ type: 'openAttachment', filePath });
       });
+      const remove = el('button', 'msg-attach-remove', '×') as HTMLButtonElement;
+      remove.type = 'button';
+      remove.title = 'Remove attachment';
+      remove.setAttribute('aria-label', 'Remove attachment');
+      remove.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        chip.remove();
+        if (!chips.childElementCount) chips.remove();
+      });
+      chip.append(open, remove);
       chips.appendChild(chip);
     }
     if (chips.childElementCount) node.appendChild(chips);
@@ -5437,9 +5466,9 @@ function renderAttachStrip(): void {
     kind: 'file' as const,
     ephemeral: false,
   }));
-  const seen = new Set(state.attachments.map((a) => a.filePath));
+  const seen = new Set(state.pendingAttachments.map((a) => a.filePath));
   const all = [
-    ...state.attachments,
+    ...state.pendingAttachments,
     ...legacy.filter((l) => !seen.has(l.filePath)),
   ];
   const has = all.length > 0;
@@ -5469,7 +5498,7 @@ function renderAttachStrip(): void {
     remove.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      state.attachments = state.attachments.filter((a) => a.id !== att.id);
+      state.pendingAttachments = state.pendingAttachments.filter((a) => a.id !== att.id);
       state.attachedPills = state.attachedPills.filter((f) => f !== att.filePath);
       if (att.ephemeral) {
         post({
@@ -5492,11 +5521,10 @@ function pushStagedAttachment(att: {
   filePath: string;
   kind: 'image' | 'file';
   ephemeral: boolean;
+  mimeType?: string;
 }): void {
-  state.attachments = [
-    ...state.attachments.filter((a) => a.filePath !== att.filePath && a.id !== att.id),
-    att,
-  ];
+  const next = appendPendingAttachment(state.pendingAttachments, att);
+  state.pendingAttachments = next.pending;
   renderAttachStrip();
 }
 
@@ -6425,128 +6453,156 @@ renderQueueTray();
 renderTerminalBanner();
 
 let dragDepth = 0;
-function showDropOverlay(show: boolean): void {
-  dropOverlay.hidden = !show;
+const dropOverlayText = dropOverlay.querySelector('.drop-overlay-text');
+
+function defaultDroppedName(mimeType: string): string {
+  if (mimeType === 'image/jpeg') return 'image.jpg';
+  if (mimeType === 'image/webp') return 'image.webp';
+  if (mimeType === 'image/gif') return 'image.gif';
+  if (mimeType === 'image/bmp') return 'image.bmp';
+  if (mimeType.startsWith('image/')) return 'image.png';
+  return 'file.bin';
 }
 
-app.addEventListener('dragenter', (e) => {
-  e.preventDefault();
-  dragDepth += 1;
-  showDropOverlay(true);
-});
-app.addEventListener('dragleave', (e) => {
-  e.preventDefault();
-  dragDepth = Math.max(0, dragDepth - 1);
-  if (dragDepth === 0) showDropOverlay(false);
-});
-app.addEventListener('dragover', (e) => {
-  e.preventDefault();
-  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
-});
-app.addEventListener('drop', (e) => {
-  e.preventDefault();
-  dragDepth = 0;
-  showDropOverlay(false);
-  const dt = e.dataTransfer;
-  if (!dt) return;
+function warnOversizeFile(name: string): void {
+  const span = composerHint.querySelector('span');
+  if (span) span.textContent = `"${name}" exceeds 20 MB and was skipped.`;
+  composerHint.classList.remove('hidden');
+}
 
-  const uris = collectDropUris({
+/** Read a pasted or dropped File immediately. Never trust file.path (NSIRD temps vanish). */
+async function readBrowserFile(
+  file: File,
+): Promise<{ name: string; mimeType: string; base64: string } | undefined> {
+  if (file.size > maxDropFileBytes()) {
+    warnOversizeFile(file.name || 'file');
+    return undefined;
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const mimeType = inferDroppedMime(file.type, file.name);
+  const base64 = encodeBase64Chunked(bytes);
+  const name = file.name?.trim() || defaultDroppedName(mimeType);
+  return { name, mimeType, base64 };
+}
+
+function snapshotDropFiles(dt: DataTransfer): File[] {
+  const out: File[] = [];
+  const seen = new Set<File>();
+  const push = (file: File | null) => {
+    if (!file || seen.has(file)) return;
+    seen.add(file);
+    out.push(file);
+  };
+  if (dt.items) {
+    for (const item of Array.from(dt.items)) {
+      if (item.kind === 'file') push(item.getAsFile());
+    }
+  }
+  if (dt.files) {
+    for (const file of Array.from(dt.files)) push(file);
+  }
+  return out;
+}
+
+function syncDropOverlay(event: DragEvent): void {
+  const hint = dragTypesIncludeFiles(event.dataTransfer?.types) && !event.shiftKey;
+  dropOverlay.hidden = false;
+  dropOverlay.classList.toggle('drop-overlay-shift', hint);
+  if (dropOverlayText) {
+    dropOverlayText.textContent = hint
+      ? 'Hold Shift to drop into Auggie'
+      : 'Drop files or images to attach';
+  }
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+}
+
+function hideDropOverlay(): void {
+  dropOverlay.hidden = true;
+  dropOverlay.classList.remove('drop-overlay-shift');
+}
+
+async function ingestDrop(event: DragEvent): Promise<void> {
+  const dt = event.dataTransfer;
+  if (!dt) return;
+  const files = snapshotDropFiles(dt);
+  const harvested = harvestDropItems({
     resourceUrlsJson: dt.getData('ResourceURLs') || '',
     codeUriList: dt.getData('application/vnd.code.uri-list') || '',
     uriList: dt.getData('text/uri-list') || '',
+    files: files.map((file) => {
+      const withPath = file as File & { path?: string };
+      return {
+        name: file.name,
+        type: file.type,
+        size: file.size,
+        path: typeof withPath.path === 'string' ? withPath.path : undefined,
+      };
+    }),
   });
-  const fromUris = urisToDropItems(uris);
-
-  const staged: Array<{
-    filePath?: string;
-    name?: string;
-    mimeType?: string;
-    base64?: string;
-  }> = fromUris.map((item) => ({
-    filePath: item.filePath,
-    name: item.name,
-    mimeType: item.mimeType,
-  }));
-
-  const files = [...(dt.files || [])];
-  if (!files.length && !staged.length) return;
-
-  if (!files.length) {
-    post({
-      type: 'stageDroppedFiles',
-      files: staged,
-      tabId: state.activeThreadId,
-    });
-    return;
-  }
-
-  let pending = files.length;
   const payloads: Array<{
     filePath?: string;
     name?: string;
     mimeType?: string;
     base64?: string;
-  }> = [...staged];
-  const maxBytes = maxDropFileBytes();
-  let warnedOversize = false;
-
-  const flush = () => {
-    if (pending > 0) return;
-    if (!payloads.length) return;
-    post({
-      type: 'stageDroppedFiles',
-      files: payloads,
-      tabId: state.activeThreadId,
-    });
-  };
-
-  const warnOversize = (name: string) => {
-    if (warnedOversize) return;
-    warnedOversize = true;
-    const span = composerHint.querySelector('span');
-    if (span) {
-      span.textContent = `"${name}" exceeds 20 MB and was skipped.`;
-    }
-    composerHint.classList.remove('hidden');
-  };
-
-  for (const file of files) {
-    const anyFile = file as File & { path?: string };
-    const diskPath = typeof anyFile.path === 'string' ? anyFile.path : undefined;
-    if (diskPath) {
-      payloads.push({ filePath: diskPath, name: file.name, mimeType: file.type });
-      pending -= 1;
-      flush();
-      continue;
-    }
-    // Pathless Finder/OS files — read ALL types (not just images) with size guard.
-    if (file.size > maxBytes) {
-      warnOversize(file.name || 'file');
-      pending -= 1;
-      flush();
-      continue;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result || '');
-      const base64 = result.includes(',') ? result.slice(result.indexOf(',') + 1) : result;
-      if (base64) {
-        payloads.push({
-          name: file.name,
-          mimeType: file.type || 'application/octet-stream',
-          base64,
-        });
+  }> = [];
+  for (const item of harvested) {
+    if (item.byteIndex == null) {
+      if (item.filePath) {
+        payloads.push({ filePath: item.filePath, name: item.name, mimeType: item.mimeType });
       }
-      pending -= 1;
-      flush();
-    };
-    reader.onerror = () => {
-      pending -= 1;
-      flush();
-    };
-    reader.readAsDataURL(file);
+      continue;
+    }
+    const file = files[item.byteIndex];
+    if (!file) continue;
+    const payload = await readBrowserFile(file);
+    if (!payload) continue;
+    // Byte-stage only. Do not forward file.path or NSIRD screenshot temps.
+    payloads.push({ name: payload.name, mimeType: payload.mimeType, base64: payload.base64 });
   }
-});
+  if (!payloads.length) return;
+  post({
+    type: 'stageDroppedFiles',
+    files: payloads,
+    tabId: state.activeThreadId,
+  });
+}
+
+window.addEventListener(
+  'dragenter',
+  (event) => {
+    event.preventDefault();
+    dragDepth += 1;
+    syncDropOverlay(event);
+  },
+  { capture: true },
+);
+window.addEventListener(
+  'dragover',
+  (event) => {
+    event.preventDefault();
+    syncDropOverlay(event);
+  },
+  { capture: true },
+);
+window.addEventListener(
+  'dragleave',
+  (event) => {
+    event.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) hideDropOverlay();
+  },
+  { capture: true },
+);
+window.addEventListener(
+  'drop',
+  (event) => {
+    event.preventDefault();
+    dragDepth = 0;
+    hideDropOverlay();
+    void ingestDrop(event);
+  },
+  { capture: true },
+);
 
 post({ type: 'session:action', op: 'list' });
 post({ type: 'slash:list' });

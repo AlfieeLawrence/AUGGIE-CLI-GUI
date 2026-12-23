@@ -101,7 +101,6 @@ import {
   selectLiveTask,
   LiveOutputGate,
 } from './activeTasks';
-import { clearTabSessionScopedAllows } from './tabSession';
 import { isAllowedOutputPath, startSubagentOutputTail } from './subagentOutputTail';
 import { ThreadApprovalsRegistry } from './pendingApprovals';
 import {
@@ -177,7 +176,7 @@ import {
   noteManualUserPrompt,
   validateJsonConfig,
 } from './mcpRestart';
-import { ensureTabLogDir, tabScopedLogPaths } from './tabSession';
+import { clearTabSessionScopedAllows, ensureTabLogDir, tabScopedLogPaths } from './tabSession';
 import { flattenSelectValues, resolveConfigTargets } from './configOptions';
 import { getLastSessionConfigOptions, setElicitationHandler } from './sdkPermissionBridge';
 import {
@@ -285,6 +284,7 @@ import {
 } from './mcpInventory';
 import { extractActiveTomlSourceIds, formatMcpStatusLabel } from './tomlSources';
 import {
+  appendAttachmentEvents,
   cleanupAllAttachmentTemp,
   cleanupTabAttachments,
   stageDroppedPath,
@@ -292,6 +292,15 @@ import {
   unlinkEphemeralAttachment,
   type StagedAttachment,
 } from './attachmentStaging';
+import { attachFilesDialogOptions } from './dropTransfer';
+import {
+  attachmentPathKey,
+  mergeRouterAttachedFiles,
+  recordStagedAttachment,
+  removePendingAttachment,
+  resolveSentAttachments,
+  type PendingAttachment,
+} from './pendingAttachments';
 import { sanitizeStepSummary, upsertStep, type StepSummary } from './stepSummary';
 import { TaskTerminalService } from './taskTerminal';
 import {
@@ -2820,8 +2829,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const selectionAtts =
       threadId === this.activeThreadId ? this.pendingSelectionAttachments.slice() : [];
     const selectionTokens = selectionAtts.reduce((sum, a) => sum + a.estimatedTokens, 0);
+    const selectionChips = new Set(selectionAtts.map((a) => a.chip));
+    const routerAttached = mergeRouterAttachedFiles(msg.attachedFiles, msg.attachments);
     const routerTelemetry = this.buildRouterTelemetry({
-      attachedFiles: msg.attachedFiles,
+      attachedFiles: routerAttached,
       previousTier: autoProfile ? tabPrefs?.lastRoutedTier : undefined,
       estimatedAttachmentTokens: selectionTokens,
     });
@@ -2840,7 +2851,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       : undefined;
     let decision = this.router.resolveBeforeTurn({
       prompt: routePrompt,
-      attachedFiles: msg.attachedFiles,
+      attachedFiles: routerAttached,
       currentModel: overrideModel || this.activeModel,
       manualModel: overrideModel || selection,
       // Router may advise effort; composer stored effort stays untouched on Auto tabs.
@@ -2849,7 +2860,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       turnIndex: autoProfile ? tabPrefs?.autoTurnIndex ?? 0 : 0,
       previousRoutedModelId: autoProfile ? tabPrefs?.lastRoutedModelId : undefined,
       previousRoutedProfile: autoProfile ? tabPrefs?.lastRoutedProfile : undefined,
-      hasImages: detectHasImages(msg.attachedFiles, msg.text),
+      hasImages: detectHasImages(routerAttached, msg.text),
       stickinessEnabled: runtimeCfg.stickinessEnabled,
       exclusions: runtimeCfg.exclusions,
       fallbackModelId: this.catalog.defaultModelId,
@@ -3032,25 +3043,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     // Snapshot on-disk baselines before Auggie runs (never dirty TextDocument buffers).
     const root = this.workspaceRoot();
-    const selectionChips = new Set(selectionAtts.map((a) => a.chip));
-    const attachedAbs = msg.attachedFiles
-      .map((f) => f.trim().replace(/^@/, ''))
-      .filter(Boolean)
-      .filter((f) => !selectionChips.has(f))
-      .map((f) => resolveAttachmentPath(f, root));
-    const messageAttachments = attachedAbs.map((filePath, i) => {
-      const name = path.basename(filePath);
-      const kind: 'image' | 'file' = /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name)
-        ? 'image'
-        : 'file';
-      return {
-        id: `att-${turnId}-${i}`,
-        path: filePath,
-        name,
-        kind,
-      };
+    const messageAttachments = resolveSentAttachments({
+      attachments: (msg.attachments || []).filter((att) => !selectionChips.has(att.filePath)),
+      attachedPaths: msg.attachedFiles
+        .map((f) => f.trim().replace(/^@/, ''))
+        .filter((f) => Boolean(f) && !selectionChips.has(f)),
+      resolvePath: (filePath) => resolveAttachmentPath(filePath, root),
     });
+    const attachedAbs = messageAttachments.map((att) => att.path);
     this.recordOutgoingUserMessage(threadId, msg, { turnId, attachments: messageAttachments });
+    this.recordAttachmentEvents(threadId, messageAttachments);
+    this.consumeSentAttachments(threadId, msg.attachments);
     this.pushThreads();
     await this.attributeReview(threadId, async () => {
       await this.review?.startTurn({ attachedPaths: attachedAbs });
@@ -3063,12 +3066,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     for (const p of attachedAbs) this.rememberExplicitPath(threadId, p);
     this.syncExplicitPathsToTransport(threadId);
 
-    const attachments = msg.attachedFiles
-      .map((f) => f.trim())
-      .filter(Boolean)
-      .filter((f) => !selectionChips.has(f.replace(/^@/, '')))
-      .map((f) => (f.startsWith('@') ? f : `@${f}`));
-    const prompt = [msg.text.trim(), ...selectionBlocks, ...attachments]
+    const promptRefs: string[] = [];
+    const seenPrompt = new Set<string>();
+    const pushPrompt = (raw: string | undefined) => {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed) return;
+      const bare = trimmed.replace(/^@/, '');
+      if (!bare || selectionChips.has(bare)) return;
+      const key = attachmentPathKey(bare);
+      if (seenPrompt.has(key)) return;
+      seenPrompt.add(key);
+      promptRefs.push(trimmed.startsWith('@') ? trimmed : `@${bare}`);
+    };
+    for (const file of msg.attachedFiles) pushPrompt(file);
+    for (const att of msg.attachments || []) pushPrompt(att.filePath);
+    const prompt = [msg.text.trim(), ...selectionBlocks, ...promptRefs]
       .filter(Boolean)
       .join('\n');
     this.pendingSelectionAttachments = this.pendingSelectionAttachments.filter(
@@ -3113,7 +3125,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         prompt,
         routePrompt,
         msgText: msg.text,
-        attachedFiles: msg.attachedFiles,
+        attachedFiles: routerAttached,
         effort,
         expectedSessionId,
         failedModelId: decision.model,
@@ -7640,23 +7652,104 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const ownerTabId = String(tabId || this.activeThreadId || '').trim();
     const root = this.workspaceRoot();
     const picked = await vscode.window.showOpenDialog({
-      canSelectMany: true,
-      canSelectFiles: true,
-      canSelectFolders: false,
+      ...attachFilesDialogOptions(),
       openLabel: 'Attach',
       defaultUri: root ? vscode.Uri.file(root) : undefined,
     });
     if (!picked?.length) {
       return;
     }
-    const rels = picked.map((uri) => {
-      if (!root) {
-        return uri.fsPath;
-      }
-      const rel = path.relative(root, uri.fsPath).replace(/\\/g, '/');
-      return rel && !rel.startsWith('..') ? rel : uri.fsPath;
+    const accepted: PendingAttachment[] = [];
+    picked.forEach((uri, index) => {
+      const display = (() => {
+        if (!root) return uri.fsPath;
+        const rel = path.relative(root, uri.fsPath).replace(/\\/g, '/');
+        return rel && !rel.startsWith('..') ? rel : uri.fsPath;
+      })();
+      const name = path.basename(uri.fsPath);
+      const att: PendingAttachment = {
+        id: `pick-${Date.now().toString(36)}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        filePath: display,
+        kind: /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name) ? 'image' : 'file',
+        ephemeral: false,
+      };
+      if (!this.acceptPending(ownerTabId || 'tab', att)) return;
+      if (uri.fsPath !== display) this.rememberExplicitPath(ownerTabId || 'tab', uri.fsPath);
+      accepted.push(att);
     });
-    this.post({ type: 'files:picked', files: rels, tabId: ownerTabId });
+    if (!accepted.length) return;
+    this.post({
+      type: 'attachments:staged',
+      tabId: ownerTabId,
+      attachments: accepted.map((att) => ({
+        id: att.id,
+        name: att.name,
+        filePath: att.filePath,
+        kind: att.kind,
+        ephemeral: att.ephemeral,
+        mimeType: att.mimeType,
+      })),
+    });
+  }
+
+  /** Append a chip on this tab and allowlist its path. Identical workspace paths are skipped. */
+  private acceptPending(tabId: string | undefined, att: PendingAttachment): boolean {
+    const id = tabId || this.activeThreadId || 'tab';
+    const tab = this.tabSessions.ensureState({
+      tabId: id,
+      workspaceRoot: this.workspaceRoot() || '',
+    });
+    const added = recordStagedAttachment(tab, att);
+    if (!added) return false;
+    this.rememberExplicitPath(id, att.filePath);
+    if (att.ephemeral) {
+      this.stagedAttachments.set(att.id, {
+        id: att.id,
+        name: att.name,
+        filePath: att.filePath,
+        kind: att.kind,
+        ephemeral: true,
+      });
+    }
+    return true;
+  }
+
+  private consumeSentAttachments(
+    threadId: string,
+    attachments: ReadonlyArray<{ id: string }> | undefined,
+  ): void {
+    const tab = this.tabSessions.getState(threadId);
+    if (!tab || !attachments?.length) return;
+    const sentIds = new Set(attachments.map((att) => att.id));
+    tab.pendingAttachments = tab.pendingAttachments.filter((att) => !sentIds.has(att.id));
+  }
+
+  /** Path + metadata only. Base64 never reaches events.csv. */
+  private recordAttachmentEvents(
+    threadId: string,
+    rows: ReadonlyArray<{ id: string; name: string; path: string; kind: string; mimeType?: string }>,
+  ): void {
+    if (!rows.length) return;
+    try {
+      const storage = this.context.globalStorageUri?.fsPath;
+      if (!storage) return;
+      const sessionId = this.resolveThread(threadId)?.nativeSessionId;
+      const { eventsCsv } = tabScopedLogPaths(storage, threadId, sessionId);
+      appendAttachmentEvents(
+        eventsCsv,
+        rows.map((row) => ({
+          id: row.id,
+          name: row.name,
+          path: row.path,
+          kind: row.kind,
+          mimeType: row.mimeType,
+        })),
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      acpLog.warn('attachment event log failed', { threadId, message });
+    }
   }
 
   private rememberExplicitPath(tabId: string | undefined, filePath: string): void {
@@ -7689,12 +7782,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async handleOpenAttachment(filePath: string): Promise<void> {
-    const p = String(filePath || '').trim();
-    if (!p || !fs.existsSync(p)) {
+    const raw = String(filePath || '').trim();
+    if (!raw) return;
+    const root = this.workspaceRoot();
+    const resolved = resolveAttachmentPath(raw, root);
+    const target = fs.existsSync(resolved) ? resolved : fs.existsSync(raw) ? raw : '';
+    if (!target) {
       void vscode.window.showWarningMessage('Attachment file is no longer available on disk.');
       return;
     }
-    await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(p), {
+    await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(target), {
       preview: true,
     });
   }
@@ -7770,17 +7867,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return;
       }
       const fsPath = editor.document.uri.fsPath;
-      this.rememberExplicitPath(tabId || this.activeThreadId, fsPath);
+      const current: PendingAttachment = {
+        id: `cur-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        name: path.basename(fsPath),
+        filePath: fsPath,
+        kind: /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(fsPath) ? 'image' : 'file',
+        ephemeral: false,
+      };
+      if (!this.acceptPending(tabId || this.activeThreadId, current)) return;
       this.post({
         type: 'attachments:staged',
         tabId,
         attachments: [
           {
-            id: `cur-${Date.now().toString(36)}`,
-            name: path.basename(fsPath),
-            filePath: fsPath,
-            kind: /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(fsPath) ? 'image' : 'file',
-            ephemeral: false,
+            id: current.id,
+            name: current.name,
+            filePath: current.filePath,
+            kind: current.kind,
+            ephemeral: current.ephemeral,
           },
         ],
       });
@@ -7837,9 +7941,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         base64: msg.base64,
         filename: msg.filename,
       });
-      this.stagedAttachments.set(staged.id, staged);
-      this.rememberExplicitPath(tabId, staged.filePath);
-      this.post({ type: 'attachment:staged', tabId, attachment: staged });
+      const pending: PendingAttachment = { ...staged, mimeType: msg.mimeType };
+      if (!this.acceptPending(tabId, pending)) return;
+      this.post({
+        type: 'attachment:staged',
+        tabId,
+        attachment: { ...staged, mimeType: msg.mimeType },
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.post({
@@ -7854,7 +7962,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     msg: Extract<WebviewToHostMessage, { type: 'stageDroppedFiles' }>,
   ): void {
     const tabId = msg.tabId || this.activeThreadId || 'tab';
-    const stagedList: StagedAttachment[] = [];
+    const stagedList: Array<StagedAttachment & { mimeType?: string }> = [];
     for (const file of msg.files || []) {
       try {
         let filePath = file.filePath?.trim();
@@ -7872,9 +7980,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           mimeType: file.mimeType,
           base64: file.base64,
         });
-        this.stagedAttachments.set(staged.id, staged);
-        this.rememberExplicitPath(tabId, staged.filePath);
-        stagedList.push(staged);
+        const pending: PendingAttachment = { ...staged, mimeType: file.mimeType || undefined };
+        if (!this.acceptPending(tabId, pending)) continue;
+        stagedList.push({ ...staged, mimeType: file.mimeType || undefined });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         this.post({
@@ -7907,6 +8015,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (target) {
       unlinkEphemeralAttachment(target);
       this.stagedAttachments.delete(target.id);
+    }
+    for (const state of this.tabSessions.listStates()) {
+      state.pendingAttachments = removePendingAttachment(
+        state.pendingAttachments,
+        msg.id,
+        msg.filePath,
+      );
     }
   }
 

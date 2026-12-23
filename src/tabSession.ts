@@ -12,6 +12,7 @@ import type { ChangedFileRecord } from './changeMonitor';
 import { emptyChangedFiles } from './changeMonitor';
 import type { QueueState } from './queueState';
 import { clearQueue } from './queueState';
+import type { PendingAttachment } from './pendingAttachments';
 import type { PermissionPreset } from './permissions';
 import {
   createLiveTaskLedger,
@@ -50,6 +51,8 @@ export interface TabSessionState {
   permissionMode: PermissionPreset;
   pendingQueue: TabQueueItem[];
   queuePaused: boolean;
+  /** Composer chips for this tab. Append-only except identical workspace paths. */
+  pendingAttachments: PendingAttachment[];
   /** Increments whenever this tab replaces its ACP transport. */
   transportGeneration: number;
   explicitlyAllowedPaths: Set<string>;
@@ -119,6 +122,7 @@ export function createTabSessionState(input: {
     permissionMode: input.permissionMode || 'interactive_plus',
     pendingQueue: [],
     queuePaused: false,
+    pendingAttachments: [],
     transportGeneration: 0,
     explicitlyAllowedPaths: new Set(),
     sessionApprovedMcpTools: new Set(),
@@ -172,6 +176,7 @@ export function clearTabSessionScopedAllows(state: TabSessionState): void {
   state.explicitlyAllowedPaths.clear();
   state.sessionApprovedMcpTools.clear();
   state.sessionApprovedCommandPrefixes.clear();
+  state.pendingAttachments = [];
 }
 
 export function touchActivity(state: TabSessionState, now = Date.now()): TabSessionState {

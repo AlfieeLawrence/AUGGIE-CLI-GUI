@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { inferDroppedMime, isEphemeralOsDropPath } from './dropTransfer';
 
 export type StagedAttachmentKind = 'image' | 'file';
 
@@ -25,9 +26,17 @@ const MIME_EXT: Record<string, string> = {
 /** Monotonic counter so rapid multi-paste never collides on the same timestamp. */
 let pasteCounter = 0;
 
-function nextPasteId(): string {
-  pasteCounter = (pasteCounter + 1) % 1_000_000;
-  return `paste-${Date.now()}-${pasteCounter}`;
+const INVALID_NAME = /[<>:"/\\|?*\u0000-\u001f]/g;
+
+function sanitizeOriginalName(filename: string | undefined, fallback: string): string {
+  const base =
+    String(filename || '')
+      .trim()
+      .replace(/\\/g, '/')
+      .split('/')
+      .pop() || '';
+  const cleaned = base.replace(INVALID_NAME, '_').replace(/^\.+/, '').slice(0, 80);
+  return cleaned || fallback;
 }
 
 function tabDir(tabId: string): string {
@@ -47,16 +56,27 @@ export function extForMime(mimeType: string, filename?: string): string {
   return MIME_EXT[String(mimeType || '').toLowerCase()] || '.png';
 }
 
-/** Unique paste filename under the tab temp dir (e.g. paste-<ts>-<n>.png). */
+/**
+ * `<timestamp>-<monotonicCounter>-<sanitizedOriginalName>`.
+ * Repeated `image.png` pastes never share a filename.
+ */
+export function uniqueStagedFilename(originalName: string | undefined, mimeType?: string): string {
+  pasteCounter = (pasteCounter + 1) % 1_000_000;
+  const ext = extForMime(mimeType || '', originalName);
+  const dotted = ext.startsWith('.') ? ext : `.${ext}`;
+  let sanitized = sanitizeOriginalName(originalName, `file${dotted}`);
+  if (!/\.[A-Za-z0-9]{1,8}$/.test(sanitized)) sanitized = `${sanitized}${dotted}`;
+  return `${Date.now()}-${pasteCounter}-${sanitized}`;
+}
+
+/** Unique paste filename under the tab temp dir. */
 export function uniquePasteFilename(mimeType: string, filename?: string): string {
-  const ext = extForMime(mimeType, filename);
-  const id = nextPasteId();
-  if (filename?.trim()) {
-    const base = path.basename(filename.trim()).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
-    const stem = base.replace(/\.[^.]+$/, '') || id;
-    return `${Date.now()}-${pasteCounter}-${stem}${ext}`;
-  }
-  return `${id}${ext}`;
+  return uniqueStagedFilename(filename, mimeType);
+}
+
+function imageKind(name: string, mimeType?: string): StagedAttachmentKind {
+  if (String(mimeType || '').toLowerCase().startsWith('image/')) return 'image';
+  return /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name) ? 'image' : 'file';
 }
 
 /** Write a pasted clipboard image into a per-tab temp directory. Never log base64. */
@@ -68,13 +88,9 @@ export function stagePastedImage(input: {
 }): StagedAttachment {
   const dir = tabDir(input.tabId);
   ensureDir(dir);
-  const ext = extForMime(input.mimeType, input.filename);
-  const name = uniquePasteFilename(input.mimeType, input.filename).replace(
-    /[<>:"/\\|?*\u0000-\u001f]/g,
-    '_',
-  );
-  const id = name.replace(/\.[^.]+$/, '') || nextPasteId();
-  const filePath = path.join(dir, name.endsWith(ext) ? name : `${name}${ext}`);
+  const name = uniqueStagedFilename(input.filename, input.mimeType);
+  const id = name.replace(/\.[^.]+$/, '') || name;
+  const filePath = path.join(dir, name);
   const buf = Buffer.from(input.base64, 'base64');
   fs.writeFileSync(filePath, buf);
   return {
@@ -99,25 +115,35 @@ export function stageDroppedPath(input: {
   base64?: string;
 }): StagedAttachment {
   const diskPath = input.filePath?.trim();
-  if (diskPath && fs.existsSync(diskPath)) {
+  const ephemeralOs = isEphemeralOsDropPath(diskPath);
+  // Real workspace files stay in place. Ephemeral screenshot temps are never referenced.
+  if (diskPath && !ephemeralOs && fs.existsSync(diskPath)) {
     const name = input.name?.trim() || path.basename(diskPath);
-    const kind: StagedAttachmentKind = /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name)
-      ? 'image'
-      : 'file';
     return {
       id: `file-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       name,
       filePath: diskPath,
-      kind,
+      kind: imageKind(name, input.mimeType),
       ephemeral: false,
     };
   }
 
   if (!input.base64) {
+    if (diskPath && fs.existsSync(diskPath)) {
+      const name = input.name?.trim() || path.basename(diskPath);
+      return {
+        id: `file-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        filePath: diskPath,
+        kind: imageKind(name, input.mimeType),
+        ephemeral: ephemeralOs,
+      };
+    }
     throw new Error('Dropped file has no path on disk and no payload to stage.');
   }
-  const mime = input.mimeType || 'application/octet-stream';
-  if (String(mime).startsWith('image/')) {
+
+  const mime = inferDroppedMime(input.mimeType, input.name);
+  if (mime.startsWith('image/') || imageKind(input.name || '', mime) === 'image') {
     return stagePastedImage({
       tabId: input.tabId,
       mimeType: mime,
@@ -125,17 +151,14 @@ export function stageDroppedPath(input: {
       filename: input.name,
     });
   }
-  // Pathless OS/Finder drop of a non-image file — stage bytes under tmp.
+  // Pathless OS/Finder drop of a non-image file — unique name so `notes.txt` never collides.
   const dir = tabDir(input.tabId);
   ensureDir(dir);
-  const id = nextPasteId();
-  const rawName = (input.name?.trim() || id).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
-  const safeName = rawName.includes('.') ? rawName : `${rawName}.bin`;
-  const uniqueName = uniquePasteFilename(mime, safeName);
-  const filePath = path.join(dir, uniqueName);
+  const name = uniqueStagedFilename(input.name, mime);
+  const filePath = path.join(dir, name);
   fs.writeFileSync(filePath, Buffer.from(input.base64, 'base64'));
   return {
-    id,
+    id: name.replace(/\.[^.]+$/, '') || name,
     name: path.basename(filePath),
     filePath,
     kind: 'file',
@@ -173,4 +196,47 @@ export function cleanupAllAttachmentTemp(): void {
   } catch {
     // ignore
   }
+}
+
+export interface AttachmentEventRow {
+  id: string;
+  name: string;
+  path: string;
+  kind: string;
+  mimeType?: string;
+}
+
+function safeAttachmentMeta(value: string): string {
+  const text = String(value || '');
+  // Events carry names and paths only. A base64 blob must never land in the CSV.
+  if (text.length > 256 && /^[A-Za-z0-9+/=\s]+$/.test(text)) return '[omitted]';
+  return text;
+}
+
+function csvCell(value: string): string {
+  const clean = safeAttachmentMeta(value).replace(/\r|\n/g, ' ');
+  if (/[",]/.test(clean)) return `"${clean.replace(/"/g, '""')}"`;
+  return clean;
+}
+
+export function formatAttachmentEventLine(row: AttachmentEventRow, at = new Date().toISOString()): string {
+  return [at, row.kind, row.id, row.name, row.path, row.mimeType || ''].map(csvCell).join(',');
+}
+
+/** Append path/metadata rows to the tab events.csv. Never writes base64 payloads. */
+export function appendAttachmentEvents(
+  eventsCsv: string,
+  rows: readonly AttachmentEventRow[],
+  at: Date = new Date(),
+): void {
+  if (!rows.length) return;
+  fs.mkdirSync(path.dirname(eventsCsv), { recursive: true });
+  const headerNeeded = !fs.existsSync(eventsCsv) || fs.statSync(eventsCsv).size === 0;
+  const stamp = at.toISOString();
+  const lines = rows.map((row) => formatAttachmentEventLine(row, stamp));
+  const body = `${headerNeeded ? 'at,kind,id,name,path,mimeType\n' : ''}${lines.join('\n')}\n`;
+  if (/data:image\/|;base64,/i.test(body)) {
+    throw new Error('Refusing to write base64 into events.csv');
+  }
+  fs.appendFileSync(eventsCsv, body, 'utf8');
 }
