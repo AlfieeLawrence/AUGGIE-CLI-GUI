@@ -168,6 +168,10 @@ export interface ExclusionLists {
   excludedModels?: string[];
   includeLongContext?: boolean;
   includeInternal?: boolean;
+  /** Catalog ids known to be 500k variants (name/metadata), blocked while the toggle is off. */
+  longContextModelIds?: string[];
+  /** New / unreviewed catalog ids (`newModelsMode: "off"`), never Auto-routed. */
+  unreviewedModels?: string[];
 }
 
 export interface ExclusionModelRef {
@@ -177,6 +181,7 @@ export interface ExclusionModelRef {
   vendor?: string;
   isInternal?: boolean;
   isLongContext?: boolean;
+  is500k?: boolean;
   isPrism?: boolean;
 }
 
@@ -200,7 +205,14 @@ export function isModelAllowed(
     if (internal || prism) {
       return false;
     }
-    if (!exclusions?.includeLongContext && model.isLongContext) {
+    if (
+      !exclusions?.includeLongContext &&
+      (is500kVariant(model) ||
+        modelMatchesExclusion(model.id, exclusions?.longContextModelIds))
+    ) {
+      return false;
+    }
+    if (modelMatchesExclusion(model.id, exclusions?.unreviewedModels)) {
       return false;
     }
   }
@@ -287,7 +299,12 @@ export function modelsForExclusionVendor<T extends ExclusionModelRef>(
 }
 
 export function isLongContextModel(id: string, label?: string): boolean {
-  return /-500k\b/i.test(`${id} ${label || ''}`);
+  return /(^|[^a-z0-9])500k(?![a-z0-9])/i.test(`${id} ${label || ''}`);
+}
+
+/** 500k variant by id, display name, or catalog metadata. */
+export function is500kVariant(model: ExclusionModelRef): boolean {
+  return Boolean(model.isLongContext || model.is500k) || isLongContextModel(model.id, model.label);
 }
 
 /** Shared vendor bucket used by UI rendering + normalization (never `'other'`). */
@@ -506,6 +523,9 @@ export const PRISM_ONLY_AUTO_ERROR =
 export const ONLY_500K_AUTO_ERROR =
   'Only 500k models are enabled, but "Include 500k variants in Auto" is off in Settings.';
 
+export const ONLY_UNREVIEWED_AUTO_ERROR =
+  'Only new / unreviewed models are enabled. Run /refresh-models, or set auggie.autoRouting.newModelsMode to "heuristic".';
+
 export const ALL_MODELS_EXCLUDED_ERROR =
   'All models are excluded in Model Router Settings. Enable at least one vendor or model.';
 
@@ -552,13 +572,18 @@ export function diagnoseEmptyAutoCandidates(
   }
 
   // Non-Prism models survive vendor/model filters but all are 500k while toggle is off.
+  let remaining = nonPrismSurvivors;
   if (!exclusions?.includeLongContext) {
-    const nonLong = nonPrismSurvivors.filter(
-      (m) => !(m.isLongContext ?? isLongContextModel(m.id, m.label)),
+    remaining = remaining.filter(
+      (m) =>
+        !is500kVariant(m) && !modelMatchesExclusion(m.id, exclusions?.longContextModelIds),
     );
-    if (nonLong.length === 0) {
+    if (remaining.length === 0) {
       return ONLY_500K_AUTO_ERROR;
     }
+  }
+  if (remaining.every((m) => modelMatchesExclusion(m.id, exclusions?.unreviewedModels))) {
+    return ONLY_UNREVIEWED_AUTO_ERROR;
   }
 
   return ALL_MODELS_EXCLUDED_ERROR;

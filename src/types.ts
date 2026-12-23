@@ -182,6 +182,7 @@ export interface CatalogModelInfo {
   label: string;
   provider?: string;
   effortLevels?: string[];
+  is500k?: boolean;
 }
 
 /** Path/metadata-only attachment chip (never base64). */
@@ -270,6 +271,8 @@ export interface SettingsView {
   allowedAutoCandidateCount?: number;
   /** Set when allowedAutoCandidateCount === 0 with a non-empty catalog. */
   routerBlockedReason?: string;
+  /** New / unreviewed catalog ids kept out of Auto (`newModelsMode: "off"`). */
+  unreviewedModels?: string[];
   /** Installed Auggie CLI semver (ACP agentInfo or `auggie --version`). */
   cliInstalledVersion?: string;
   /** Latest eligible npm version (stable or matching prerelease channel). */

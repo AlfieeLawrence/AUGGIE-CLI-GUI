@@ -145,6 +145,8 @@ import {
   isModelUnauthorizedError,
   loadModelsGuide,
   MODELS_GUIDE_UPDATE_PROMPT,
+  isRegistryAutoEligible,
+  isUnreviewedModel,
   nextFallbackAfterDisabled,
   pruneOrgDisabled,
   renderRegistryMarkdown,
@@ -384,8 +386,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readonly tabSessions = new TabSessionManager();
   private readonly composerDrafts = new ComposerDraftStore();
   private readonly sendNowByTab = new Map<string, TabQueueEntry>();
-  private readonly queueDraining = new Set<string>();
-  private readonly backgroundSendTabs = new Set<string>();
+  private readonly queueDraining = new Map<string, symbol>();
+  private readonly backgroundSendTabs = new Map<
+    string,
+    { model: string; effort: ThinkingEffort }
+  >();
   private readonly disconnectErrors = new Map<string, string>();
   private readonly tabErrorBanners = new Map<string, Extract<HostToWebviewMessage, { type: 'error:banner' }>>();
   private readonly pendingUserRecord = new Set<string>();
@@ -604,6 +609,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.permissionPreset = this.readPermissionPreset();
   }
 
+  private readRouterInclude500k(): boolean {
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    return Boolean(
+      cfg.get<boolean>('routerInclude500k') ?? cfg.get<boolean>('routerIncludeLongContext'),
+    );
+  }
+
   private readRouterRuntimeConfig(): RouterRuntimeConfig {
     const cfg = vscode.workspace.getConfiguration('auggieChat');
     const includeLongContext = Boolean(
@@ -620,6 +632,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       excludedModels: normalized.excludedModels,
       excludedVendors: normalized.excludedVendors,
       includeLongContext,
+      longContextModelIds: this.catalog.models.filter((m) => m.is500k).map((m) => m.id),
+      unreviewedModels: this.unreviewedCatalogIds(),
     };
     return {
       exclusions,
@@ -895,8 +909,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     );
   }
 
-  private catalogExclusionRefs(): Array<{ id: string; label?: string }> {
-    return this.catalog.models.map((m) => ({ id: m.id, label: m.label }));
+  private catalogExclusionRefs(): Array<{ id: string; label?: string; is500k?: boolean }> {
+    return this.catalog.models.map((m) => ({ id: m.id, label: m.label, is500k: m.is500k }));
+  }
+
+  private unreviewedCatalogIds(): string[] {
+    const { guide } = loadModelsGuide({ workspaceRoot: this.workspaceRoot() });
+    const settings = this.readAutoRoutingSettings();
+    return this.catalog.models
+      .filter((m) => isUnreviewedModel(m.id, guide, settings))
+      .map((m) => m.id);
   }
 
   private computeAutoCandidateStatus(): {
@@ -960,6 +982,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         label: m.label,
         provider: m.provider,
         effortLevels: m.effortLevels,
+        is500k: m.is500k,
       })),
       defaultModelId: this.activeModel || this.catalog.defaultModelId,
       thinkingEffort: this.activeEffort,
@@ -1694,12 +1717,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     this.pushQueueState(tabId);
     if (!item) return;
-    this.queueDraining.add(tabId);
-    queueMicrotask(() => this.queueDraining.delete(tabId));
-    const visibleModel = this.activeModel;
-    const visibleEffort = this.activeEffort;
-    const background = tabId !== this.activeThreadId;
-    if (background) this.backgroundSendTabs.add(tabId);
+    const drainToken = Symbol(tabId);
+    this.queueDraining.set(tabId, drainToken);
+    if (tabId !== this.activeThreadId) {
+      this.backgroundSendTabs.set(tabId, { model: this.activeModel, effort: this.activeEffort });
+    }
     try {
       this.post({ type: 'queue:dispatched', tabId, item });
       const attachedFiles = [
@@ -1719,12 +1741,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         submitId: `queued-${tabId}-${item.id}`,
       });
     } finally {
-      this.backgroundSendTabs.delete(tabId);
-      if (background) {
-        this.activeModel = visibleModel;
-        this.activeEffort = visibleEffort;
-      }
+      // Still set only when the send returned before its turn started.
+      if (this.backgroundSendTabs.has(tabId)) this.restoreActiveComposerPrefs(tabId);
+      if (this.queueDraining.get(tabId) === drainToken) this.queueDraining.delete(tabId);
     }
+  }
+
+  /** Put the visible tab's model/effort back after a background queued send. */
+  private restoreActiveComposerPrefs(backgroundTabId: string): void {
+    const saved = this.backgroundSendTabs.get(backgroundTabId);
+    this.backgroundSendTabs.delete(backgroundTabId);
+    const prefs = this.activeThreadId ? this.openTabPrefs.get(this.activeThreadId) : undefined;
+    const model = prefs?.model || saved?.model;
+    if (model !== undefined) this.activeModel = model;
+    const effort = prefs?.effort || saved?.effort;
+    if (effort !== undefined) this.activeEffort = effort;
   }
 
   /** Reset a tab whose ACP process disconnected or whose turn failed. */
@@ -2785,7 +2816,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     const tabPrefs = this.openTabPrefs.get(threadId);
     const runtimeCfg = this.readRouterRuntimeConfig();
-    const selectionAtts = this.pendingSelectionAttachments.slice();
+    // Pending selections belong to the visible composer, never a background queued send.
+    const selectionAtts =
+      threadId === this.activeThreadId ? this.pendingSelectionAttachments.slice() : [];
     const selectionTokens = selectionAtts.reduce((sum, a) => sum + a.estimatedTokens, 0);
     const routerTelemetry = this.buildRouterTelemetry({
       attachedFiles: msg.attachedFiles,
@@ -2990,8 +3023,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         : this.activeEffort || undefined;
     turn.routeReason = this.lastRouteReason;
     turn.routeProfile = this.lastRouteProfile;
+    // A background queued send borrowed the composer fields; hand them back before the turn runs.
+    if (this.backgroundSendTabs.has(threadId)) this.restoreActiveComposerPrefs(threadId);
     this.tabTurns.set(threadId, turn);
     this.tabSessions.setTurning(threadId, true);
+    this.queueDraining.delete(threadId);
     this.pushTabAttention();
 
     // Snapshot on-disk baselines before Auggie runs (never dirty TextDocument buffers).
@@ -3035,7 +3071,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const prompt = [msg.text.trim(), ...selectionBlocks, ...attachments]
       .filter(Boolean)
       .join('\n');
-    this.pendingSelectionAttachments = [];
+    this.pendingSelectionAttachments = this.pendingSelectionAttachments.filter(
+      (att) => !selectionAtts.includes(att),
+    );
 
     const expectedSessionId = this.resolveThread(threadId)?.nativeSessionId;
     try {
@@ -4556,6 +4594,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         ? family
         : 'auto') as PreferredFamily,
       newModelsMode: cfg.get<string>('newModelsMode') === 'heuristic' ? 'heuristic' : 'off',
+      include500k: this.readRouterInclude500k(),
     };
   }
 
@@ -4569,6 +4608,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         provider: model.provider,
         selectableEffortLevels: model.effortLevels,
         label: model.label,
+        is500k: model.is500k,
       })),
       acpValues: acpValues.length ? acpValues : undefined,
       guide: loaded.guide,
@@ -4863,7 +4903,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             model.acpValue === state.lastModelId,
         )
       : undefined;
-    if (picked && (picked.filtered || picked.orgDisabled || picked.quarantined)) picked = undefined;
+    if (picked && !isRegistryAutoEligible(picked)) picked = undefined;
     if (picked && hasImages && picked.multimodal === false) picked = undefined;
     const tierRank: Record<string, number> = { T0: 0, T1: 1, T2: 2, T3: 3 };
     if (picked && (tierRank[picked.tier] ?? -1) < (tierRank[tier] ?? 0)) {
@@ -4887,9 +4927,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           hasImages,
           contextTokens: this.contextUsed,
         }) ||
-        (current && !current.filtered && !current.orgDisabled && !current.quarantined
-          ? current
-          : undefined);
+        (current && isRegistryAutoEligible(current) ? current : undefined);
     }
     if (!picked) return { decision, promptText: nudgeResult.text };
 
@@ -6557,6 +6595,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           label: m.label,
           provider: m.provider,
           effortLevels: m.effortLevels,
+          is500k: m.is500k,
         })),
         defaultModelId: this.activeModel || this.catalog.defaultModelId,
         thinkingEffort: this.activeEffort,
@@ -6757,6 +6796,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           routerExcludedModels: normalized.excludedModels,
           routerExcludedVendors: normalized.excludedVendors,
           allowedAutoCandidateCount: status.count,
+          unreviewedModels: this.unreviewedCatalogIds(),
           routerBlockedReason: status.reason,
         };
       })(),

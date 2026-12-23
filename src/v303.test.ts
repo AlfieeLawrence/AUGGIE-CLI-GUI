@@ -9,8 +9,24 @@ import {
   shouldRetryClosedConnection,
 } from './acpRecovery';
 import { ComposerDraftStore } from './composerDrafts';
-import { buildModelRegistry, renderRegistryMarkdown } from './modelRegistry';
-import { exclusionVendorForModel, underlyingVendorId, vendorLabel } from './routerExclusions';
+import { pickRegistryModel } from './autoRouter';
+import {
+  buildModelRegistry,
+  fallbackChain,
+  nextFallbackAfterDisabled,
+  renderRegistryMarkdown,
+} from './modelRegistry';
+import { CrossVendorModelRouter } from './modelRouter';
+import {
+  countAllowedAutoCandidates,
+  exclusionVendorForModel,
+  filterModelsForAuto,
+  ONLY_500K_AUTO_ERROR,
+  ONLY_UNREVIEWED_AUTO_ERROR,
+  underlyingVendorId,
+  vendorLabel,
+} from './routerExclusions';
+import { cliActionButton } from './settingsUi';
 import { createTabSessionState } from './tabSession';
 import {
   acceptQueueUpdate,
@@ -311,5 +327,112 @@ describe('v3.0.3 ACP connection recovery', () => {
       formatDisconnectError({ message: 'ACP connection closed', exitCode: 2, stderrTail: 'boom' }),
       'ACP connection closed · exit code 2 · stderr: boom',
     );
+  });
+});
+
+describe('v3.0.3 Include 500k in Auto', () => {
+  // Three spellings: id suffix, display name, and catalog metadata.
+  const catalog = [
+    { id: 'claude-sonnet-5', label: 'Sonnet 5' },
+    { id: 'claude-opus-4-8-500k', label: 'Opus 4.8' },
+    { id: 'gpt-6-sol', label: 'GPT-6 Sol (500K)' },
+    { id: 'gpt-6-terra', label: 'GPT-6 Terra', is500k: true },
+  ];
+  const off = {
+    includeLongContext: false,
+    longContextModelIds: catalog.filter((m) => m.is500k).map((m) => m.id),
+  };
+
+  it('off removes every 500k spelling from the pool and the Settings count', () => {
+    assert.deepEqual(filterModelsForAuto(catalog, off).map((m) => m.id), ['claude-sonnet-5']);
+    assert.equal(countAllowedAutoCandidates(catalog, off).count, 1);
+    assert.equal(countAllowedAutoCandidates(catalog, { includeLongContext: true }).count, 4);
+    assert.equal(countAllowedAutoCandidates(catalog.slice(1), off).reason, ONLY_500K_AUTO_ERROR);
+  });
+
+  it('manual exclusions still apply when the toggle is on', () => {
+    const on = { includeLongContext: true, excludedModels: ['claude-opus-4-8-500k'] };
+    assert.equal(countAllowedAutoCandidates(catalog, on).count, 3);
+  });
+
+  it('off keeps 500k out of registry chains, long-context promotion, and fallbacks', () => {
+    const liveModels = [
+      { id: 'claude-opus-4-8' },
+      { id: 'claude-opus-5-500k' },
+      { id: 'claude-opus-6', label: 'Opus 6 500K' },
+      { id: 'claude-opus-7', is500k: true },
+    ];
+    const models = buildModelRegistry({ liveModels, settings: { include500k: false } });
+    assert.deepEqual(fallbackChain(models, 'T3').map((m) => m.normalizedId), ['claude-opus-4-8']);
+    assert.equal(
+      pickRegistryModel({ models, tier: 'T3', contextTokens: 300_000 })!.normalizedId,
+      'claude-opus-4-8',
+    );
+    assert.equal(nextFallbackAfterDisabled(models, 'claude-opus-4-8'), undefined);
+    const on = buildModelRegistry({ liveModels, settings: { include500k: true } });
+    assert.equal(fallbackChain(on, 'T3').length, 4);
+  });
+
+  it('the turn router never picks a 500k variant while off', () => {
+    const router = new CrossVendorModelRouter({
+      models: catalog.map((m) => ({ ...m, effortLevels: [] })),
+      defaultModelId: 'gpt-6-sol',
+      validate: (id: string) => id,
+    } as never);
+    for (const prompt of ['hi', 'refactor the whole architecture across multiple files']) {
+      const decision = router.resolveBeforeTurn({
+        prompt,
+        attachedFiles: [],
+        manualModel: 'auto:regular',
+        currentModel: 'auto:regular',
+        contextPercent: 90,
+        turnIndex: 0,
+        exclusions: off,
+      });
+      assert.equal(decision.model, 'claude-sonnet-5');
+    }
+  });
+
+  it('settings rows stack the note under the name and disable 500k checkboxes', () => {
+    const webview = read('webview/main.ts');
+    const css = read('webview/styles.css');
+    assert.match(webview, /cb\.disabled = longCtxOff;/);
+    assert.match(webview, /text\.appendChild\(meta\)/);
+    assert.match(css, /\.router-exclude-text \{[^}]*flex-direction: column;[^}]*flex: 1 1 auto;[^}]*min-width: 0;/);
+    assert.doesNotMatch(css, /\.router-exclude-meta \{[^}]*width: 100%/);
+  });
+});
+
+describe('v3.0.3 unreviewed models in the turn router', () => {
+  it('are never Auto-routed or counted', () => {
+    const catalog = [{ id: 'claude-sonnet-5' }, { id: 'gpt-9-sol' }];
+    const exclusions = { unreviewedModels: ['gpt-9-sol'] };
+    assert.deepEqual(filterModelsForAuto(catalog, exclusions).map((m) => m.id), ['claude-sonnet-5']);
+    assert.equal(countAllowedAutoCandidates(catalog, exclusions).count, 1);
+    assert.equal(
+      countAllowedAutoCandidates([catalog[1]!], exclusions).reason,
+      ONLY_UNREVIEWED_AUTO_ERROR,
+    );
+  });
+});
+
+describe('v3.0.3 single CLI action button', () => {
+  it('shows one action per state', () => {
+    assert.equal(cliActionButton({ updateAvailable: true, latestVersion: '1.2.0' }).label, 'Update CLI to v1.2.0');
+    assert.equal(cliActionButton({ updateAvailable: true }).label, 'Update CLI');
+    assert.equal(cliActionButton({ checkFailed: true }).op, 'updateCli');
+    assert.equal(cliActionButton({}).op, 'checkCliUpdate');
+    const webview = read('webview/main.ts');
+    assert.equal((webview.match(/cliActions\.append\(actionBtn\)/g) || []).length, 1);
+    assert.doesNotMatch(webview, /cli-check-btn/);
+  });
+});
+
+describe('v3.0.3 background queued send isolation', () => {
+  it('does not consume the visible composer selections or prefs', () => {
+    const host = read('src/chatViewProvider.ts');
+    assert.match(host, /threadId === this\.activeThreadId \? this\.pendingSelectionAttachments\.slice\(\) : \[\]/);
+    assert.match(host, /this\.restoreActiveComposerPrefs\(threadId\);\s*this\.tabTurns\.set/);
+    assert.doesNotMatch(host, /queueMicrotask\(\(\) => this\.queueDraining/);
   });
 });

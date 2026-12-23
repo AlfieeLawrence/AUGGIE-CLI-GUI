@@ -6,6 +6,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { isLongContextModel } from './routerExclusions';
 
 export type RegistryTier = 'T0' | 'T1' | 'T2' | 'T3' | 'excluded';
 export type PreferredFamily = 'auto' | 'claude' | 'gpt' | 'gemini';
@@ -40,6 +41,8 @@ export interface AutoRoutingSettings {
   excludeModels?: string[];
   preferredFamily?: PreferredFamily;
   newModelsMode?: 'off' | 'heuristic';
+  /** "Include 500k in Auto" toggle. Off unless explicitly true. */
+  include500k?: boolean;
 }
 
 export interface LiveCatalogModel {
@@ -49,6 +52,7 @@ export interface LiveCatalogModel {
   effortLevels?: string[];
   defaultEffortLevel?: string;
   label?: string;
+  is500k?: boolean;
 }
 
 export interface RegistryModel {
@@ -60,6 +64,8 @@ export interface RegistryModel {
   rankInTier?: number;
   version: number[];
   longContext: boolean;
+  /** 500k variant while "Include 500k in Auto" is off. */
+  longContextDisabled?: boolean;
   quarantined: boolean;
   quarantineReason?: string;
   filtered: boolean;
@@ -419,6 +425,18 @@ export function guideMatchStats(
   };
 }
 
+/** `newModelsMode: "off"`: with a guide loaded, unlisted and not-overridden models stay out of Auto. */
+export function isUnreviewedModel(
+  modelId: string,
+  guide: ModelsGuide | undefined,
+  settings?: AutoRoutingSettings,
+): boolean {
+  if (!guide || settings?.newModelsMode === 'heuristic') return false;
+  const id = normalizeRegistryModelId(modelId);
+  if (lookupGuideEntry(guide, id)) return false;
+  return !Object.keys(settings?.tierOverrides ?? {}).some((key) => registryIdsMatch(key, id));
+}
+
 export function buildModelRegistry(input: {
   liveModels: LiveCatalogModel[];
   acpValues?: string[];
@@ -464,12 +482,10 @@ export function buildModelRegistry(input: {
       source = 'heuristic';
     }
 
-    const newModelsMode = input.settings?.newModelsMode === 'heuristic' ? 'heuristic' : 'off';
-    const unreviewed =
-      newModelsMode === 'off' &&
-      Boolean(input.guide) &&
-      !guideEntry &&
-      !override;
+    const unreviewed = isUnreviewedModel(normalizedId, input.guide, input.settings);
+    const longContextDisabled =
+      !input.settings?.include500k &&
+      (Boolean(live?.is500k) || isLongContextModel(normalizedId, live?.label));
     if (unreviewed) {
       tier = 'excluded';
     }
@@ -488,7 +504,9 @@ export function buildModelRegistry(input: {
       tier,
       rankInTier: guideEntry?.rankInTier,
       version: parseRegistryVersion(normalizedId),
-      longContext: /-500k\b/.test(normalizedId) || (guideEntry?.maxContext ?? 0) >= 500_000,
+      longContext:
+        isLongContextModel(normalizedId, live?.label) || (guideEntry?.maxContext ?? 0) >= 500_000,
+      longContextDisabled,
       quarantined: quarantinedDefault || tier === 'excluded',
       unreviewed,
       quarantineReason:
@@ -537,13 +555,17 @@ export function sortRegistry(models: RegistryModel[], contextTokens = 0): Regist
   });
 }
 
+export function isRegistryAutoEligible(model: RegistryModel): boolean {
+  return !model.filtered && !model.orgDisabled && !model.quarantined && !model.longContextDisabled;
+}
+
 export function fallbackChain(
   models: readonly RegistryModel[],
   tier: RegistryTier,
   preferredFamily: PreferredFamily = 'auto',
 ): RegistryModel[] {
   return models.filter((model) => {
-    if (model.tier !== tier || model.filtered || model.orgDisabled || model.quarantined) return false;
+    if (model.tier !== tier || !isRegistryAutoEligible(model)) return false;
     if (preferredFamily !== 'auto' && model.family !== preferredFamily) return false;
     return true;
   });
@@ -561,9 +583,7 @@ export function nextFallbackAfterDisabled(
   const chain = models.filter(
     (model) =>
       model.tier === tier &&
-      !model.filtered &&
-      !model.orgDisabled &&
-      !model.quarantined &&
+      isRegistryAutoEligible(model) &&
       !registryIdsMatch(model.normalizedId, failedModelId) &&
       (preferredFamily === 'auto' || model.family === preferredFamily),
   );

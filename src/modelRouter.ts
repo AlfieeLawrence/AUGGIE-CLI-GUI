@@ -5,6 +5,7 @@ import {
   ALL_MODELS_EXCLUDED_ERROR,
   detectPrismKind,
   diagnoseEmptyAutoCandidates,
+  isLongContextModel,
   isModelAllowed,
   isPrismModel,
   normalizeModelId,
@@ -135,6 +136,8 @@ export interface RouterExclusions {
   excludedModels?: string[];
   excludedVendors?: Array<ModelVendor | string>;
   includeLongContext?: boolean;
+  longContextModelIds?: string[];
+  unreviewedModels?: string[];
   /** Internal butler_* models stay out of Auto unless explicitly enabled. */
   includeInternal?: boolean;
 }
@@ -416,7 +419,7 @@ export function classifyOneModel(modelId: string, label?: string): ClassifiedMod
     shortId,
     vendor,
     tier: classifyModelTier(id),
-    isLongContext: /-500k\b/i.test(id),
+    isLongContext: isLongContextModel(id),
     isInternal: prism || /^butler_/i.test(shortId) || /\/butler_/i.test(id),
     isPrism: prism,
     version: parseModelVersion(id),

@@ -981,18 +981,25 @@ button, select, textarea, input {
 .router-exclude-row.via-vendor {
   opacity: 0.85;
 }
-.router-exclude-name {
-  flex: 1;
+.router-exclude-row input[type='checkbox'] {
+  flex-shrink: 0;
+}
+.router-exclude-row.is-unavailable input[type='checkbox'],
+.router-exclude-row.is-unavailable .router-exclude-name {
+  opacity: 0.45;
+}
+.router-exclude-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
   min-width: 0;
 }
+.router-exclude-name {
+  overflow-wrap: anywhere;
+}
 .router-exclude-meta {
-  display: block;
-  width: 100%;
-  flex-basis: 100%;
-  font-size: 12px;
+  font-size: 11px;
   color: var(--muted);
-  margin-left: 24px;
-  margin-top: 0;
 }
 
 .settings-cli-card {

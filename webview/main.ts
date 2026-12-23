@@ -80,7 +80,7 @@ import {
   createModelExclusionUiState,
   exclusionVendorForModel,
   filterModelsForComposer,
-  isLongContextModel,
+  is500kVariant,
   isModelAllowed,
   isPrismModel,
   normalizeExcludedModels,
@@ -94,6 +94,7 @@ import {
   vendorLabel,
 } from '../src/routerExclusions';
 import {
+  cliActionButton,
   formatCliStatusLine,
   formatExcludedModelsSummary,
   nextSettingsScrollAnchors,
@@ -560,6 +561,21 @@ function updateCliBadge(): void {
   btnSettings.title = show && latest ? `Auggie CLI v${latest} available` : 'Settings';
 }
 
+function paintCliActionButton(
+  button: HTMLButtonElement,
+  settings: NonNullable<typeof state.settings>,
+): void {
+  const action = cliActionButton({
+    updateAvailable: settings.cliUpdateAvailable,
+    latestVersion: settings.cliLatestVersion,
+    checkFailed: settings.cliCheckFailed,
+    checking: settings.cliChecking,
+  });
+  button.textContent = action.label;
+  button.disabled = action.disabled;
+  button.dataset.op = action.op;
+}
+
 function patchCliSettingsDom(settings: NonNullable<typeof state.settings>): void {
   const row = settingsPanel.querySelector('#cli-version-row');
   if (row) {
@@ -581,37 +597,8 @@ function patchCliSettingsDom(settings: NonNullable<typeof state.settings>): void
   }
   const actions = settingsPanel.querySelector('#cli-version-actions');
   if (!actions) return;
-  const checkBtn = actions.querySelector('button.cli-check-btn') as HTMLButtonElement | null;
-  if (checkBtn) {
-    checkBtn.disabled = Boolean(settings.cliChecking);
-    checkBtn.textContent = settings.cliUpdateAvailable ? 'Update CLI' : 'Check for updates';
-  }
-  let updateBtn = settingsPanel.querySelector('#cli-update-btn') as HTMLButtonElement | null;
-  if (!updateBtn) {
-    return;
-  }
-  updateBtn.disabled = Boolean(settings.cliChecking) || !settings.cliUpdateAvailable;
-  if (settings.cliUpdateAvailable) {
-    updateBtn.className = 'settings-outline-btn';
-    updateBtn.textContent = `Update CLI${
-      settings.cliLatestVersion ? ` to v${settings.cliLatestVersion}` : ''
-    }`;
-    updateBtn.disabled = Boolean(settings.cliChecking);
-    updateBtn.title = '';
-    updateBtn.hidden = false;
-  } else if (settings.cliCheckFailed) {
-    updateBtn.className = 'settings-outline-btn';
-    updateBtn.textContent = 'Reinstall / Update';
-    updateBtn.disabled = Boolean(settings.cliChecking);
-    updateBtn.title = 'Run auggie upgrade (or npm install -g) even if the registry check failed';
-    updateBtn.hidden = false;
-  } else {
-    updateBtn.className = 'settings-outline-btn muted';
-    updateBtn.textContent = 'Up to date';
-    updateBtn.disabled = true;
-    updateBtn.title = 'Auggie CLI is up to date';
-    updateBtn.hidden = true;
-  }
+  const actionBtn = actions.querySelector('#cli-update-btn') as HTMLButtonElement | null;
+  if (actionBtn) paintCliActionButton(actionBtn, settings);
 }
 // ── App body ─────────────────────────────────────────────────────────────────
 
@@ -4635,6 +4622,7 @@ function renderSettingsPanel(): void {
           routerIncludeLongContext: next,
         };
       }
+      renderExcludeList();
       post({ type: 'settings:action', op: 'setRouterInclude500k', value: next });
     }, 'Include 500k long-context in Auto'),
   );
@@ -4881,7 +4869,10 @@ function renderSettingsPanel(): void {
       const modelExcluded = excludedModelKeys.has(key);
       const effectivelyExcluded = modelExcluded || vendorExcluded;
       const prism = isPrismModel(model.id, model.label);
-      const longCtx = isLongContextModel(model.id, model.label);
+      const longCtxOff =
+        is500kVariant(model) &&
+        !(state.settings?.routerInclude500k ?? state.settings?.routerIncludeLongContext);
+      const unreviewed = Boolean(state.settings?.unreviewedModels?.includes(model.id));
 
       const row = el('label', 'router-exclude-row');
       row.classList.toggle('is-excluded', effectivelyExcluded);
@@ -4889,6 +4880,8 @@ function renderSettingsPanel(): void {
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = effectivelyExcluded;
+      cb.disabled = longCtxOff;
+      row.classList.toggle('is-unavailable', longCtxOff);
       cb.dataset.modelId = key;
       cb.setAttribute('aria-label', `Exclude ${model.label || model.id}`);
       cb.addEventListener('change', () => {
@@ -4909,11 +4902,13 @@ function renderSettingsPanel(): void {
         });
       });
       row.appendChild(cb);
+      const text = el('span', 'router-exclude-text');
       const name = document.createElement('span');
       name.className = 'router-exclude-name';
       name.textContent = model.label || model.id;
       if (effectivelyExcluded) name.classList.add('struck');
-      row.appendChild(name);
+      text.appendChild(name);
+      row.appendChild(text);
 
       const meta = document.createElement('span');
       meta.className = 'router-exclude-meta';
@@ -4921,10 +4916,12 @@ function renderSettingsPanel(): void {
         meta.textContent = `Excluded via ${vendorLabel(vendor)}`;
       } else if (prism) {
         meta.textContent = 'Manual only (not used by Auto)';
-      } else if (longCtx && !include500k) {
+      } else if (longCtxOff) {
         meta.textContent = 'Requires "Include 500k" toggle';
+      } else if (unreviewed) {
+        meta.textContent = 'New / Unreviewed (Auto off)';
       }
-      if (meta.textContent) row.appendChild(meta);
+      if (meta.textContent) text.appendChild(meta);
       excludeList.appendChild(row);
     }
     excludeList.scrollTop = keepScroll;
@@ -4979,43 +4976,18 @@ function renderSettingsPanel(): void {
   cliLeft.append(cliDot, cliText);
   const cliActions = el('div', 'settings-cli-actions');
   cliActions.id = 'cli-version-actions';
-  const checkBtn = el(
-    'button',
-    'settings-outline-btn cli-check-btn',
-    settings.cliUpdateAvailable ? 'Update CLI' : 'Check for updates',
-  ) as HTMLButtonElement;
-  checkBtn.type = 'button';
-  checkBtn.disabled = Boolean(settings.cliChecking);
-  checkBtn.addEventListener('click', () => {
-    if (settings.cliUpdateAvailable) {
-      post({ type: 'settings:action', op: 'updateCli' });
-    } else {
-      post({ type: 'settings:action', op: 'checkCliUpdate' });
-    }
+  const actionBtn = el('button', 'settings-outline-btn') as HTMLButtonElement;
+  actionBtn.type = 'button';
+  actionBtn.id = 'cli-update-btn';
+  paintCliActionButton(actionBtn, settings);
+  // Read the op at click time: in-place patches repaint the button.
+  actionBtn.addEventListener('click', () => {
+    post({
+      type: 'settings:action',
+      op: actionBtn.dataset.op === 'updateCli' ? 'updateCli' : 'checkCliUpdate',
+    });
   });
-  const updateBtn = el(
-    'button',
-    'settings-outline-btn',
-    settings.cliUpdateAvailable
-      ? `Update CLI${settings.cliLatestVersion ? ` to v${settings.cliLatestVersion}` : ''}`
-      : settings.cliCheckFailed
-        ? 'Reinstall / Update'
-        : 'Up to date',
-  ) as HTMLButtonElement;
-  updateBtn.type = 'button';
-  updateBtn.id = 'cli-update-btn';
-  updateBtn.hidden = !settings.cliUpdateAvailable && !settings.cliCheckFailed;
-  updateBtn.disabled = Boolean(settings.cliChecking) || !settings.cliUpdateAvailable;
-  if (settings.cliCheckFailed && !settings.cliUpdateAvailable) {
-    updateBtn.disabled = Boolean(settings.cliChecking);
-    updateBtn.title = 'Run auggie upgrade (or npm install -g) even if the registry check failed';
-  } else if (!settings.cliUpdateAvailable) {
-    updateBtn.title = 'Auggie CLI is up to date';
-  }
-  updateBtn.addEventListener('click', () => {
-    post({ type: 'settings:action', op: 'updateCli' });
-  });
-  cliActions.append(checkBtn, updateBtn);
+  cliActions.append(actionBtn);
   if (settings.cliShowUpdateBadge && settings.cliLatestVersion) {
     const dismiss = el('button', 'settings-link-btn muted', 'Dismiss') as HTMLButtonElement;
     dismiss.type = 'button';

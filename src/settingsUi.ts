@@ -49,6 +49,22 @@ export function nextSettingsScrollAnchors(
 }
 
 /** Compact CLI status line for the Settings Auggie CLI card. */
+/** The one action button on the CLI status card. */
+export function cliActionButton(input: {
+  updateAvailable?: boolean;
+  latestVersion?: string;
+  checkFailed?: boolean;
+  checking?: boolean;
+}): { label: string; op: 'updateCli' | 'checkCliUpdate'; disabled: boolean } {
+  const disabled = Boolean(input.checking);
+  const latest = String(input.latestVersion || '').trim().replace(/^v/i, '');
+  if (input.updateAvailable) {
+    return { label: latest ? `Update CLI to v${latest}` : 'Update CLI', op: 'updateCli', disabled };
+  }
+  if (input.checkFailed) return { label: 'Update CLI', op: 'updateCli', disabled };
+  return { label: 'Check for updates', op: 'checkCliUpdate', disabled };
+}
+
 export function formatCliStatusLine(input: {
   installedVersion?: string;
   updateAvailable?: boolean;

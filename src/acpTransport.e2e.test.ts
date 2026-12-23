@@ -32,6 +32,9 @@ async function withTransport(
   const dir = tempDir();
   const logPath = path.join(dir, 'methods.log');
   const statePath = path.join(dir, 'state.json');
+  // The SDK splits auggiePath on whitespace, so run the mock from the (space-free) temp dir.
+  const agentPath = path.join(dir, 'mock-acp-agent.mjs');
+  fs.copyFileSync(mockAgent, agentPath);
   fs.writeFileSync(logPath, '');
   fs.writeFileSync(statePath, JSON.stringify({ prompts: 0, crashes: 0 }));
   process.env.MOCK_ACP_MODE = mode;
@@ -52,7 +55,7 @@ async function withTransport(
   try {
     await transport.start({
       workspaceRoot: dir,
-      auggiePath: `node ${mockAgent}`,
+      auggiePath: `node ${agentPath}`,
       model: 'claude-sonnet-4-5',
       allowIndexing: false,
     });

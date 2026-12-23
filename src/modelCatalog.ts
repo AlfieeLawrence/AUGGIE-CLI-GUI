@@ -1,10 +1,12 @@
 import { runAuggie } from './cli';
+import { isLongContextModel } from './routerExclusions';
 
 export interface CatalogModel {
   id: string;
   label: string;
   provider?: string;
   effortLevels: string[];
+  is500k?: boolean;
 }
 
 export interface ModelCatalogSnapshot {
@@ -110,6 +112,9 @@ export class ModelCatalog {
         label: String(row.displayName ?? row.shortName ?? id),
         provider: row.provider ? String(row.provider) : undefined,
         effortLevels: effortRaw.map(String),
+        is500k:
+          Boolean(row.is500k) ||
+          isLongContextModel(id, `${row.displayName ?? ''} ${row.name ?? ''} ${row.shortName ?? ''}`),
       });
     }
 
