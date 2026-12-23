@@ -107,7 +107,8 @@ export type LocalSlashAction =
   | 'open-config'
   | 'refresh-models'
   | 'worktree'
-  | 'ro';
+  | 'ro'
+  | 'bot';
 
 export type McpOp = 'refresh' | 'openConfig' | 'reloadSession';
 
@@ -621,6 +622,21 @@ export type WebviewToHostMessage =
     }
   | { type: 'agents:recent' }
   | { type: 'agents:resume'; sessionId: string; title: string }
+  | { type: 'bot:open'; botId: string }
+  | { type: 'bot:new' }
+  | {
+      type: 'bot:action';
+      botId: string;
+      action: 'newThread' | 'edit' | 'editRules' | 'delete';
+    }
+  | { type: 'bot:handoff'; threadId?: string }
+  | {
+      /** Dispatch a confirmed handoff message to a bot's DM-like tab. */
+      type: 'bot:handoffSend';
+      botId: string;
+      text: string;
+      sourceThreadId?: string;
+    }
   | {
       type: 'worktree:action';
       tabId: string;
@@ -1010,6 +1026,8 @@ export type HostToWebviewMessage =
       type: 'agents:state';
       activeTabId?: string;
       agents: AgentRailItem[];
+      /** Named Specialist Bots (merged global + workspace registry). */
+      bots?: BotRailItem[];
     }
   | {
       type: 'view:layout';
@@ -1058,6 +1076,24 @@ export type HostToWebviewMessage =
       canForkSession: boolean;
     }
   | { type: 'rewind:clear'; threadId?: string };
+
+/** Named Specialist Bot row in the Agents Panel rail. */
+export interface BotRailItem {
+  id: string;
+  name: string;
+  role?: string;
+  description?: string;
+  avatarGlyph?: string;
+  /** Short scope pill, e.g. `Global`, `Workspace`, `RO`, `WT`, `docs/**`. */
+  scopeLabel: string;
+  accessLabel: string;
+  /** 'Working' | 'Needs Approval' | 'Unread' | 'Idle' */
+  status: string;
+  unread?: boolean;
+  /** Open tab backing this bot's DM thread, when one exists. */
+  tabId?: string;
+  allowDelegation?: boolean;
+}
 
 export interface AgentRailItem {
   id: string;

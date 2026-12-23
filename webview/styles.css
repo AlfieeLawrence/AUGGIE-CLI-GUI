@@ -4272,3 +4272,49 @@ input:focus-visible,
   color: var(--text-primary);
 }
 
+
+/* ─── Named Specialist Bots (v3.3.0) ─────────────────────────────────────── */
+.agents-rail-item.bot .agents-rail-open { flex-direction: row; align-items: flex-start; gap: 8px; }
+.bot-glyph {
+  width: 22px;
+  height: 22px;
+  margin-top: 1px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--panel-border, var(--border-subtle));
+  border-radius: var(--radius-sm);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--surface-hover);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.bot-pill {
+  font-size: 10px;
+  line-height: 15px;
+  padding: 0 4px;
+  border: 1px solid var(--panel-border, var(--border-subtle));
+  border-radius: 3px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.agents-rail-item.bot .agents-rail-name { flex: 0 1 auto; }
+.bot-unread-dot {
+  position: absolute;
+  top: 8px;
+  right: 26px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--vscode-charts-blue, var(--text-primary));
+  border: 1px solid var(--surface-canvas);
+}
+.group-bots .agents-rail-group-title { color: var(--text-primary); }
+
+/* Handoff ghost button reuses .act-btn; keep label from crowding narrow footers. */
+@media (max-width: 279px) {
+  .handoff-btn .act-label { display: none; }
+}

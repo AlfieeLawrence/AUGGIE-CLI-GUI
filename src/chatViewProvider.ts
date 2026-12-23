@@ -341,6 +341,21 @@ import {
   turnKeysFromMessages,
   type RewindFs,
 } from './turnRewind';
+import {
+  BotRegistry,
+  loadBotTemplates,
+  type BotConfig,
+  type BotTemplate,
+  type LoadedBot,
+} from './botRegistry';
+import {
+  buildHandoffMessage,
+  canDelegate,
+  clipHandoffSummary,
+  eligibleDelegationTargets,
+  findBotByNameOrId,
+  parseBotMention,
+} from './botDelegation';
 
 function normalizeReviewRel(uriPath: string): string {
   return normalizeRel(uriPath.replace(/^\//, ''));
@@ -515,6 +530,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.spendLedger = new SpendLedgerStore(
       path.join(context.globalStorageUri.fsPath, 'spend-ledger.json'),
     );
+    this.botTemplatesPath = context.asAbsolutePath('resources/bots/templates.json');
     this.router = new CrossVendorModelRouter(this.catalog, () => this.readRouterRuntimeConfig());
     this.terminals.setStopHandler(() => {
       void this.transport.stop();
@@ -1448,8 +1464,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const state = this.tabSessions.getState(threadId);
     const thread = this.resolveThread(threadId);
     const prefs = this.openTabPrefs.get(threadId);
+    const bot = state?.botId ? this.botRegistry?.get(state.botId) : undefined;
     const model = (prefs?.model ?? (threadId === this.activeThreadId ? this.activeModel : '')) || '';
     const effort = prefs?.effort ?? (threadId === this.activeThreadId ? this.activeEffort : undefined);
+    const baseRules = strList('extraRules');
+    const botRulePath = bot ? this.botRegistry?.rulesPathFor(bot) : undefined;
+    const extraRules =
+      botRulePath && !baseRules.includes(botRulePath)
+        ? [...baseRules, botRulePath]
+        : baseRules;
     return {
       workspaceRoot: state?.worktreeSlug !== undefined && state.workspaceRoot ? state.workspaceRoot : root,
       worktree:
@@ -1461,14 +1484,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       auggiePath: cfg.get<string>('auggiePath') || 'auggie',
       enableToolSearch: cfg.get<boolean>('enableToolSearch') ?? false,
       discoverWorkspaces: cfg.get<string>('discoverWorkspaces') === 'auto' ? 'auto' : 'off',
-      extraRules: strList('extraRules'),
+      extraRules,
       planRulePath: this.context.asAbsolutePath('resources/rules/plan-mode.md'),
       extraSkills: strList('extraSkills'),
       pluginDirs: strList('pluginDirs'),
       additionalWorkspaces: (vscode.workspace.workspaceFolders ?? [])
         .slice(1)
         .map((f) => f.uri.fsPath),
-      tools: this.isTabReadOnly(threadId) || state?.planMode ? readOnlyToolsArg().split(',') : undefined,
+      tools:
+        this.isTabReadOnly(threadId) || state?.planMode || bot?.access === 'read_only'
+          ? readOnlyToolsArg().split(',')
+          : undefined,
+      botAccess: bot
+        ? { access: bot.access, allowedPaths: bot.allowedPaths }
+        : undefined,
       model: model && !isVirtualAutoModel(model) ? model : undefined,
       thinking: effort || undefined,
       permissionPreset: state?.worktreeUnresolved ? 'assisted' : prefs?.permissionMode ?? this.permissionPreset,
@@ -2289,6 +2318,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.review.setOnDirtyConflict(({ path: rel, absPath }) => {
         void this.notifyDirtyEditorConflict(rel, absPath);
       });
+      // Named Specialist Bots: merged ~/.augment/bots + .augment/bots, hot-reloaded.
+      this.botRegistry = new BotRegistry({ workspaceRoot: root });
+      this.watchBotDirs();
+      this.pushAgentsState();
       // Reload only restores this VS Code session's in-memory map — never disk.
       if (this.activeThreadId) {
         this.loadTabReview(this.activeThreadId);
@@ -2519,6 +2552,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           await this.resumeCliSessionInNewTab(msg.sessionId, msg.title);
           this.pushAgentsState();
           break;
+        case 'bot:open':
+          await this.openBotChat(msg.botId);
+          break;
+        case 'bot:new':
+          await this.createBotFromTemplatePicker();
+          break;
+        case 'bot:action':
+          await this.handleBotAction(msg.botId, msg.action);
+          break;
+        case 'bot:handoff':
+          await this.startBotHandoff(msg.threadId);
+          break;
+        case 'bot:handoffSend':
+          await this.dispatchBotHandoff({
+            botId: msg.botId,
+            text: msg.text,
+            sourceThreadId: msg.sourceThreadId,
+          });
+          break;
         case 'worktree:action':
           await this.handleWorktreeAction(msg.tabId, msg.action);
           break;
@@ -2723,6 +2775,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     if (leading && leading.name.toLowerCase() === 'worktree') {
       await this.newWorktreeTab(leading.rest);
+      return;
+    }
+    if (leading && leading.name.toLowerCase() === 'bot') {
+      await this.openBotPicker(leading.rest);
+      return;
+    }
+    // `@bot:<name> <task>` delegates to another bot (1-hop cap enforced inside).
+    const botMention = parseBotMention(msg.text);
+    if (botMention) {
+      await this.handleBotMention(botMention, sendTab);
       return;
     }
     if (leading && isLocalSlashAction(leading.name)) {
@@ -3277,6 +3339,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         threadId,
         nativeId ?? this.resolveThread(threadId)?.nativeSessionId,
       );
+      const turnWasInterrupted = Boolean(this.tabSessions.getState(threadId)?.wasInterrupted);
       this.resetTurnState(threadId);
       this.sweepAndPushLiveTasks(threadId);
       const memory = this.tabSessions.getState(threadId);
@@ -3358,6 +3421,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         });
         this.postSpendState();
       }
+      // Named bot: persist the native session for DM-like resume + notify.
+      const turnBot = memory?.botId ? this.botRegistry?.get(memory.botId) : undefined;
+      if (turnBot && nativeId) {
+        this.botRegistry?.setLastSessionId(turnBot.id, nativeId);
+      }
+      if (!turnWasInterrupted) this.maybeNotifyBotFinished(threadId);
       if (memory && usageTotals) {
         memory.previousUsage = {
           input: usageTotals.input,
@@ -4946,6 +5015,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readonly orgDisabledKey = 'auggieChat.orgDisabledModels';
   /** Persistent per-session + monthly spend ledger (globalStorage, atomic writes). */
   private readonly spendLedger: SpendLedgerStore;
+  /** Named Specialist Bots — merged ~/.augment/bots + .augment/bots registry. */
+  private botRegistry?: BotRegistry;
+  private readonly botTemplatesPath: string;
+  private botDirWatchers: vscode.FileSystemWatcher[] = [];
+  /** Bot tabs with an unseen completion — cleared when the tab is viewed. */
+  private readonly botUnreadTabs = new Set<string>();
+  private botReloadTimer: ReturnType<typeof setTimeout> | undefined;
   private estimatedCostLabel: string | undefined;
   /** Context and cost shown for each tab, so switching tabs never shows another tab's usage. */
   private readonly usageByTab = new Map<
@@ -5591,6 +5667,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const id = threadId?.trim();
     if (!id) return;
     const switching = this.activeThreadId !== id;
+    if (this.botUnreadTabs.delete(id)) this.pushAgentsState();
     if (switching) {
       this.persistActiveReview();
       this.saveUsageForTab(this.activeThreadId);
@@ -8863,7 +8940,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         ...this.agentRailDetails(id),
       };
     });
-    this.post({ type: 'agents:state', activeTabId: this.activeThreadId, agents });
+    this.post({
+      type: 'agents:state',
+      activeTabId: this.activeThreadId,
+      agents,
+      bots: this.botRailItems(),
+    });
   }
 
   private static readonly PINNED_AGENTS_KEY = 'auggieChat.pinnedAgents.v1';
@@ -9157,12 +9239,581 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     void vscode.window.showInformationMessage(`Removed worktree “${worktree.branch || path.basename(worktree.path)}”.`);
   }
 
+  // ─── Named Specialist Bots ────────────────────────────────────────────────
+
+  private watchBotDirs(): void {
+    for (const w of this.botDirWatchers) {
+      try {
+        w.dispose();
+      } catch {
+        // ignore
+      }
+    }
+    this.botDirWatchers = [];
+    for (const dir of this.botRegistry?.watchDirs() ?? []) {
+      try {
+        const watcher = vscode.workspace.createFileSystemWatcher(
+          new vscode.RelativePattern(dir, '**'),
+        );
+        const bump = () => {
+          if (this.botReloadTimer) clearTimeout(this.botReloadTimer);
+          this.botReloadTimer = setTimeout(() => {
+            this.botRegistry?.reload();
+            this.pushAgentsState();
+          }, 250);
+        };
+        watcher.onDidChange(bump);
+        watcher.onDidCreate(bump);
+        watcher.onDidDelete(bump);
+        this.botDirWatchers.push(watcher);
+        this.context.subscriptions.push(watcher);
+      } catch {
+        // Directory may not exist yet — bots still load on next start.
+      }
+    }
+  }
+
+  private botForTab(tabId: string | undefined): LoadedBot | undefined {
+    if (!tabId) return undefined;
+    const botId = this.tabSessions.getState(tabId)?.botId;
+    return botId ? this.botRegistry?.get(botId) : undefined;
+  }
+
+  private botTabFor(botId: string): string | undefined {
+    return this.tabSessions
+      .listStates()
+      .find((s) => s.botId === botId)?.tabId;
+  }
+
+  private botAllowedHere(bot: BotConfig): boolean {
+    return this.botRegistry?.isAllowedInWorkspace(bot, this.workspaceRoot()) !== false;
+  }
+
+  private botScopeLabel(bot: BotConfig): string {
+    if (bot.scope === 'workspaces') return 'Workspace';
+    return 'Global';
+  }
+
+  private botAccessLabel(bot: BotConfig): string {
+    switch (bot.access) {
+      case 'read_only':
+        return 'RO';
+      case 'worktree':
+        return 'WT';
+      case 'subpaths':
+        return bot.allowedPaths?.[0] ?? 'paths';
+      default:
+        return 'Full';
+    }
+  }
+
+  private botPermissionMode(mode: BotConfig['defaultMode']): import('./permissions').PermissionPreset {
+    switch (mode) {
+      case 'assisted':
+        return 'assisted';
+      case 'autopilot':
+        return 'autopilot';
+      case 'plan':
+      case 'interactive_plus':
+      default:
+        return 'interactive_plus';
+    }
+  }
+
+  private botAutoTierModel(tier: string | undefined): string | undefined {
+    const t = String(tier || '').trim();
+    if (!t) return undefined;
+    if (t === 'auto_efficient') return 'auto:efficient';
+    if (t === 'auto_regular') return 'auto:regular';
+    if (t === 'auto_max') return 'auto:max';
+    return t;
+  }
+
+  private worktreeSlugForBot(bot: BotConfig): string {
+    return `bot-${bot.id}`.replace(/[^A-Za-z0-9._/-]+/g, '-').slice(0, 48) || 'bot';
+  }
+
+  /** Open (or create) the bot's DM-like tab, resuming lastSessionId when set. */
+  async openBotChat(botId: string): Promise<void> {
+    const bot = this.botRegistry?.get(botId);
+    if (!bot) {
+      void vscode.window.showWarningMessage('Auggie: unknown bot.');
+      return;
+    }
+    if (!this.botAllowedHere(bot)) {
+      void vscode.window.showWarningMessage(
+        `Bot “${bot.name}” is restricted to other workspaces and cannot run here.`,
+      );
+      return;
+    }
+    const existing = this.botTabFor(bot.id);
+    if (existing) {
+      this.botUnreadTabs.delete(existing);
+      this.pushAgentsState();
+      await this.handleThreadAction('open', existing);
+      return;
+    }
+
+    const root = this.workspaceRoot() || '';
+    this.persistActiveReview();
+    this.syncActiveTabPrefsFromComposer();
+    const thread = this.threads.create(bot.name);
+    this.activeThreadId = thread.id;
+    this.ensureTabOpen(thread.id);
+    const state = this.tabSessions.ensureState({
+      tabId: thread.id,
+      workspaceRoot: root,
+      title: bot.name,
+      sessionId: bot.lastSessionId,
+    });
+    state.botId = bot.id;
+    state.botHopDepth = 0;
+    state.planMode = bot.defaultMode === 'plan';
+    if (bot.access === 'worktree') {
+      state.worktreeSlug = this.worktreeSlugForBot(bot);
+    }
+    if (bot.access === 'read_only') {
+      this.markTabReadOnly(thread.id, true);
+    }
+    this.tabSessions.clearChangedFiles(thread.id);
+    const mode = this.botPermissionMode(bot.defaultMode);
+    this.openTabPrefs.set(thread.id, {
+      model: this.botAutoTierModel(bot.defaultAutoTier) || this.activeModel,
+      effort: this.activeEffort || '',
+      permissionMode: mode,
+    });
+    state.permissionMode = mode;
+    this.activateTabComposer(thread.id, { forceDefaults: true });
+    this.loadTabReview(thread.id);
+    this.activeSessionId = bot.lastSessionId;
+    this.freshContext = false;
+    this.lastRouteReason = undefined;
+    this.pushThreads();
+    this.post({
+      type: 'thread:show',
+      thread: this.toThreadSummary(thread),
+      freshContext: false,
+    });
+    this.syncApprovalsForActiveThread();
+    this.pushTabAttention(true);
+    this.postTurnState('idle');
+    this.publishLiveTask(thread.id, { snapshot: true });
+    this.pushAgentsState();
+    void vscode.window.setStatusBarMessage(`Auggie: ${bot.name}`, 2500);
+
+    // Worktree bots verify isolation eagerly (fail-closed Assisted on failure).
+    if (bot.access === 'worktree' && root) {
+      await this.ensureStarted();
+      const before = await this.listWorktrees(root);
+      try {
+        await this.ensureTabTransport(thread.id);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.post({
+          type: 'error:banner',
+          message: `Could not start ${bot.name}: ${message}`,
+          recoverable: true,
+        });
+      }
+      await this.finalizeWorktreeTab(thread.id, state.worktreeSlug || 'worktree', before);
+      this.pushAgentsState();
+    }
+  }
+
+  /** Shared tail of newWorktreeTab + bot worktree launch: resolve + lock down. */
+  private async finalizeWorktreeTab(
+    threadId: string,
+    slug: string,
+    before: Awaited<ReturnType<ChatViewProvider['listWorktrees']>>,
+  ): Promise<void> {
+    const root = this.workspaceRoot() || '';
+    const state = this.tabSessions.getState(threadId);
+    if (!state) return;
+    const after = root ? await this.listWorktrees(root) : [];
+    const match = matchWorktree({ before, after, slug, primaryRoot: root });
+    if (match) {
+      state.worktreeUnresolved = false;
+      state.workspaceRoot = path.resolve(match.path);
+      if (!state.worktreeSlug) state.worktreeSlug = match.branch || path.basename(match.path);
+      this.tabSessions.getTransport(threadId)?.setWorkspaceRoot(state.workspaceRoot);
+      const saved = this.context.workspaceState.get<Record<string, { slug: string; root: string }>>('auggieChat.worktreeTabs.v1', {});
+      saved[threadId] = { slug: state.worktreeSlug || 'worktree', root: state.workspaceRoot };
+      void this.context.workspaceState.update('auggieChat.worktreeTabs.v1', saved);
+    } else {
+      state.worktreeUnresolved = true;
+      state.permissionMode = 'assisted';
+      const prefs = this.openTabPrefs.get(threadId);
+      this.openTabPrefs.set(threadId, {
+        model: prefs?.model || this.activeModel,
+        effort: prefs?.effort || this.activeEffort || '',
+        ...prefs,
+        permissionMode: 'assisted',
+      });
+      this.tabSessions.clearChangedFiles(threadId);
+      this.post({
+        type: 'error:banner',
+        message: 'Worktree isolation could not be verified. This tab is locked to Assisted mode, and changes in the primary checkout are not attributed to it.',
+        recoverable: true,
+      });
+    }
+  }
+
+  /** QuickPick of bots (optionally filtered) → open its chat. */
+  async openBotPicker(query = ''): Promise<void> {
+    const bots = this.botRegistry?.list() ?? [];
+    const q = query.trim().toLowerCase();
+    const visible = bots.filter((b) => this.botAllowedHere(b));
+    const items = visible.filter(
+      (b) =>
+        !q ||
+        b.name.toLowerCase().includes(q) ||
+        b.id.toLowerCase().includes(q) ||
+        (b.role || '').toLowerCase().includes(q),
+    );
+    if (!items.length) {
+      void vscode.window.showInformationMessage(
+        bots.length ? 'Auggie: no bots match — try /bot to list, or create one with + New Bot.' : 'Auggie: no bots yet — create one with + New Bot in the Agents panel.',
+      );
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(
+      items.map((bot) => ({
+        label: bot.name,
+        description: [bot.role, this.botScopeLabel(bot), this.botAccessLabel(bot)]
+          .filter(Boolean)
+          .join(' · '),
+        detail: bot.description,
+        botId: bot.id,
+      })),
+      { title: 'Auggie: Open Bot', placeHolder: 'Choose a bot to chat with' },
+    );
+    if (picked) await this.openBotChat(picked.botId);
+  }
+
+  /** Template picker → create bot → open its chat. */
+  async createBotFromTemplatePicker(): Promise<void> {
+    const templates = loadBotTemplates(this.botTemplatesPath);
+    if (!templates.length) {
+      void vscode.window.showWarningMessage('Auggie: bot templates are missing from the extension install.');
+      return;
+    }
+    type Item = vscode.QuickPickItem & { template?: BotTemplate };
+    const picked = await vscode.window.showQuickPick<Item>(
+      templates.map((t) => ({
+        label: t.importExisting ? t.name : `$(hubot) ${t.name}`,
+        description: t.role,
+        detail: t.description,
+        template: t,
+      })),
+      { title: 'Auggie: New Bot', placeHolder: 'Choose a starter template' },
+    );
+    const template = picked?.template;
+    if (!template) return;
+
+    let rulesMarkdown: string | undefined = template.rulesMarkdown;
+    let name = template.name;
+    if (template.importExisting) {
+      const uris = await vscode.window.showOpenDialog({
+        canSelectFiles: true,
+        canSelectMany: false,
+        filters: { Markdown: ['md', 'markdown'] },
+        title: 'Import Existing Rules',
+        openLabel: 'Wrap as Bot',
+      });
+      const file = uris?.[0];
+      if (!file) return;
+      try {
+        rulesMarkdown = fs.readFileSync(file.fsPath, 'utf8');
+      } catch (err) {
+        void vscode.window.showErrorMessage(`Could not read rules file: ${err instanceof Error ? err.message : err}`);
+        return;
+      }
+      name = path.basename(file.fsPath).replace(/\.(md|markdown)$/i, '');
+    }
+
+    const entered = await vscode.window.showInputBox({
+      title: 'New Bot',
+      prompt: 'Bot name',
+      value: name,
+      validateInput: (v) => (v.trim() ? undefined : 'Name is required'),
+    });
+    if (!entered?.trim()) return;
+    try {
+      const bot = this.botRegistry?.createFromTemplate(template, { name: entered.trim() }, rulesMarkdown);
+      if (!bot) return;
+      this.pushAgentsState();
+      await this.openBotChat(bot.id);
+    } catch (err) {
+      void vscode.window.showErrorMessage(`Could not create bot: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  async handleBotAction(botId: string, action: string): Promise<void> {
+    const bot = this.botRegistry?.get(botId);
+    if (!bot) return;
+    switch (action) {
+      case 'newThread':
+        await this.openBotChat(bot.id);
+        break;
+      case 'editRules': {
+        const rules = this.botRegistry?.rulesPathFor(bot);
+        if (rules) {
+          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(rules));
+          await vscode.window.showTextDocument(doc);
+        } else {
+          const dir = this.botRegistry?.dirFor(bot);
+          if (dir) {
+            fs.mkdirSync(dir, { recursive: true });
+            const file = path.join(dir, 'rules.md');
+            if (!fs.existsSync(file)) fs.writeFileSync(file, `# ${bot.name}\n`, 'utf8');
+            const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
+            await vscode.window.showTextDocument(doc);
+          }
+        }
+        break;
+      }
+      case 'edit': {
+        const configPath = path.join(this.botRegistry?.dirFor(bot) ?? '', 'bot.json');
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(configPath));
+        await vscode.window.showTextDocument(doc);
+        break;
+      }
+      case 'delete': {
+        const confirm = await vscode.window.showWarningMessage(
+          `Delete bot “${bot.name}”? Its chat thread and rules file are removed.`,
+          { modal: true },
+          'Delete',
+        );
+        if (confirm !== 'Delete') return;
+        const tabId = this.botTabFor(bot.id);
+        if (tabId) await this.handleThreadAction('closeTab', tabId);
+        this.botRegistry?.remove(bot.id);
+        this.pushAgentsState();
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  /** Rail payload: every bot allowed in this workspace + live status/unread. */
+  private botRailItems(): import('./types').BotRailItem[] {
+    const bots = this.botRegistry?.list() ?? [];
+    return bots
+      .filter((bot) => this.botAllowedHere(bot))
+      .map((bot) => {
+        const tabId = this.botTabFor(bot.id);
+        const state = tabId ? this.tabSessions.getState(tabId) : undefined;
+        const attention = state?.hasPendingApproval;
+        const status = attention
+          ? 'Needs Approval'
+          : state?.isTurning
+            ? 'Working'
+            : tabId && this.botUnreadTabs.has(tabId)
+              ? 'Unread'
+              : 'Idle';
+        return {
+          id: bot.id,
+          name: bot.name,
+          role: bot.role,
+          description: bot.description,
+          avatarGlyph: bot.avatarGlyph,
+          scopeLabel: this.botScopeLabel(bot),
+          accessLabel: this.botAccessLabel(bot),
+          status,
+          unread: Boolean(tabId && this.botUnreadTabs.has(tabId)),
+          tabId,
+          allowDelegation: bot.allowDelegation,
+        };
+      });
+  }
+
+  /** Completion notification for bots — fires even for sub-15s turns. */
+  private maybeNotifyBotFinished(threadId: string): void {
+    const bot = this.botForTab(threadId);
+    if (!bot?.notifyOnComplete) return;
+    const background = threadId !== this.activeThreadId || !vscode.window.state.focused;
+    if (!background) return;
+    this.botUnreadTabs.add(threadId);
+    this.pushAgentsState();
+    const thread = this.resolveThread(threadId);
+    const lastAssistant = [...(thread?.messages ?? [])]
+      .reverse()
+      .find((m) => m.role === 'assistant' && m.text?.trim());
+    const summary = clipHandoffSummary(lastAssistant?.text, 140);
+    void vscode.window
+      .showInformationMessage(
+        `Auggie · ${bot.name} finished${summary ? ` — ${summary}` : ''}`,
+        'Open Chat',
+      )
+      .then((choice) => {
+        if (choice === 'Open Chat') void this.focusAgentTab(threadId);
+      });
+  }
+
+  /** `@bot:<name> <task>` delegation from any composer. */
+  private async handleBotMention(
+    mention: { botName: string; task: string },
+    sourceTabId: string | undefined,
+  ): Promise<void> {
+    const delegationEnabled =
+      vscode.workspace
+        .getConfiguration('auggie')
+        .get<boolean>('bots.enableAgentDelegation') ?? true;
+    if (!delegationEnabled) {
+      void vscode.window.showInformationMessage('Auggie: bot delegation is disabled (auggie.bots.enableAgentDelegation).');
+      return;
+    }
+    const bots = this.botRegistry?.list() ?? [];
+    const target = findBotByNameOrId(bots, mention.botName);
+    const sourceBot = this.botForTab(sourceTabId);
+    const check = canDelegate({
+      callerIsBot: Boolean(sourceBot),
+      callerAllowDelegation: sourceBot?.allowDelegation,
+      callerHopDepth: this.tabSessions.getState(sourceTabId || '')?.botHopDepth ?? 0,
+      target,
+      targetEnabled: delegationEnabled,
+    });
+    if (!check.ok) {
+      void vscode.window.showWarningMessage(`Auggie: cannot delegate — ${check.reason}.`);
+      return;
+    }
+    if (!target) {
+      void vscode.window.showWarningMessage(`Auggie: no bot named “${mention.botName}”.`);
+      return;
+    }
+    if (!this.botAllowedHere(target)) {
+      void vscode.window.showWarningMessage(`Auggie: bot “${target.name}” is restricted to other workspaces.`);
+      return;
+    }
+    await this.dispatchBotHandoff({
+      botId: target.id,
+      text: mention.task,
+      sourceThreadId: sourceTabId,
+    });
+  }
+
+  /** 1-click handoff: pick a bot, edit the pre-filled message, dispatch. */
+  async startBotHandoff(sourceThreadId?: string): Promise<void> {
+    const bots = this.botRegistry?.list() ?? [];
+    const eligible = eligibleDelegationTargets(bots, this.workspaceRoot(), (b) => this.botAllowedHere(b));
+    if (!eligible.length) {
+      void vscode.window.showInformationMessage('Auggie: no bots available in this workspace.');
+      return;
+    }
+    const threadId = sourceThreadId || this.activeThreadId;
+    const thread = threadId ? this.resolveThread(threadId) : undefined;
+    const lastAssistant = [...(thread?.messages ?? [])]
+      .reverse()
+      .find((m) => m.role === 'assistant' && m.text?.trim());
+    const state = threadId ? this.tabSessions.getState(threadId) : undefined;
+    const ctx = {
+      fromName: this.botForTab(threadId)?.name || thread?.title || 'chat',
+      summary: lastAssistant?.text,
+      changedFiles: [...(state?.changedFiles.keys() ?? [])].slice(0, 20),
+      worktree: state?.worktreeSlug,
+    };
+    const picked = await vscode.window.showQuickPick(
+      eligible.map((bot) => ({
+        label: bot.name,
+        description: [bot.role, this.botAccessLabel(bot)].filter(Boolean).join(' · '),
+        detail: bot.description,
+        botId: bot.id,
+      })),
+      { title: 'Auggie: Hand off to Bot', placeHolder: 'Choose a bot to continue this work' },
+    );
+    if (!picked) return;
+    const target = this.botRegistry?.get(picked.botId);
+    if (!target) return;
+    const prefill = buildHandoffMessage(target, ctx);
+    const edited = await vscode.window.showInputBox({
+      title: `Hand off to ${target.name}`,
+      prompt: 'Edit the handoff message before sending',
+      value: prefill,
+      ignoreFocusOut: true,
+    });
+    if (edited == null) return;
+    const text = edited.trim();
+    if (!text) return;
+    await this.dispatchBotHandoff({ botId: target.id, text, sourceThreadId: threadId });
+  }
+
+  /** Shared tail for handoff + mention: open target tab, stamp hop depth, send. */
+  private async dispatchBotHandoff(input: {
+    botId: string;
+    text: string;
+    sourceThreadId?: string;
+  }): Promise<void> {
+    const target = this.botRegistry?.get(input.botId);
+    if (!target || !input.text.trim()) return;
+    if (!this.botAllowedHere(target)) {
+      void vscode.window.showWarningMessage(`Auggie: bot “${target.name}” is restricted to other workspaces.`);
+      return;
+    }
+    const sourceBot = this.botForTab(input.sourceThreadId);
+    const sourceState = input.sourceThreadId
+      ? this.tabSessions.getState(input.sourceThreadId)
+      : undefined;
+    const check = canDelegate({
+      callerIsBot: Boolean(sourceBot),
+      callerAllowDelegation: sourceBot?.allowDelegation,
+      callerHopDepth: sourceState?.botHopDepth ?? 0,
+      target,
+      targetEnabled:
+        vscode.workspace.getConfiguration('auggie').get<boolean>('bots.enableAgentDelegation') ?? true,
+    });
+    if (!check.ok) {
+      void vscode.window.showWarningMessage(`Auggie: cannot hand off — ${check.reason}.`);
+      return;
+    }
+    // Permission-aware: Assisted / Interactive+ require one clear approval card
+    // naming the target bot, its scope, and the task before spawning.
+    const callerPreset = this.permissionModeForTab(input.sourceThreadId);
+    if (callerPreset === 'assisted' || callerPreset === 'interactive_plus') {
+      const scope = [this.botScopeLabel(target), this.botAccessLabel(target)]
+        .filter(Boolean)
+        .join(' · ');
+      const taskPreview = input.text.replace(/\s+/g, ' ').trim().slice(0, 160);
+      const approved = await vscode.window.showWarningMessage(
+        `Delegate to ${target.name} (${scope})?\n\n${taskPreview}${input.text.length > 160 ? '…' : ''}`,
+        { modal: true },
+        'Delegate',
+      );
+      if (approved !== 'Delegate') return;
+    }
+    await this.openBotChat(target.id);
+    const botTabId = this.botTabFor(target.id);
+    if (!botTabId) return;
+    const nextHop = sourceBot ? (sourceState?.botHopDepth ?? 0) + 1 : 0;
+    const st = this.tabSessions.getState(botTabId);
+    if (st) st.botHopDepth = nextHop;
+    await this.handleSend({
+      type: 'turn:send',
+      text: input.text,
+      attachedFiles: [],
+      tabId: botTabId,
+    });
+  }
+
   async quickSwitchAgent(): Promise<void> {
     type Item = vscode.QuickPickItem & { threadId: string };
+    const items: Item[] = [];
+    // Named Specialist Bots first — selecting one opens its DM-like tab.
+    for (const bot of this.botRegistry?.list() ?? []) {
+      if (!this.botAllowedHere(bot)) continue;
+      const tabId = this.botTabFor(bot.id);
+      items.push({
+        label: `${tabId === this.activeThreadId ? '$(check) ' : ''}$(hubot) ${bot.name}`,
+        description: [bot.role, this.botScopeLabel(bot), this.botAccessLabel(bot)]
+          .filter(Boolean)
+          .join(' · ') || 'Bot',
+        detail: bot.description,
+        threadId: `bot:${bot.id}`,
+      });
+    }
     const openIds = this.getOpenTabIds().filter(
       (id) => Boolean(this.threads.get(id)) || this.draftThread?.id === id,
     );
-    const items: Item[] = [];
     for (const id of openIds) {
       const state = this.tabSessions.getState(id);
       const title = this.resolveThread(id)?.title || state?.title || 'Chat';
@@ -9200,6 +9851,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       placeHolder: 'Choose an agent or background sub-agent',
     });
     if (!picked) return;
+    if (picked.threadId.startsWith('bot:')) {
+      await this.openBotChat(picked.threadId.slice(4));
+      return;
+    }
     await this.focusAgentTab(picked.threadId);
   }
 

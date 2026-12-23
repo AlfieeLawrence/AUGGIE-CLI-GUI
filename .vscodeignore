@@ -45,3 +45,4 @@ media/**
 !README.md
 !readme.md
 !LICENSE
+.tmp-*/**

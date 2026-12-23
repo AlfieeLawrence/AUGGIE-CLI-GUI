@@ -53,6 +53,17 @@ export const BUILTIN_SLASH_ACTIONS: SlashCommand[] = [
     creditTag: 'local',
   },
   {
+    id: 'action:bot',
+    name: 'bot',
+    description: 'Open or delegate to a named specialist bot',
+    group: 'actions',
+    action: 'bot',
+    source: 'builtin',
+    creditTag: 'local',
+    takesArgs: true,
+    argumentHint: '[name] [task]',
+  },
+  {
     id: 'action:new',
     name: 'new',
     description: 'Open a fresh session tab',

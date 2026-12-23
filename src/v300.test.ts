@@ -214,7 +214,7 @@ describe('v3.0.0 background notifications', () => {
     const setting = pkg.contributes.configuration.properties['auggie.notifyOnBackgroundEvents'];
     assert.equal(setting.default, 'approvals');
     assert.deepEqual(setting.enum, ['off', 'approvals', 'all']);
-    assert.equal(pkg.version, '3.1.0');
+    assert.equal(pkg.version, '3.3.0');
     const css = fs.readFileSync(path.resolve('webview', 'styles.css'), 'utf8');
     assert.ok(css.includes('@media (min-width: 720px)'));
     assert.ok(/\.plan-strip-list\s*\{[^}]*max-height:\s*160px;[^}]*overflow-y:\s*auto;/.test(css));

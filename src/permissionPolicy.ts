@@ -163,6 +163,157 @@ export function isInsideWorkspace(
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+// ─── Bot access enforcement (Named Specialist Bots) ─────────────────────────
+
+/** Mirrors BotConfig.access without importing botRegistry (keeps this module pure). */
+export interface BotAccessPolicy {
+  access?: 'read_only' | 'full_workspace' | 'worktree' | 'subpaths';
+  /** Glob/prefix patterns like `docs/**`, `tests/**` (access === 'subpaths'). */
+  allowedPaths?: string[];
+}
+
+const BOT_FILE_MUTATION_TOOLS = new Set([
+  'edit',
+  'write',
+  'write_file',
+  'str_replace',
+  'apply_patch',
+  'create_file',
+  'delete_file',
+  'move_file',
+  'rename_file',
+]);
+
+export function isBotFileMutation(kind: string, toolName: string): boolean {
+  const k = kind.trim().toLowerCase();
+  const n = toolName.trim().toLowerCase();
+  if (k === 'edit' || k === 'write' || k === 'delete' || k === 'move') return true;
+  return BOT_FILE_MUTATION_TOOLS.has(n);
+}
+
+const BOT_SHELL_KINDS = new Set(['bash', 'terminal', 'command', 'shell', 'process']);
+const BOT_SHELL_TOOL_RE = /^(bash|shell|terminal|run_command|execute_command|launch_process)$/i;
+
+export function isBotShellTool(kind: string, toolName: string, title: string): boolean {
+  const k = kind.trim().toLowerCase();
+  const n = toolName.trim().toLowerCase();
+  if (BOT_SHELL_KINDS.has(k)) return true;
+  if (BOT_SHELL_TOOL_RE.test(n)) return true;
+  const t = title.trim().toLowerCase();
+  return /^(run|execute|launch)\b.*\b(command|shell|terminal|process|script)\b/.test(t);
+}
+
+/**
+ * Glob → RegExp for bot allowedPaths. `**` crosses separators, `*`/`?` stay
+ * within a segment. Patterns without `/` also match the basename so `*.md`
+ * covers `docs/guide.md`.
+ */
+export function botPatternToRegExp(pattern: string): RegExp {
+  const p = String(pattern || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!p) return /(?!)/;
+  let out = '';
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i]!;
+    if (c === '*') {
+      if (p[i + 1] === '*') {
+        out += '.*';
+        i++;
+        if (p[i + 1] === '/') i++; // `**/` also matches zero directories
+      } else {
+        out += '[^/]*';
+      }
+    } else if (c === '?') {
+      out += '[^/]';
+    } else {
+      out += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return new RegExp(`^${out}$`, 'i');
+}
+
+/**
+ * Does `targetPath` (relative to workspaceRoot, or absolute) match any of the
+ * bot's allowedPaths patterns? Fails closed on unresolvable input.
+ */
+export function pathMatchesBotPatterns(
+  targetPath: string,
+  workspaceRoot: string,
+  patterns: readonly string[] | undefined,
+): boolean {
+  const list = (patterns ?? []).map((p) => String(p || '').trim()).filter(Boolean);
+  if (!list.length) return false;
+  const root = canonicalizePath(workspaceRoot || '.', workspaceRoot || '.');
+  const target = canonicalizePath(targetPath, workspaceRoot || '.');
+  const rel = path.relative(root, target).replace(/\\/g, '/');
+  const abs = target.replace(/\\/g, '/');
+  const base = path.basename(target);
+  for (const raw of list) {
+    const pat = raw.replace(/\\/g, '/');
+    const isAbsolute = path.isAbsolute(raw) || /^[A-Za-z]:\//.test(pat);
+    const rx = botPatternToRegExp(isAbsolute ? pat : pat.replace(/^\/+/, ''));
+    if (isAbsolute) {
+      if (rx.test(abs)) return true;
+      continue;
+    }
+    if (rx.test(rel)) return true;
+    if (!pat.includes('/') && rx.test(base)) return true;
+  }
+  return false;
+}
+
+/**
+ * Bot access gate evaluated inside the ACP permission flow.
+ * Returns a block reason when the tool call must be denied outright
+ * (fail closed), or undefined when normal permission policy applies.
+ *
+ * - read_only: blocks shell commands + file mutations (reads stay allowed;
+ *   MCP tools remain governed by the preset policy).
+ * - subpaths: file writes/edits restricted to allowedPaths (realpath-aware,
+ *   symlink escapes fail closed); reads unrestricted inside the workspace.
+ * - worktree / full_workspace / undefined: no extra restriction here —
+ *   worktree isolation is enforced at spawn via `--worktree`.
+ */
+export function botAccessBlockReason(input: {
+  policy?: BotAccessPolicy;
+  kind: string;
+  toolName: string;
+  title: string;
+  filePath?: string;
+  workspaceRoot?: string;
+  cwd?: string;
+}): string | undefined {
+  const policy = input.policy;
+  const access = policy?.access;
+  if (!access || access === 'full_workspace' || access === 'worktree') return undefined;
+
+  const kind = input.kind || '';
+  const toolName = input.toolName || '';
+  const title = input.title || '';
+  const shell = isBotShellTool(kind, toolName, title);
+
+  if (access === 'read_only') {
+    if (shell) return 'Bot is read-only: shell commands are not permitted';
+    if (isBotFileMutation(kind, toolName)) {
+      return 'Bot is read-only: file edits are not permitted';
+    }
+    return undefined;
+  }
+
+  if (access === 'subpaths') {
+    if (!isBotFileMutation(kind, toolName)) return undefined;
+    const target = (input.filePath || '').trim();
+    const root = input.workspaceRoot || input.cwd || '';
+    if (!target || !root) {
+      return 'Bot is restricted to specific paths: unverifiable target';
+    }
+    if (!pathMatchesBotPatterns(target, root, policy?.allowedPaths)) {
+      const pats = (policy?.allowedPaths ?? []).join(', ') || '(none configured)';
+      return `Bot is restricted to ${pats}: ${target} is outside the allowed paths`;
+    }
+  }
+  return undefined;
+}
+
 export function evaluateInteractivePlusPermission(input: {
   toolKind: InteractivePlusToolKind;
   workspaceRoot: string;

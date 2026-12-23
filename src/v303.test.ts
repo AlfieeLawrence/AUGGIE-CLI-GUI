@@ -217,7 +217,7 @@ describe('v3.0.3 newly discovered models', () => {
       version: string;
       contributes: { configuration: { properties: Record<string, { default?: unknown; enum?: string[] }> } };
     };
-    assert.equal(pkg.version, '3.1.0');
+    assert.equal(pkg.version, '3.3.0');
     const setting = pkg.contributes.configuration.properties['auggie.autoRouting.newModelsMode']!;
     assert.equal(setting.default, 'off');
     assert.deepEqual(setting.enum, ['off', 'heuristic']);

@@ -187,7 +187,10 @@
     "src/subagentOutputTail.ts",
     "src/spendLedger.ts",
     "src/turnRewind.ts",
-    "src/v320.test.ts"
+    "src/botRegistry.ts",
+    "src/botDelegation.ts",
+    "src/v320.test.ts",
+    "src/v330.test.ts"
   ],
   "exclude": [],
   "compilerOptions": {

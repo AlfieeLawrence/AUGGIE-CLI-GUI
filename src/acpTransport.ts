@@ -37,6 +37,7 @@ import {
 } from './sdkPermissionBridge';
 import { parseSubagentResultCall } from './backgroundAgent';
 import { isPlanMutationBlocked } from './planBuild';
+import { botAccessBlockReason, type BotAccessPolicy } from './permissionPolicy';
 import { buildInlineDiff, findToolImages } from './inlinePreview';
 import { parsePlanUpdate } from './planEntries';
 import { isSessionFilePath, isSessionUuid, sessionFileHasContent } from './sessionFiles';
@@ -117,6 +118,8 @@ export interface AcpTransportOptions {
   additionalWorkspaces?: string[];
   /** Restrict built-in tools (e.g. read-only tab). */
   tools?: string[];
+  /** Named-bot access policy enforced in the permission flow (fail closed). */
+  botAccess?: BotAccessPolicy;
   /** Owning tab id for Log prefixes / multi-session. */
   tabId?: string;
   /** Default true → `--allow-indexing`. */
@@ -1720,6 +1723,21 @@ export class AcpTransport {
         command: command || undefined,
       })
     ) {
+      if (deny) return { outcome: { outcome: 'selected', optionId: deny.optionId } };
+      return { outcome: { outcome: 'cancelled' } };
+    }
+
+    // Named-bot access policy: read_only / subpaths fail closed before any
+    // preset auto-allow or approval card can approve the mutation.
+    const botBlock = botAccessBlockReason({
+      policy: this.options?.botAccess,
+      kind: String(kind || ''),
+      toolName: String(toolName || ''),
+      title: String(title || ''),
+      filePath: filePath || undefined,
+      workspaceRoot: this.options?.workspaceRoot,
+    });
+    if (botBlock) {
       if (deny) return { outcome: { outcome: 'selected', optionId: deny.optionId } };
       return { outcome: { outcome: 'cancelled' } };
     }

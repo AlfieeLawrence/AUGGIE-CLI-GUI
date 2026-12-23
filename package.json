@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Fast, credit-efficient Cursor/Copilot-style GUI wrapper for the Auggie CLI 1.x. The extension owns UI + warm ACP transport; Auggie owns sessions, history, indexing, rules, and MCP.",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -387,6 +387,11 @@
           ],
           "description": "Alias for auggieChat.permissionPreset — seeds new tabs only; never overwrites an open tab's composer mode.",
           "deprecationMessage": "Use auggieChat.permissionPreset instead."
+        },
+        "auggie.bots.enableAgentDelegation": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow @bot:<name> mentions and Hand off to delegate work between named bots. Delegation is hard-capped at one hop and each bot still runs under its own rules and access policy."
         },
         "auggie.notifyOnBackgroundEvents": {
           "type": "string",

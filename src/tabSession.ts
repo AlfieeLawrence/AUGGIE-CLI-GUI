@@ -96,6 +96,10 @@ export interface TabSessionState {
   mcpChangeFromTab?: boolean;
   mcpExternalChange?: boolean;
   planMode?: boolean;
+  /** Named Specialist Bot backing this tab (registry id). */
+  botId?: string;
+  /** Bot-to-bot delegation depth — hard-capped at 1 (no recursive loops). */
+  botHopDepth?: number;
   priorPermissionMode?: PermissionPreset;
   mcpConfigDirty: boolean;
   consecutiveAutoRestarts: number;
@@ -116,6 +120,8 @@ export function createTabSessionState(input: {
   isReadOnly?: boolean;
   sessionId?: string;
   permissionMode?: PermissionPreset;
+  botId?: string;
+  botHopDepth?: number;
 }): TabSessionState {
   return {
     tabId: input.tabId,
@@ -146,6 +152,8 @@ export function createTabSessionState(input: {
     consecutiveAutoRestarts: 0,
     recentFailures: 0,
     wasInterrupted: false,
+    botId: input.botId,
+    botHopDepth: input.botHopDepth ?? 0,
   };
 }
 

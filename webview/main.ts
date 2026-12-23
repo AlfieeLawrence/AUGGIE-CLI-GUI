@@ -280,6 +280,8 @@ const ICONS = {
     '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="4"/><circle cx="8" cy="8" r="1.6"/><path d="M11.5 8h1.5M10.48 10.48l1.06 1.06M8 11.5v1.5M5.52 10.48l-1.06 1.06M4.5 8H3M5.52 5.52l-1.06-1.06M8 4.5V3M10.48 5.52l1.06-1.06" stroke-width="1.9"/></svg>',
   retry:
     '<svg viewBox="0 0 16 16"><path d="M13.6 8a5.6 5.6 0 1 1-1.7-4"/><path d="M13.8 2.4v3h-3"/></svg>',
+  handoff:
+    '<svg viewBox="0 0 16 16"><path d="M2.5 8h9M8.5 4.5 12 8l-3.5 3.5"/><circle cx="13.2" cy="8" r="1.1"/></svg>',
 };
 
 function fileKindIcon(kind: 'image' | 'file'): string {
@@ -444,6 +446,7 @@ const chromeEl = document.querySelector('.chrome') as HTMLElement;
 
 // Declared before the initial review render, which reads the rail items in the full-screen panel.
 let agentsRailItems: import('../src/types').AgentRailItem[] = [];
+let botsRailItems: import('../src/types').BotRailItem[] = [];
 
 /** Sticky-bottom transcript scroll pin (global transcript). */
 let scrollPin: ScrollPinState = createScrollPinState(true);
@@ -2160,6 +2163,22 @@ function ensureRetryStronger(node: HTMLElement): void {
   actions.appendChild(retry);
 }
 
+function ensureHandoffButton(node: HTMLElement): void {
+  const actions = assistantFooter(node).querySelector('.assistant-footer-actions') as HTMLElement;
+  if (actions.querySelector('.handoff-btn')) return;
+  const btn = el('button', 'handoff-btn act-btn') as HTMLButtonElement;
+  btn.type = 'button';
+  btn.title = 'Hand off this work to a bot';
+  btn.setAttribute('aria-label', 'Hand off to a bot');
+  btn.innerHTML = `${ICONS.handoff}<span class="act-label">Hand off…</span>`;
+  btn.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    post({ type: 'bot:handoff', threadId: state.activeThreadId });
+  });
+  actions.appendChild(btn);
+}
+
 function setAssistantBadge(
   node: HTMLElement,
   meta?: {
@@ -2174,6 +2193,7 @@ function setAssistantBadge(
 ): void {
   addResponseCopyButton(node);
   ensureRetryStronger(node);
+  ensureHandoffButton(node);
   const metaEl = assistantMetaEl(node);
   const modelBit = modelLabelFor(meta?.model);
   const profile = (meta?.routeProfile || '').trim();
@@ -3948,6 +3968,103 @@ function renderAgentsRail(): void {
     groups.push({ id: 'recent', label: 'Recent', agents: [], recent: [] });
   }
 
+  // ── Bots section (Named Specialist Bots) ──────────────────────────────
+  const botQuery = agentsRailQuery.trim().toLowerCase();
+  const visibleBots = botsRailItems.filter(
+    (bot) =>
+      !botQuery ||
+      bot.name.toLowerCase().includes(botQuery) ||
+      (bot.role || '').toLowerCase().includes(botQuery) ||
+      bot.accessLabel.toLowerCase().includes(botQuery),
+  );
+  {
+    const section = el('div', 'agents-rail-group group-bots');
+    const collapsed = agentsRailCollapsedGroups.has('bots') && !botQuery;
+    const header = el('button', 'agents-rail-group-title') as HTMLButtonElement;
+    header.type = 'button';
+    header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    header.appendChild(el('span', 'agents-rail-group-chevron', collapsed ? '▸' : '▾'));
+    header.appendChild(el('span', '', 'Bots'));
+    header.appendChild(el('span', 'agents-rail-group-count', String(visibleBots.length)));
+    header.addEventListener('click', () => {
+      if (agentsRailCollapsedGroups.has('bots')) agentsRailCollapsedGroups.delete('bots');
+      else agentsRailCollapsedGroups.add('bots');
+      renderAgentsRail();
+    });
+    section.appendChild(header);
+    if (!collapsed) {
+      if (!visibleBots.length) {
+        section.appendChild(el('div', 'agents-rail-empty', botsRailItems.length ? 'No bots match' : 'No bots yet'));
+      }
+      for (const bot of visibleBots) {
+        const row = el('div', `agents-rail-item bot${bot.tabId === state.activeThreadId ? ' active' : ''}`);
+        row.dataset.railKey = `bot:${bot.id}`;
+        row.tabIndex = -1;
+        row.setAttribute('role', 'listitem');
+        const open = el('button', 'agents-rail-open') as HTMLButtonElement;
+        open.type = 'button';
+        open.tabIndex = -1;
+        const glyph = (bot.avatarGlyph || bot.name.slice(0, 2)).trim();
+        open.title = `${bot.name}${bot.role ? ` · ${bot.role}` : ''} — ${bot.status}`;
+        const line1 = el('span', 'agents-rail-line');
+        line1.appendChild(el('span', 'bot-glyph', glyph));
+        const nameWrap = el('span', 'agents-rail-text');
+        const nameLine = el('span', 'agents-rail-line');
+        nameLine.appendChild(el('span', 'agents-rail-name', bot.name));
+        if (bot.accessLabel && bot.accessLabel !== 'Full') {
+          nameLine.appendChild(el('span', 'bot-pill', bot.accessLabel));
+        }
+        if (bot.scopeLabel === 'Workspace') {
+          nameLine.appendChild(el('span', 'bot-pill', 'Workspace'));
+        }
+        nameWrap.appendChild(nameLine);
+        const metaParts = [bot.role, bot.scopeLabel].filter(Boolean) as string[];
+        metaParts.push(bot.status);
+        const meta = el('span', 'agents-rail-meta');
+        metaParts.forEach((part, index) => {
+          if (index > 0) meta.appendChild(el('span', 'agents-rail-sep', '·'));
+          meta.appendChild(el('span', index === metaParts.length - 1 ? 'agents-rail-status' : 'agents-rail-meta-part', part));
+        });
+        nameWrap.appendChild(meta);
+        line1.appendChild(nameWrap);
+        open.appendChild(line1);
+        const openBot = () => post({ type: 'bot:open', botId: bot.id });
+        open.addEventListener('click', openBot);
+        row.appendChild(open);
+        if (bot.unread) row.appendChild(el('span', 'bot-unread-dot'));
+        const actions = el('span', 'agents-rail-row-actions');
+        const more = el('button', 'agents-rail-row-action', '⋯') as HTMLButtonElement;
+        more.type = 'button';
+        more.tabIndex = -1;
+        more.title = `Actions for ${bot.name}`;
+        more.setAttribute('aria-label', more.title);
+        more.setAttribute('aria-haspopup', 'menu');
+        more.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (agentsRailMenu) closeAgentsRailMenu();
+          else {
+            openAgentsRailMenu(more, [
+              { label: 'New Thread', run: () => post({ type: 'bot:open', botId: bot.id }) },
+              { label: 'Edit Bot', run: () => post({ type: 'bot:action', botId: bot.id, action: 'edit' }) },
+              { label: 'Open rules.md', run: () => post({ type: 'bot:action', botId: bot.id, action: 'editRules' }) },
+              { label: 'Delete Bot', run: () => post({ type: 'bot:action', botId: bot.id, action: 'delete' }) },
+            ]);
+          }
+        });
+        actions.appendChild(more);
+        row.appendChild(actions);
+        row.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' && event.target === row) {
+            event.preventDefault();
+            openBot();
+          }
+        });
+        section.appendChild(row);
+      }
+    }
+    list.appendChild(section);
+  }
+
   for (const group of groups) {
     const section = el('div', `agents-rail-group group-${group.id}`);
     const collapsed = agentsRailCollapsedGroups.has(group.id) && !(group.id === 'recent' && agentsRailQuery.trim());
@@ -4144,12 +4261,15 @@ function renderAgentsRail(): void {
   const actionsRow = el('div', 'agents-rail-actions');
   for (const action of [
     { label: '+ New Agent', kind: 'agent' as const },
+    { label: '+ New Bot', kind: 'bot' as const },
     { label: '+ New Worktree', kind: 'worktree' as const },
     { label: '+ Read-Only', kind: 'readonly' as const },
   ]) {
     const button = el('button', 'agents-rail-action', action.label) as HTMLButtonElement;
     button.type = 'button';
-    button.addEventListener('click', () => post({ type: 'agents:new', kind: action.kind }));
+    button.addEventListener('click', () =>
+      action.kind === 'bot' ? post({ type: 'bot:new' }) : post({ type: 'agents:new', kind: action.kind }),
+    );
     actionsRow.appendChild(button);
   }
   agentsRail.appendChild(actionsRow);
@@ -6025,6 +6145,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
   }
   if (incoming?.type === 'agents:state') {
     agentsRailItems = incoming.agents;
+    botsRailItems = incoming.bots ?? [];
     renderAgentsRail();
     renderReview();
     return;
