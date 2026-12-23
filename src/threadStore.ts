@@ -134,6 +134,31 @@ export class ThreadStore {
     return this.persist(thread);
   }
 
+  /** Drop the native session binding (Edit & Rewind → fresh/forked session). */
+  clearNativeSession(threadId: string): void {
+    this.update(threadId, (t) => {
+      t.nativeSessionId = undefined;
+    });
+  }
+
+  /**
+   * Edit & Rewind: keep only messages BEFORE the `userOrdinal`-th user message
+   * (0-based among user-role messages). The target prompt is re-sent by the host.
+   */
+  truncateFromUserMessage(threadId: string, userOrdinal: number): void {
+    this.update(threadId, (t) => {
+      let seen = -1;
+      const cut = t.messages.findIndex((m) => {
+        if (m.role !== 'user') return false;
+        seen += 1;
+        return seen === userOrdinal;
+      });
+      if (cut < 0) return;
+      t.messages = t.messages.slice(0, cut);
+      t.updatedAt = new Date().toISOString();
+    });
+  }
+
   bindNativeSession(threadId: string, nativeSessionId: string | undefined): void {
     if (!nativeSessionId) {
       return;

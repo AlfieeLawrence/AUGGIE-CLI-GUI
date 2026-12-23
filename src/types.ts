@@ -143,7 +143,8 @@ export type SettingsOp =
   | 'checkCliUpdate'
   | 'updateCli'
   | 'dismissCliUpdate'
-  | 'setChatFontSize';
+  | 'setChatFontSize'
+  | 'resetSpend';
 
 export interface ReviewFile {
   path: string;
@@ -293,6 +294,8 @@ export interface SettingsView {
   cliShowUpdateBadge?: boolean;
   /** Sidebar chat font size in px (clamped 10–18). */
   chatFontSize?: number;
+  /** Estimated-spend card payload (this month / workspace / last month). */
+  spend?: import('./spendLedger').SpendView;
 }
 
 /** Interactive approval prompt — independent of step-card classification. */
@@ -585,6 +588,25 @@ export type WebviewToHostMessage =
   | { type: 'worktree:new' }
   | { type: 'history:browse' }
   | { type: 'bubble:editFork'; text: string; threadId?: string; userIndex?: number }
+  | {
+      /** User clicked Edit & Rewind on a message — host replies with rewind:state. */
+      type: 'rewind:request';
+      threadId?: string;
+      turnId: string;
+      userIndex?: number;
+      text: string;
+    }
+  | {
+      /** Confirmed inline edit card — restore files (optional) + resend edited prompt. */
+      type: 'rewind:confirm';
+      threadId?: string;
+      turnId: string;
+      userIndex?: number;
+      text: string;
+      restoreFiles: boolean;
+      attachedFiles?: string[];
+    }
+  | { type: 'rewind:cancel'; threadId?: string }
   | { type: 'plan:toggle'; enabled: boolean; tabId?: string }
   | { type: 'plan:approve'; tabId?: string }
   | { type: 'view:ready' }
@@ -1014,7 +1036,28 @@ export type HostToWebviewMessage =
       tabId: string;
       callId: string;
       images: Array<{ filePath: string; uri: string }>;
-    };
+    }
+  | {
+      /** Monthly/session spend rollup for the Settings Estimated Spend card. */
+      type: 'spend:state';
+      spend: import('./spendLedger').SpendView;
+    }
+  | {
+      /** Response to rewind:request — drives the inline edit card on the user bubble. */
+      type: 'rewind:state';
+      threadId?: string;
+      turnId: string;
+      userIndex?: number;
+      /** Files modified in turns >= target (restore candidates). */
+      files: ReviewFile[];
+      /** Other open tabs that also touched these paths (cross-tab warning). */
+      overlappingTabs: Array<{ tabId: string; title: string; paths: string[] }>;
+      /** True when the target is the first user turn (fresh session, no fork needed). */
+      isFirstTurn: boolean;
+      /** True when a session jsonl fork-point could keep earlier turns in context. */
+      canForkSession: boolean;
+    }
+  | { type: 'rewind:clear'; threadId?: string };
 
 export interface AgentRailItem {
   id: string;

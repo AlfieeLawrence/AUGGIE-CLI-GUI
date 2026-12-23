@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { acpLog } from './acpLog';
-import { toReviewKey } from './pathCanonical';
+import { absFromReviewKey, toReviewKey } from './pathCanonical';
 import { AcpTransport, isVirtualAutoModel, type AcpTransportHandlers } from './acpTransport';
 import { readOnlyToolsArg } from './auggieArgs';
 import { TabSessionManager } from './tabSessionManager';
@@ -312,6 +312,7 @@ import { ThreadStore, type SyncedJsonlStat, type ThreadMessageAttachment, type T
 import type {
   HostToWebviewMessage,
   PendingApproval,
+  ReviewFile,
   SettingsView,
   SlashCommandView,
   ThreadSummary,
@@ -327,8 +328,19 @@ import {
   applyUndoSelectedLinesToAfter,
 } from './diffHunks';
 import { bindReviewDiagLogger, logReviewBaselineEvent } from './reviewDiag';
-import { normalizeRel, toWorkspaceRel, type TrackedChange } from './reviewTracker';
+import { lineDiffStats, normalizeRel, toWorkspaceRel, type TrackedChange } from './reviewTracker';
 import { WorkspaceReview } from './workspaceReview';
+import {
+  SpendLedgerStore,
+  sessionSpendUsd,
+  workspaceKeyFor,
+} from './spendLedger';
+import {
+  restoreCheckpointedFiles,
+  rewindRestorePlan,
+  turnKeysFromMessages,
+  type RewindFs,
+} from './turnRewind';
 
 function normalizeReviewRel(uriPath: string): string {
   return normalizeRel(uriPath.replace(/^\//, ''));
@@ -500,6 +512,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private pendingSelectionAttachments: SelectionAttachment[] = [];
   constructor(private readonly context: vscode.ExtensionContext) {
     this.threads = new ThreadStore(context);
+    this.spendLedger = new SpendLedgerStore(
+      path.join(context.globalStorageUri.fsPath, 'spend-ledger.json'),
+    );
     this.router = new CrossVendorModelRouter(this.catalog, () => this.readRouterRuntimeConfig());
     this.terminals.setStopHandler(() => {
       void this.transport.stop();
@@ -1647,6 +1662,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (sessionId) {
           this.tabSessions.setSessionId(threadId, sessionId);
           this.threads.bindNativeSession(threadId, sessionId);
+          this.hydrateSpendCostForTab(threadId);
         }
         if (threadId === this.activeThreadId) {
           this.activeSessionId = sessionId ?? this.activeSessionId;
@@ -2528,6 +2544,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'bubble:editFork':
           await this.editAndFork(msg.text, msg.threadId, msg.userIndex);
           break;
+        case 'rewind:request':
+          await this.handleRewindRequest(msg);
+          break;
+        case 'rewind:confirm':
+          await this.handleRewindConfirm(msg);
+          break;
+        case 'rewind:cancel':
+          this.pendingRewinds.delete(msg.threadId || this.activeThreadId || '');
+          this.post({ type: 'rewind:clear', threadId: msg.threadId || this.activeThreadId });
+          break;
         case 'plan:toggle':
           await this.setPlanMode(msg.tabId || this.activeThreadId, msg.enabled);
           break;
@@ -3219,8 +3245,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.tabMcpEdits.set(path.resolve(absolute).toLowerCase(), { tabId: threadId, at: Date.now() });
         }
       }
+      const finishedEditKeys = [...turn.editPaths];
       await this.attributeReview(threadId, async () => {
-        await this.review?.endTurn([...turn.editPaths]);
+        await this.review?.endTurn(finishedEditKeys);
+        // Per-turn pre-edit snapshots for Edit & Rewind (turnKey → path → before).
+        if (finishedEditKeys.length && turn.turnId) {
+          const baselines = await this.review?.exportTurnBaselines(finishedEditKeys);
+          if (baselines?.size) {
+            const entries = [...baselines.entries()]
+              .map(([p, b]) => ({
+                path: p,
+                before:
+                  b === 'skip' ? undefined : b.existed ? (b.content ?? '') : null,
+              }))
+              .filter(
+                (e): e is { path: string; before: string | null } =>
+                  e.before !== undefined,
+              );
+            this.tabSessions.recordTurnCheckpoints(threadId, turn.turnId, entries);
+          }
+        }
       });
       turn.editPaths.clear();
       const nativeId = tabTransport.nativeSessionId;
@@ -3300,6 +3344,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             outputTokens: turnOutput,
           })
         : undefined;
+      // Persistent spend ledger — verified pricing only (undefined cost skips).
+      if (nativeId && estimatedCostUsd != null) {
+        this.spendLedger.recordTurn({
+          sessionId: nativeId,
+          workspaceKey: workspaceKeyFor(
+            this.tabSessions.getState(threadId)?.workspaceRoot || this.workspaceRoot(),
+          ),
+          estimatedUsd: estimatedCostUsd,
+          inputTokens: turnInput,
+          cachedInputTokens: turnCached,
+          outputTokens: turnOutput,
+        });
+        this.postSpendState();
+      }
       if (memory && usageTotals) {
         memory.previousUsage = {
           input: usageTotals.input,
@@ -4381,6 +4439,290 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  // ─── Edit & Rewind ────────────────────────────────────────────────────────
+  // auggie --acp has no mid-thread rewind: we truncate the UI timeline, roll
+  // files back to per-turn snapshots, then either fork the session jsonl at the
+  // target user message (turn N>1, context preserved) or start fresh (turn 1 /
+  // no jsonl). See handleRewindConfirm.
+
+  private readonly pendingRewinds = new Map<
+    string,
+    { turnId: string; userIndex: number; originalText: string }
+  >();
+
+  private rewindTargetInfo(
+    thread: ThreadRecord | DraftThreadRecord,
+    turnId: string,
+    userIndex: number | undefined,
+  ): { ordinal: number; turnKey: string; orderedKeys: string[]; targetIndex: number } | undefined {
+    const messages = thread.messages;
+    const orderedKeys = turnKeysFromMessages(messages);
+    let ordinal = -1;
+    let turnKey = '';
+    // Prefer the explicit turnId; fall back to the user-message ordinal.
+    if (turnId) {
+      let seen = 0;
+      for (const m of messages) {
+        if (m.role !== 'user') continue;
+        if (m.turnId === turnId) {
+          ordinal = seen;
+          turnKey = turnId;
+          break;
+        }
+        seen += 1;
+      }
+    }
+    if (ordinal < 0 && userIndex !== undefined) {
+      let seen = 0;
+      for (const m of messages) {
+        if (m.role !== 'user') continue;
+        if (seen === userIndex) {
+          ordinal = seen;
+          turnKey = String(m.turnId || '');
+          break;
+        }
+        seen += 1;
+      }
+    }
+    if (ordinal < 0) return undefined;
+    return { ordinal, turnKey, orderedKeys, targetIndex: orderedKeys.indexOf(turnKey) };
+  }
+
+  private async handleRewindRequest(
+    msg: Extract<WebviewToHostMessage, { type: 'rewind:request' }>,
+  ): Promise<void> {
+    const threadId = msg.threadId || this.activeThreadId;
+    const thread = threadId ? this.resolveThread(threadId) : undefined;
+    if (!thread || !threadId) {
+      this.post({ type: 'rewind:clear', threadId });
+      return;
+    }
+    const info = this.rewindTargetInfo(thread, String(msg.turnId || ''), msg.userIndex);
+    if (!info) {
+      this.post({ type: 'rewind:clear', threadId });
+      return;
+    }
+    const { ordinal, turnKey, orderedKeys, targetIndex } = info;
+    this.pendingRewinds.set(threadId, {
+      turnId: turnKey,
+      userIndex: ordinal,
+      originalText: msg.text,
+    });
+
+    // Files touched in turns >= target → restore candidates.
+    const root =
+      this.tabSessions.getState(threadId)?.workspaceRoot || this.workspaceRoot() || '';
+    const plan = rewindRestorePlan(
+      this.tabSessions.getState(threadId)?.turnCheckpoints ?? new Map(),
+      orderedKeys,
+      turnKey,
+    );
+    const files: ReviewFile[] = [];
+    for (const [key, before] of plan) {
+      const abs = absFromReviewKey(root, key);
+      const external = path.isAbsolute(key) || /^[A-Za-z]:[\\/]/.test(key) || key.startsWith('/');
+      let after: string | null = null;
+      try {
+        const st = fs.statSync(abs);
+        if (st.isFile() && st.size <= 2 * 1024 * 1024) {
+          after = fs.readFileSync(abs, 'utf8');
+        }
+      } catch {
+        after = null;
+      }
+      const stats = lineDiffStats(before, after);
+      files.push({
+        path: key,
+        status: before == null ? 'added' : after == null ? 'deleted' : 'modified',
+        additions: stats.additions,
+        deletions: stats.deletions,
+        ...(external ? { external: true, absPath: abs } : {}),
+      });
+    }
+
+    // Cross-tab warning: other open tabs that also modified these paths.
+    const planPaths = new Set(plan.keys());
+    const overlappingTabs: Array<{ tabId: string; title: string; paths: string[] }> = [];
+    for (const s of this.tabSessions.listStates()) {
+      if (s.tabId === threadId) continue;
+      const paths = [...(s.changedFiles?.keys() ?? [])].filter((k) => planPaths.has(k));
+      if (paths.length) {
+        overlappingTabs.push({
+          tabId: s.tabId,
+          title: s.title || this.resolveThread(s.tabId)?.title || 'Another tab',
+          paths,
+        });
+      }
+    }
+
+    // Fork-at-turn is possible when a native jsonl exists and truncates cleanly.
+    const sessionId = resumeTargetForThread(thread.nativeSessionId);
+    const jsonlPath = sessionId ? findSessionJsonlPath(sessionId) : undefined;
+    let canForkSession = false;
+    if (targetIndex > 0 && jsonlPath && fs.existsSync(jsonlPath)) {
+      try {
+        canForkSession = Boolean(
+          truncateSessionBeforeUserMessage(
+            fs.readFileSync(jsonlPath, 'utf8'),
+            msg.text,
+            ordinal,
+          ),
+        );
+      } catch {
+        canForkSession = false;
+      }
+    }
+
+    this.post({
+      type: 'rewind:state',
+      threadId,
+      turnId: turnKey,
+      userIndex: ordinal,
+      files,
+      overlappingTabs,
+      isFirstTurn: targetIndex <= 0,
+      canForkSession,
+    });
+  }
+
+  private async handleRewindConfirm(
+    msg: Extract<WebviewToHostMessage, { type: 'rewind:confirm' }>,
+  ): Promise<void> {
+    const threadId = msg.threadId || this.activeThreadId;
+    const thread = threadId ? this.resolveThread(threadId) : undefined;
+    const pending = threadId ? this.pendingRewinds.get(threadId) : undefined;
+    this.pendingRewinds.delete(threadId || '');
+    if (!thread || !threadId) {
+      this.post({ type: 'rewind:clear', threadId });
+      return;
+    }
+    if (this.isTabBusy(threadId)) {
+      this.post({
+        type: 'error:banner',
+        message: 'Wait for the current response to finish before rewinding.',
+        recoverable: true,
+      });
+      this.post({ type: 'rewind:clear', threadId });
+      return;
+    }
+    const info = this.rewindTargetInfo(
+      thread,
+      pending?.turnId || String(msg.turnId || ''),
+      pending?.userIndex ?? msg.userIndex,
+    );
+    if (!info) {
+      this.post({ type: 'rewind:clear', threadId });
+      return;
+    }
+    const { ordinal, turnKey, orderedKeys, targetIndex } = info;
+    const originalText = pending?.originalText ?? msg.text;
+
+    // 1) Roll files touched in turns >= target back to their pre-target state.
+    const plan = rewindRestorePlan(
+      this.tabSessions.getState(threadId)?.turnCheckpoints ?? new Map(),
+      orderedKeys,
+      turnKey,
+    );
+    if (msg.restoreFiles && plan.size) {
+      const root =
+        this.tabSessions.getState(threadId)?.workspaceRoot || this.workspaceRoot() || '';
+      const rewindFs: RewindFs = {
+        exists: (abs) => fs.existsSync(abs),
+        write: (abs, content) => {
+          fs.mkdirSync(path.dirname(abs), { recursive: true });
+          fs.writeFileSync(abs, content, 'utf8');
+        },
+        unlink: (abs) => fs.unlinkSync(abs),
+        mkdirp: (dir) => fs.mkdirSync(dir, { recursive: true }),
+      };
+      const result = restoreCheckpointedFiles(
+        plan,
+        (key) => absFromReviewKey(root, key),
+        rewindFs,
+      );
+      if (result.failed.length) {
+        acpLog.warn('rewind file restore failures', { threadId, failed: result.failed });
+      }
+      // Recompute review entries against restored disk content (net-zero clears).
+      await this.attributeReview(threadId, async () => {
+        for (const key of plan.keys()) {
+          await this.review?.recomputeFile(absFromReviewKey(root, key));
+        }
+      });
+      this.persistReviewOwner();
+    }
+    this.tabSessions.pruneTurnCheckpoints(threadId, orderedKeys, turnKey);
+
+    // 2) Truncate the visible timeline to just before the target user message.
+    const isDraft = this.draftThread?.id === threadId;
+    if (isDraft && this.draftThread) {
+      let seen = -1;
+      const cut = this.draftThread.messages.findIndex((m) => {
+        if (m.role !== 'user') return false;
+        seen += 1;
+        return seen === ordinal;
+      });
+      if (cut >= 0) this.draftThread.messages = this.draftThread.messages.slice(0, cut);
+      this.draftThread.nativeSessionId = undefined;
+    } else {
+      this.threads.truncateFromUserMessage(threadId, ordinal);
+      this.threads.clearNativeSession(threadId);
+    }
+    this.tabSessions.setSessionId(threadId, undefined);
+    if (threadId === this.activeThreadId) {
+      this.activeSessionId = undefined;
+      this.estimatedCostLabel = undefined;
+      this.sessionTotals = undefined;
+      this.sessionTotalsLabel = undefined;
+    }
+    this.usageByTab.delete(threadId);
+    const shown = this.resolveThread(threadId);
+    if (shown) {
+      this.post({ type: 'thread:show', thread: this.toThreadSummary(shown), freshContext: false });
+    }
+    this.pushThreads();
+    this.post({ type: 'rewind:clear', threadId });
+
+    // 3) Respawn the tab transport: fork the truncated jsonl (turn N>1) or fresh.
+    let forkFrom: string | undefined;
+    if (targetIndex > 0) {
+      const sessionId = resumeTargetForThread(thread.nativeSessionId);
+      const jsonlPath = sessionId ? findSessionJsonlPath(sessionId) : undefined;
+      if (jsonlPath && fs.existsSync(jsonlPath)) {
+        const truncated = truncateSessionBeforeUserMessage(
+          fs.readFileSync(jsonlPath, 'utf8'),
+          originalText,
+          ordinal,
+        );
+        if (truncated) {
+          const dir = path.join(this.context.globalStorageUri.fsPath, 'fork-points');
+          fs.mkdirSync(dir, { recursive: true });
+          forkFrom = path.join(dir, `rewind-${Date.now()}.jsonl`);
+          fs.writeFileSync(forkFrom, truncated, 'utf8');
+        }
+      }
+    }
+    try {
+      const options = this.buildTabTransportOptions(threadId);
+      options.forkFrom = forkFrom;
+      await this.tabSessions.softRestart(threadId, options);
+    } catch (err) {
+      acpLog.warn('rewind transport restart failed', {
+        threadId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    // 4) Dispatch the edited prompt as a normal turn (never mutate user text).
+    await this.handleSend({
+      type: 'turn:send',
+      text: msg.text,
+      attachedFiles: msg.attachedFiles ?? [],
+      tabId: threadId,
+      submitId: `rewind-${Date.now()}`,
+    });
+  }
+
   private async runGit(args: string[], cwd: string): Promise<string> {
     const { execFile } = await import('child_process');
     return new Promise((resolve) => {
@@ -4602,6 +4944,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private readonly orgDisabledKey = 'auggieChat.orgDisabledModels';
+  /** Persistent per-session + monthly spend ledger (globalStorage, atomic writes). */
+  private readonly spendLedger: SpendLedgerStore;
   private estimatedCostLabel: string | undefined;
   /** Context and cost shown for each tab, so switching tabs never shows another tab's usage. */
   private readonly usageByTab = new Map<
@@ -4646,6 +4990,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.contextBreakdown = saved?.contextBreakdown;
     this.sessionTotals = saved?.sessionTotals;
     this.sessionTotalsLabel = saved?.sessionTotalsLabel;
+    this.hydrateSpendCostForTab(tabId);
+  }
+
+  /**
+   * Fill the session-cumulative cost label from the spend ledger when the tab has
+   * no fresher in-memory value (session resume / tab restore / window reload).
+   * Forked sessions have no ledger row → stay blank until their first turn records.
+   */
+  private hydrateSpendCostForTab(tabId: string | undefined): void {
+    if (!tabId || this.estimatedCostLabel) return;
+    const thread = this.resolveThread(tabId);
+    const sessionId =
+      resumeTargetForThread(thread?.nativeSessionId) ??
+      resumeTargetForThread(this.tabSessions.getState(tabId)?.sessionId);
+    const usd = sessionSpendUsd(this.spendLedger.load(), sessionId);
+    if (usd == null) return;
+    this.estimatedCostLabel = formatEstimatedCost(usd);
   }
 
   private readOrgDisabled(): OrgDisabledRecord[] {
@@ -6930,8 +7291,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       chatFontSize: clampChatFontSize(
         cfg.get<number>('chatFontSize') ?? CHAT_FONT_SIZE_DEFAULT,
       ),
+      spend: this.spendLedger.view({ workspaceKey: workspaceKeyFor(root) }),
       ...this.cliStatusFields(),
     };
+  }
+
+  /** Push the spend card payload whenever the Settings view (or panel) may be open. */
+  private postSpendState(): void {
+    this.post({
+      type: 'spend:state',
+      spend: this.spendLedger.view({ workspaceKey: workspaceKeyFor(this.workspaceRoot()) }),
+    });
   }
 
   private cliStatusFields(): Pick<
@@ -7166,6 +7536,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       case 'setChatFontSize': {
         const next = clampChatFontSize(msg.value);
         await updateExtConfigIfChanged('chatFontSize', next);
+        break;
+      }
+      case 'resetSpend': {
+        this.spendLedger.resetMonths();
+        this.postSpendState();
         break;
       }
       case 'setDefaultEffort': {

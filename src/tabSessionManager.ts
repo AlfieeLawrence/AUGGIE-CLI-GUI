@@ -13,6 +13,11 @@ import {
   touchActivity,
   type TabSessionState,
 } from './tabSession';
+import {
+  pruneTurnCheckpoints,
+  recordTurnCheckpoints,
+  type TurnCheckpoints,
+} from './turnRewind';
 
 export class TabSessionManager {
   private readonly states = new Map<string, TabSessionState>();
@@ -199,8 +204,44 @@ export class TabSessionManager {
     this.states.set(tabId, {
       ...s,
       changedFiles: new Map(),
+      turnCheckpoints: new Map(),
       filesChangedExpanded: false,
     });
+  }
+
+  /** Merge one finished turn's per-path pre-edit snapshots into the rewind ledger. */
+  recordTurnCheckpoints(
+    tabId: string,
+    turnKey: string,
+    entries: ReadonlyArray<{ path: string; before: string | null }>,
+  ): void {
+    const s = this.states.get(tabId);
+    if (!s || !entries.length) return;
+    this.states.set(tabId, {
+      ...s,
+      turnCheckpoints: recordTurnCheckpoints(s.turnCheckpoints, turnKey, entries),
+    });
+  }
+
+  /** Drop checkpoints for turns >= target after an Edit & Rewind. */
+  pruneTurnCheckpoints(
+    tabId: string,
+    orderedTurnKeys: readonly string[],
+    targetTurnKey: string,
+  ): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, {
+      ...s,
+      turnCheckpoints: pruneTurnCheckpoints(s.turnCheckpoints, orderedTurnKeys, targetTurnKey),
+    });
+  }
+
+  /** Replace the whole checkpoint map (e.g. after disk rehydrate). */
+  setTurnCheckpoints(tabId: string, checkpoints: TurnCheckpoints): void {
+    const s = this.states.get(tabId);
+    if (!s) return;
+    this.states.set(tabId, { ...s, turnCheckpoints: checkpoints });
   }
 
   /**

@@ -10,6 +10,8 @@ import type { ActiveTask } from './activeTasks';
 import type { BackgroundAgentRecord } from './backgroundAgent';
 import type { ChangedFileRecord } from './changeMonitor';
 import { emptyChangedFiles } from './changeMonitor';
+import type { TurnCheckpoints } from './turnRewind';
+import { emptyTurnCheckpoints } from './turnRewind';
 import type { QueueState } from './queueState';
 import { clearQueue } from './queueState';
 import type { PermissionPreset } from './permissions';
@@ -70,6 +72,11 @@ export interface TabSessionState {
    * Never seeded from another tab or from workspace-wide git status.
    */
   changedFiles: Map<string, ChangedFileRecord>;
+  /**
+   * Per-turn pre-edit file snapshots for Edit & Rewind:
+   * turnKey → review path → content before that turn's first edit (null = absent).
+   */
+  turnCheckpoints: TurnCheckpoints;
   /** Change-monitor drawer open state. Collapsed until the user expands it. */
   filesChangedExpanded: boolean;
   /** Last user/agent activity for idle hibernation. */
@@ -127,6 +134,7 @@ export function createTabSessionState(input: {
     liveTaskExpanded: false,
     backgroundAgents: new Map(),
     changedFiles: emptyChangedFiles(),
+    turnCheckpoints: emptyTurnCheckpoints(),
     filesChangedExpanded: false,
     lastActivityAt: Date.now(),
     hibernated: false,

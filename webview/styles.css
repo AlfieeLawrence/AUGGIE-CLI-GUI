@@ -136,12 +136,13 @@ button, select, textarea, input {
 .flat-icon:hover { background: var(--surface-hover) !important; color: var(--text-primary); }
 .icon-btn .update-dot {
   position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 8px;
-  height: 8px;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--vscode-notificationsWarningIcon-foreground, #cca700);
+  box-shadow: 0 0 0 1.5px var(--vscode-sideBar-background, transparent);
   pointer-events: none;
 }
 .icon-btn.has-update { opacity: 1; }
@@ -1245,12 +1246,17 @@ button, select, textarea, input {
 }
 .msg.user .msg-actions {
   position: absolute;
-  top: 8px;
+  bottom: 6px;
   right: 8px;
   display: none;
-  gap: 4px;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 4px;
+  background: var(--vscode-sideBar-background, transparent);
 }
-.msg.user:hover .msg-actions { display: inline-flex; }
+.msg.user:hover .msg-actions,
+.msg.user:focus-within .msg-actions { display: inline-flex; }
+.msg.user.rewind-open .msg-actions { display: none; }
 .msg.user .msg-attach-chips {
   display: flex;
   flex-wrap: wrap;
@@ -4045,6 +4051,184 @@ input:focus-visible,
 .assistant-footer .retry-stronger:focus-visible {
   outline: 1px solid var(--border-subtle);
   outline-offset: 2px;
+}
+
+/* Unified ghost action buttons (assistant footer + message bubbles). */
+.act-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--vscode-descriptionForeground, var(--text-muted));
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.act-btn svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.act-btn:hover {
+  background: var(--vscode-toolbar-hoverBackground, var(--surface-hover));
+  color: var(--vscode-foreground, var(--text-primary));
+}
+.act-btn:focus-visible {
+  outline: 1px solid var(--border-subtle);
+  outline-offset: 1px;
+}
+
+/* Edit & Rewind inline card on a user bubble. */
+.rewind-card {
+  margin-top: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--vscode-panel-border);
+  border-radius: 6px;
+  background: var(--vscode-input-background);
+}
+.rewind-card-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--vscode-foreground);
+}
+.rewind-input {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 48px;
+  padding: 6px 8px;
+  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
+  border-radius: 4px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font: inherit;
+  font-size: 12px;
+}
+.rewind-input:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, var(--border-subtle));
+  outline-offset: 0;
+}
+.rewind-restore {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  cursor: pointer;
+}
+.rewind-files {
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
+  opacity: 0.8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rewind-warn {
+  font-size: 11px;
+  color: var(--vscode-notificationsWarningIcon-foreground, #cca700);
+}
+.rewind-note {
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
+}
+.rewind-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.rewind-save {
+  height: 24px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 4px;
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  font-size: 11px;
+  cursor: pointer;
+}
+.rewind-save:hover { background: var(--vscode-button-hoverBackground); }
+.rewind-save:focus-visible,
+.rewind-cancel:focus-visible {
+  outline: 1px solid var(--border-subtle);
+  outline-offset: 1px;
+}
+.rewind-cancel {
+  height: 24px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+  cursor: pointer;
+}
+.rewind-cancel:hover {
+  background: var(--vscode-toolbar-hoverBackground);
+  color: var(--vscode-foreground);
+}
+
+/* Estimated Spend card (Settings). */
+.spend-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.spend-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 12px;
+}
+.spend-label { color: var(--vscode-foreground); }
+.spend-value {
+  color: var(--vscode-foreground);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.spend-meta {
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
+}
+.spend-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.spend-note {
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
+}
+.spend-reset {
+  border: none;
+  background: transparent;
+  color: var(--vscode-textLink-foreground);
+  font-size: 10px;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+.spend-reset:hover { text-decoration: underline; }
+.spend-reset:focus-visible {
+  outline: 1px solid var(--border-subtle);
+  outline-offset: 1px;
 }
 
 .session-stats-table {

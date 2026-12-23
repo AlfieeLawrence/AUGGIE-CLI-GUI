@@ -154,7 +154,7 @@ describe('v3.1.0 activity block wiring', () => {
     assert.match(ui, /'files-changed-link'/);
     assert.match(ui, /'assistant-footer-meta'/);
     // Copy still copies the raw final Markdown of the response.
-    assert.match(ui, /'response-copy', 'Copy'/);
+    assert.match(ui, /'response-copy act-btn'/);
     assert.match(ui, /node\.dataset\.rawMarkdown = text/);
   });
 

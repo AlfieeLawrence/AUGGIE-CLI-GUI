@@ -275,8 +275,11 @@ const ICONS = {
   pencil: '<svg viewBox="0 0 16 16"><path d="M3 12.5 12.5 3l1.5 1.5L4.5 14H3z"/></svg>',
   external: '<svg viewBox="0 0 16 16"><path d="M6 3.5h6.5V10"/><path d="M12.5 3.5 4 12"/></svg>',
   upload: '<svg viewBox="0 0 16 16"><path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7"/><path d="M3.5 13.5h9"/></svg>',
+  // Proper 8-tooth cog: ring body + center hole + stubby teeth (stroke style).
   gearStroke:
-    '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.4v1.6M8 12v1.6M2.4 8h1.6M12 8h1.6M4 4l1.1 1.1M10.9 10.9 12 12M12 4l-1.1 1.1M5.1 10.9 4 12"/></svg>',
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="4"/><circle cx="8" cy="8" r="1.6"/><path d="M11.5 8h1.5M10.48 10.48l1.06 1.06M8 11.5v1.5M5.52 10.48l-1.06 1.06M4.5 8H3M5.52 5.52l-1.06-1.06M8 4.5V3M10.48 5.52l1.06-1.06" stroke-width="1.9"/></svg>',
+  retry:
+    '<svg viewBox="0 0 16 16"><path d="M13.6 8a5.6 5.6 0 1 1-1.7-4"/><path d="M13.8 2.4v3h-3"/></svg>',
 };
 
 function fileKindIcon(kind: 'image' | 'file'): string {
@@ -377,6 +380,8 @@ const state = {
   mcp: [] as McpServer[],
   mcpWarning: undefined as string | undefined,
   settings: undefined as SettingsView | undefined,
+  /** Latest spend:state payload (mirrors settings.spend; survives settings closes). */
+  spendView: undefined as import('../src/spendLedger').SpendView | undefined,
   historyOpen: false,
   mcpOpen: false,
   settingsOpen: false,
@@ -1815,7 +1820,7 @@ function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
       if (message.role === 'user') {
         lastUserAt = Date.parse(message.at) || lastUserAt;
         const attachments = (message as { attachments?: AttachmentChip[] }).attachments;
-        appendUserMessage(message.text, attachments);
+        appendUserMessage(message.text, attachments, { turnId: message.turnId });
       } else {
         const msgAt = Date.parse(message.at) || 0;
         const durationMs =
@@ -1855,12 +1860,17 @@ function appendUserMessage(
     kind?: 'image' | 'file';
     ephemeral?: boolean;
   }>,
+  opts?: { turnId?: string },
 ): HTMLDivElement {
   hideEmptyState();
   const node = el('div', 'msg user') as HTMLDivElement;
+  if (opts?.turnId) node.dataset.turnId = opts.turnId;
   const body = el('div', 'user-body', text);
   const actionsRow = el('div', 'msg-actions');
-  const copy = iconBtn('Copy', ICONS.copy);
+  const copy = iconBtn('Copy message', ICONS.copy);
+  copy.classList.add('msg-act');
+  copy.setAttribute('aria-label', 'Copy message');
+  copy.innerHTML = ICONS.copy;
   copy.addEventListener('click', async (e) => {
     e.stopPropagation();
     try {
@@ -1868,17 +1878,26 @@ function appendUserMessage(
     } catch {
       // ignore
     }
+    copy.innerHTML = ICONS.check;
+    copy.title = 'Copied';
+    window.setTimeout(() => {
+      copy.innerHTML = ICONS.copy;
+      copy.title = 'Copy message';
+    }, 1500);
   });
-  const revert = iconBtn('Revert to input', ICONS.revert);
-  revert.addEventListener('click', (e) => {
+  const rewindBtn = iconBtn('Edit & Rewind', ICONS.pencil);
+  rewindBtn.classList.add('msg-act', 'msg-rewind');
+  rewindBtn.setAttribute('aria-label', 'Edit & Rewind this message');
+  rewindBtn.innerHTML = ICONS.pencil;
+  rewindBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    textarea.value = text;
-    autosize();
-    textarea.focus();
+    requestRewindForBubble(node, text, attachments);
   });
-  const editFork = iconBtn('Edit & Fork', ICONS.pencil);
-  editFork.classList.add('msg-edit-fork');
-  editFork.addEventListener('click', (e) => {
+  const forkBtn = iconBtn('Fork to new tab', ICONS.fork);
+  forkBtn.classList.add('msg-act', 'msg-edit-fork');
+  forkBtn.setAttribute('aria-label', 'Fork to a new tab');
+  forkBtn.innerHTML = ICONS.fork;
+  forkBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     const userBubbles = [...transcript.querySelectorAll('.msg.user')];
     const userIndex = userBubbles.indexOf(node);
@@ -1889,7 +1908,7 @@ function appendUserMessage(
       userIndex: userIndex >= 0 ? userIndex : undefined,
     });
   });
-  actionsRow.append(copy, revert, editFork);
+  actionsRow.append(copy, rewindBtn, forkBtn);
   node.append(body, actionsRow);
   if (attachments?.length) {
     const chips = el('div', 'msg-attach-chips');
@@ -1919,6 +1938,151 @@ function appendUserMessage(
   transcript.appendChild(node);
   maybeAutoScrollTranscript();
   return node;
+}
+
+// ── Edit & Rewind ──────────────────────────────────────────────────────────
+
+type RewindCardContext = {
+  threadId: string;
+  turnId: string;
+  userIndex: number;
+  text: string;
+  attachedFiles: string[];
+};
+
+/** Context captured at rewind:request time — used when rewind:state arrives. */
+let pendingRewindCtx: RewindCardContext | undefined;
+
+function requestRewindForBubble(
+  node: HTMLElement,
+  text: string,
+  attachments?: Array<{ filePath?: string; path?: string }>,
+): void {
+  const userBubbles = [...transcript.querySelectorAll<HTMLElement>('.msg.user')];
+  const userIndex = userBubbles.indexOf(node);
+  const ctx: RewindCardContext = {
+    threadId: state.activeThreadId || '',
+    turnId: node.dataset.turnId || '',
+    userIndex: userIndex >= 0 ? userIndex : 0,
+    text,
+    attachedFiles: (attachments || [])
+      .map((a) => a.filePath || a.path || '')
+      .filter(Boolean),
+  };
+  pendingRewindCtx = ctx;
+  post({
+    type: 'rewind:request',
+    threadId: ctx.threadId || undefined,
+    turnId: ctx.turnId,
+    userIndex: ctx.userIndex,
+    text: ctx.text,
+  });
+}
+
+function closeRewindCard(): void {
+  const card = transcript.querySelector('.rewind-card');
+  card?.closest('.msg.user')?.classList.remove('rewind-open');
+  card?.remove();
+  pendingRewindCtx = undefined;
+}
+
+function openRewindCard(
+  msg: Extract<HostToWebviewMessage, { type: 'rewind:state' }>,
+): void {
+  if (!msg.threadId || msg.threadId !== state.activeThreadId) return;
+  closeRewindCard();
+  const bubbles = [...transcript.querySelectorAll<HTMLElement>('.msg.user')];
+  let node: HTMLElement | undefined;
+  if (msg.turnId) {
+    node = bubbles.find((b) => b.dataset.turnId === msg.turnId);
+  }
+  if (!node && msg.userIndex != null) node = bubbles[msg.userIndex];
+  if (!node) return;
+
+  const ctx = pendingRewindCtx;
+  const card = el('div', 'rewind-card');
+  card.appendChild(el('div', 'rewind-card-title', 'Edit & Rewind'));
+
+  const input = el('textarea', 'rewind-input') as HTMLTextAreaElement;
+  input.value = ctx?.text ?? '';
+  input.rows = 3;
+  input.setAttribute('aria-label', 'Edit message');
+  card.appendChild(input);
+
+  if (ctx?.attachedFiles.length) {
+    card.appendChild(
+      el('div', 'rewind-note', `${ctx.attachedFiles.length} attachment(s) will be re-sent.`),
+    );
+  }
+
+  let restore: HTMLInputElement | undefined;
+  if (msg.files.length) {
+    const row = el('label', 'rewind-restore');
+    restore = el('input') as HTMLInputElement;
+    restore.type = 'checkbox';
+    restore.checked = true;
+    row.appendChild(restore);
+    row.appendChild(
+      el(
+        'span',
+        '',
+        `Restore ${msg.files.length} file${msg.files.length === 1 ? '' : 's'} modified from this turn onward`,
+      ),
+    );
+    card.appendChild(row);
+    const names = msg.files.slice(0, 5).map((f) => f.path).join(', ');
+    card.appendChild(
+      el(
+        'div',
+        'rewind-files',
+        names + (msg.files.length > 5 ? ` +${msg.files.length - 5} more` : ''),
+      ),
+    );
+  }
+
+  if (msg.overlappingTabs.length) {
+    const titles = msg.overlappingTabs.map((t) => t.title).join(', ');
+    card.appendChild(
+      el('div', 'rewind-warn', `Also modified by: ${titles}`),
+    );
+  }
+
+  const note = msg.isFirstTurn
+    ? 'Rewind to the first message — starts a fresh session.'
+    : msg.canForkSession
+      ? 'Keeps earlier turns in Auggie context.'
+      : 'Starts a fresh Auggie context from here.';
+  card.appendChild(el('div', 'rewind-note', note));
+
+  const actions = el('div', 'rewind-actions');
+  const save = el('button', 'rewind-save', 'Save & Rewind') as HTMLButtonElement;
+  save.type = 'button';
+  const cancel = el('button', 'rewind-cancel', 'Cancel') as HTMLButtonElement;
+  cancel.type = 'button';
+  cancel.addEventListener('click', () => {
+    post({ type: 'rewind:cancel', threadId: msg.threadId });
+    closeRewindCard();
+  });
+  save.addEventListener('click', () => {
+    post({
+      type: 'rewind:confirm',
+      threadId: msg.threadId,
+      turnId: msg.turnId,
+      userIndex: msg.userIndex,
+      text: input.value,
+      restoreFiles: Boolean(restore?.checked),
+      attachedFiles: ctx?.attachedFiles,
+    });
+    closeRewindCard();
+  });
+  actions.append(save, cancel);
+  card.appendChild(actions);
+
+  node.classList.add('rewind-open');
+  node.appendChild(card);
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+  card.scrollIntoView({ block: 'nearest' });
 }
 
 function modelLabelFor(id: string | undefined): string {
@@ -1958,10 +2122,11 @@ function formatClockTime(iso: string | undefined): string {
 function addResponseCopyButton(node: HTMLElement): void {
   const actions = assistantFooter(node).querySelector('.assistant-footer-actions') as HTMLElement;
   if (actions.querySelector('.response-copy')) return;
-  const copy = el('button', 'response-copy', 'Copy') as HTMLButtonElement;
+  const copy = el('button', 'response-copy act-btn') as HTMLButtonElement;
   copy.type = 'button';
   copy.title = 'Copy the full response as Markdown';
   copy.setAttribute('aria-label', 'Copy the full response');
+  copy.innerHTML = `${ICONS.copy}<span class="act-label">Copy</span>`;
   copy.addEventListener('click', async (event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -1971,9 +2136,11 @@ function addResponseCopyButton(node: HTMLElement): void {
     } catch {
       post({ type: 'clipboard:write', text });
     }
-    copy.textContent = 'Copied ✓';
+    copy.innerHTML = `${ICONS.check}<span class="act-label">Copied</span>`;
+    copy.title = 'Copied';
     window.setTimeout(() => {
-      copy.textContent = 'Copy';
+      copy.innerHTML = `${ICONS.copy}<span class="act-label">Copy</span>`;
+      copy.title = 'Copy the full response as Markdown';
     }, 1500);
   });
   actions.prepend(copy);
@@ -1982,8 +2149,11 @@ function addResponseCopyButton(node: HTMLElement): void {
 function ensureRetryStronger(node: HTMLElement): void {
   const actions = assistantFooter(node).querySelector('.assistant-footer-actions') as HTMLElement;
   if (actions.querySelector('.retry-stronger')) return;
-  const retry = el('button', 'retry-stronger', 'Retry stronger') as HTMLButtonElement;
+  const retry = el('button', 'retry-stronger act-btn') as HTMLButtonElement;
   retry.type = 'button';
+  retry.title = 'Retry with a stronger model';
+  retry.setAttribute('aria-label', 'Retry stronger');
+  retry.innerHTML = `${ICONS.retry}<span class="act-label">Retry stronger</span>`;
   retry.addEventListener('click', () => {
     post({ type: 'turn:retryStronger', tabId: state.activeThreadId });
   });
@@ -4457,6 +4627,60 @@ function makePillToggle(
   return btn;
 }
 
+function fmtSpendUsd(usd: number): string {
+  return `$${(Number.isFinite(usd) ? usd : 0).toFixed(2)}`;
+}
+
+/** Paint the Estimated Spend card rows (also used for live spend:state patches). */
+function paintSpendCard(
+  card: HTMLElement,
+  spend: import('../src/spendLedger').SpendView,
+): void {
+  card.innerHTML = '';
+  const allRow = el('div', 'spend-row');
+  allRow.append(
+    el('span', 'spend-label', 'This month (all workspaces)'),
+    el('span', 'spend-value', fmtSpendUsd(spend.totalUsd)),
+  );
+  card.appendChild(allRow);
+  if (spend.workspaceUsd != null) {
+    const wsRow = el('div', 'spend-row');
+    wsRow.append(
+      el('span', 'spend-label', 'This month (this workspace)'),
+      el('span', 'spend-value', fmtSpendUsd(spend.workspaceUsd)),
+    );
+    card.appendChild(wsRow);
+  }
+  const metaBits = [spend.resetsLabel];
+  if (spend.lastMonthLabel && spend.lastMonthTotalUsd != null) {
+    metaBits.push(`${spend.lastMonthLabel}: ${fmtSpendUsd(spend.lastMonthTotalUsd)}`);
+  }
+  card.appendChild(el('div', 'spend-meta', metaBits.join(' · ')));
+  const foot = el('div', 'spend-foot');
+  foot.appendChild(
+    el('span', 'spend-note', 'Estimated from verified models-guide.md rates.'),
+  );
+  const reset = el('button', 'spend-reset', 'Reset') as HTMLButtonElement;
+  reset.type = 'button';
+  reset.title = 'Clear monthly totals (session costs are kept)';
+  reset.addEventListener('click', () => {
+    if (reset.dataset.armed !== '1') {
+      reset.dataset.armed = '1';
+      reset.textContent = 'Sure?';
+      window.setTimeout(() => {
+        reset.dataset.armed = '';
+        reset.textContent = 'Reset';
+      }, 3000);
+      return;
+    }
+    reset.dataset.armed = '';
+    reset.textContent = 'Reset';
+    post({ type: 'settings:action', op: 'resetSpend' });
+  });
+  foot.appendChild(reset);
+  card.appendChild(foot);
+}
+
 function renderSettingsPanel(): void {
   captureSettingsScroll();
   settingsPanel.innerHTML = '';
@@ -4494,6 +4718,19 @@ function renderSettingsPanel(): void {
   if (projectWarn) {
     body.appendChild(el('div', 'panel-warn muted', projectWarn));
   }
+
+  // ── ESTIMATED SPEND ──────────────────────────────────────────────────────
+  body.appendChild(el('div', 'settings-section-title', 'Estimated Spend'));
+  const spendBlock = el('div', 'settings-block');
+  const spendCard = el('div', 'spend-card') as HTMLDivElement;
+  spendCard.id = 'spend-card';
+  if (state.spendView) {
+    paintSpendCard(spendCard, state.spendView);
+  } else {
+    spendCard.appendChild(el('div', 'settings-note', 'Loading spend…'));
+  }
+  spendBlock.appendChild(spendCard);
+  body.appendChild(spendBlock);
 
   // ── GENERAL ──────────────────────────────────────────────────────────────
   body.appendChild(el('div', 'settings-section-title', 'General'));
@@ -6210,6 +6447,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         routerExcludedModels: healed.excludedModels,
         routerExcludedVendors: healed.excludedVendors,
       };
+      if (msg.settings?.spend) state.spendView = msg.settings.spend;
       if (typeof msg.settings?.chatFontSize === 'number') {
         applyChatFontSize(msg.settings.chatFontSize);
       }
@@ -6249,6 +6487,22 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       renderModelOptions();
       break;
     }
+    case 'spend:state': {
+      state.spendView = msg.spend;
+      if (state.settings) state.settings = { ...state.settings, spend: msg.spend };
+      if (state.settingsOpen) {
+        const card = settingsPanel.querySelector('#spend-card');
+        if (card) paintSpendCard(card as HTMLElement, msg.spend);
+        else renderSettingsPanel();
+      }
+      break;
+    }
+    case 'rewind:state':
+      openRewindCard(msg);
+      break;
+    case 'rewind:clear':
+      closeRewindCard();
+      break;
     case 'thread:show':
       if (!state.threads.some((t) => t.id === msg.thread.id)) {
         state.threads = [msg.thread, ...state.threads];

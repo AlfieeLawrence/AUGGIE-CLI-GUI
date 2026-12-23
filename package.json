@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Fast, credit-efficient Cursor/Copilot-style GUI wrapper for the Auggie CLI 1.x. The extension owns UI + warm ACP transport; Auggie owns sessions, history, indexing, rules, and MCP.",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -12,7 +12,9 @@
     "vscode": "^1.100.0",
     "node": ">=22"
   },
-  "extensionKind": ["workspace"],
+  "extensionKind": [
+    "workspace"
+  ],
   "categories": [
     "AI",
     "Chat",
@@ -255,7 +257,11 @@
         "auggieChat.diffViewMode": {
           "type": "string",
           "default": "inherit",
-          "enum": ["inherit", "inline", "sideBySide"],
+          "enum": [
+            "inherit",
+            "inline",
+            "sideBySide"
+          ],
           "enumDescriptions": [
             "Respect the user's VS Code diffEditor.renderSideBySide preference",
             "Prefer inline (unified) diff when opening Change Tracker reviews",
@@ -277,13 +283,17 @@
         "auggieChat.routerExcludedModels": {
           "type": "array",
           "default": [],
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "description": "Model ids (full or short) excluded from Auto routing. Manual selection still works."
         },
         "auggieChat.routerExcludedVendors": {
           "type": "array",
           "default": [],
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "description": "Vendors excluded from Auto routing and the composer picker (anthropic, openai, google, xai, deepseek, zhipu, prism)."
         },
         "auggieChat.routerInclude500k": {
@@ -311,7 +321,16 @@
         "auggieChat.defaultEffort": {
           "type": "string",
           "default": "",
-          "enum": ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
+          "enum": [
+            "",
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "enumDescriptions": [
             "Use ~/.augment/settings.json (defaultThinkingLevel / reasoningEffortPreferences)",
             "Off",
@@ -327,14 +346,28 @@
         "auggieChat.thinkingEffort": {
           "type": "string",
           "default": "",
-          "enum": ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
+          "enum": [
+            "",
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
           "description": "Deprecated alias for auggieChat.defaultEffort.",
           "deprecationMessage": "Use auggieChat.defaultEffort instead."
         },
         "auggieChat.permissionPreset": {
           "type": "string",
           "default": "interactive_plus",
-          "enum": ["assisted", "interactive_plus", "strict", "autopilot"],
+          "enum": [
+            "assisted",
+            "interactive_plus",
+            "strict",
+            "autopilot"
+          ],
           "enumDescriptions": [
             "Native Auggie allows for workspace file ops; ask on bash and MCP (clear prompt if Auggie still asks)",
             "Workspace file ops + safe shell auto-allow; always ask on MCP, git mutations, and unattached external paths",
@@ -346,14 +379,23 @@
         "auggieChat.defaultPermissionMode": {
           "type": "string",
           "default": "interactive_plus",
-          "enum": ["assisted", "interactive_plus", "strict", "autopilot"],
+          "enum": [
+            "assisted",
+            "interactive_plus",
+            "strict",
+            "autopilot"
+          ],
           "description": "Alias for auggieChat.permissionPreset — seeds new tabs only; never overwrites an open tab's composer mode.",
           "deprecationMessage": "Use auggieChat.permissionPreset instead."
         },
         "auggie.notifyOnBackgroundEvents": {
           "type": "string",
           "default": "approvals",
-          "enum": ["off", "approvals", "all"],
+          "enum": [
+            "off",
+            "approvals",
+            "all"
+          ],
           "enumDescriptions": [
             "Do not show background notifications",
             "Notify when a background tab or sub-agent needs permission",
@@ -380,7 +422,10 @@
         "auggieChat.discoverWorkspaces": {
           "type": "string",
           "default": "off",
-          "enum": ["off", "auto"],
+          "enum": [
+            "off",
+            "auto"
+          ],
           "enumDescriptions": [
             "Only the open VS Code workspace folders are passed to Auggie",
             "Pass --discover-workspaces so Auggie can discover nearby workspaces"
@@ -389,19 +434,25 @@
         },
         "auggieChat.extraRules": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "default": [],
           "description": "Additional rule files passed to each tab's Auggie process (--rule)."
         },
         "auggieChat.extraSkills": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "default": [],
           "description": "Additional skill paths passed to each tab's Auggie process (--skill)."
         },
         "auggieChat.pluginDirs": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "default": [],
           "description": "Plugin directories passed to each tab's Auggie process (--plugin-dir)."
         },
@@ -410,26 +461,42 @@
           "default": {},
           "additionalProperties": {
             "type": "string",
-            "enum": ["T0", "T1", "T2", "T3", "excluded"]
+            "enum": [
+              "T0",
+              "T1",
+              "T2",
+              "T3",
+              "excluded"
+            ]
           },
           "description": "Map of modelId to Auto tier: T0, T1, T2, T3, or excluded."
         },
         "auggie.autoRouting.excludeModels": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "default": [],
           "description": "Model ids excluded from Auto routing."
         },
         "auggie.autoRouting.newModelsMode": {
           "type": "string",
           "default": "off",
-          "enum": ["off", "heuristic"],
+          "enum": [
+            "off",
+            "heuristic"
+          ],
           "description": "How Auto treats live models missing from ~/.augment/models-guide.md. off: exclude them from Auto until reviewed. heuristic: classify them into T0-T3 and include them. Without a guide, heuristics are used either way."
         },
         "auggie.autoRouting.preferredFamily": {
           "type": "string",
           "default": "auto",
-          "enum": ["auto", "claude", "gpt", "gemini"],
+          "enum": [
+            "auto",
+            "claude",
+            "gpt",
+            "gemini"
+          ],
           "description": "Preferred model family for Auto routing."
         },
         "auggie.enforceCliAskPermissions": {

@@ -184,7 +184,10 @@
     "src/activeTasks.ts",
     "src/liveTaskView.ts",
     "src/backgroundAgent.ts",
-    "src/subagentOutputTail.ts"
+    "src/subagentOutputTail.ts",
+    "src/spendLedger.ts",
+    "src/turnRewind.ts",
+    "src/v320.test.ts"
   ],
   "exclude": [],
   "compilerOptions": {

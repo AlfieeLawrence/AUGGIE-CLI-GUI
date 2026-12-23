@@ -115,6 +115,11 @@ export class WorkspaceReview {
   /** Paths dirty/untracked at turn start — never fall back to `git show HEAD:` for these. */
   private readonly preTurnDirty = new Set<string>();
   /**
+   * Whether each preTurnBaseline path existed before the turn (false ⇒ created
+   * this turn ⇒ Edit & Rewind deletes it). Set wherever preTurnBaseline is set.
+   */
+  private readonly preTurnExisted = new Map<string, boolean>();
+  /**
    * Canonical review keys present at turn start (recursive workspace walk).
    * End-turn walk adds any missing regular files (new dirs / subagent creates).
    */
@@ -177,6 +182,7 @@ export class WorkspaceReview {
     this.activeTurn = true;
     this.preTurnBaseline.clear();
     this.preTurnDirty.clear();
+    this.preTurnExisted.clear();
     this.turnStartFiles.clear();
     this.dirtyConflictNotified.clear();
     await this.capturePreTurnBaseline();
@@ -255,6 +261,43 @@ export class WorkspaceReview {
   }
 
   /**
+   * Resolve each edited review key to its pre-turn state for Edit & Rewind.
+   * `content: null` ⇒ the file did not exist before the turn (restore deletes it).
+   * `'skip'` ⇒ no trustworthy pre-turn snapshot (binary/untracked edge) — leave untouched.
+   */
+  async exportTurnBaselines(
+    keys: readonly string[],
+  ): Promise<Map<string, { existed: boolean; content: string | null } | 'skip'>> {
+    const out = new Map<string, { existed: boolean; content: string | null } | 'skip'>();
+    for (const key of keys) {
+      const k = normalizeRel(key);
+      if (this.preTurnDirty.has(k)) {
+        if (this.preTurnBaseline.has(k)) {
+          const existed = this.preTurnExisted.get(k) ?? true;
+          out.set(k, { existed, content: existed ? this.preTurnBaseline.get(k)! : null });
+        } else {
+          out.set(k, 'skip'); // dirty but unreadable (binary/too large)
+        }
+        continue;
+      }
+      const ref = toReviewKey(this.workspaceRoot, k, this.workspaceRoot);
+      if (ref?.external) {
+        out.set(k, 'skip'); // external path never snapshotted — cannot verify
+        continue;
+      }
+      if (!this.turnStartFiles.has(k)) {
+        // Absent from the turn-start index ⇒ created during this turn.
+        out.set(k, { existed: false, content: null });
+        continue;
+      }
+      // Existed at turn start and was clean ⇒ git HEAD is the pre-turn content.
+      const head = await gitShow(this.workspaceRoot, k);
+      out.set(k, head != null ? { existed: true, content: head } : 'skip');
+    }
+    return out;
+  }
+
+  /**
    * Advance or drop the frozen turn snapshot when Keep resolves a file so a later
    * watcher cannot resurrect against the old `1c90eb44`-style pre-turn body.
    */
@@ -266,11 +309,13 @@ export class WorkspaceReview {
     if (cleared) {
       this.preTurnBaseline.delete(key);
       this.preTurnDirty.delete(key);
+      this.preTurnExisted.delete(key);
       return;
     }
     if (nextBaseline != null) {
       this.preTurnBaseline.set(key, nextBaseline);
       this.preTurnDirty.add(key);
+      this.preTurnExisted.set(key, true);
     }
   }
 
@@ -563,6 +608,7 @@ export class WorkspaceReview {
     this.tracker.clear();
     this.preTurnBaseline.clear();
     this.preTurnDirty.clear();
+    this.preTurnExisted.clear();
     this.turnStartFiles.clear();
     clearBeforeBaselines();
   }
@@ -610,6 +656,9 @@ export class WorkspaceReview {
     this.preTurnDirty.add(key);
     if (!this.preTurnBaseline.has(key) || opts?.baselineText != null) {
       this.preTurnBaseline.set(key, baseline ?? '');
+    }
+    if (existedBefore != null) {
+      this.preTurnExisted.set(key, existedBefore);
     }
 
     if (external) {
@@ -876,6 +925,7 @@ export class WorkspaceReview {
       // preTurnBaseline is ONLY for seeding NEW pending entries — never overwrites
       // an existing pending entry's baselineText, and never feeds auggie-before://.
       this.preTurnBaseline.set(key, content);
+      this.preTurnExisted.set(key, true);
     }
   }
 

@@ -202,10 +202,10 @@ describe('v3.0.1 adaptive Auto routing', () => {
 describe('v3.0.1 assistant footer and composer styles', () => {
   test('assistant responses have a full-response Copy button beside Retry stronger', () => {
     const ui = read('webview/main.ts');
-    assert.match(ui, /'response-copy', 'Copy'/);
+    assert.match(ui, /'response-copy act-btn'/);
     assert.match(ui, /navigator\.clipboard\.writeText\(text\)/);
     assert.match(ui, /type: 'clipboard:write'/);
-    assert.match(ui, /'Copied ✓'/);
+    assert.match(ui, /'Copied'/);
     assert.match(ui, /node\.dataset\.rawMarkdown = text/);
     assert.match(read('src/chatViewProvider.ts'), /vscode\.env\.clipboard\.writeText\(String\(msg\.text/);
   });
