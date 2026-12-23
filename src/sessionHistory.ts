@@ -127,6 +127,45 @@ function textFromBlocks(blocks: Array<Record<string, unknown>>): string {
     .trim();
 }
 
+function isToolCallBlock(b: Record<string, unknown>): boolean {
+  return /^(toolcall|tool_call|tooluse|tool_use)$/.test(String(b.type || '').toLowerCase());
+}
+
+/**
+ * Split an assistant entry's content blocks into intermediate narration notes
+ * (text emitted before/between tool calls) and the final answer segment
+ * (text after the last tool call). Mirrors the live ACP segmentation so a
+ * rehydrated transcript renders the same collapsed activity block.
+ */
+export function splitNarrationAroundTools(
+  blocks: Array<Record<string, unknown>>,
+): { notes: Array<{ text: string; beforeCallId?: string }>; finalText: string } {
+  const notes: Array<{ text: string; beforeCallId?: string }> = [];
+  const pending: string[] = [];
+  const toolCallIdOf = (b: Record<string, unknown>): string | undefined => {
+    const id = String(b.id ?? b.toolCallId ?? b.tool_call_id ?? b.callId ?? '').trim();
+    return id || undefined;
+  };
+  for (const b of blocks) {
+    if (isToolCallBlock(b)) {
+      // Narration buffered so far precedes THIS tool call.
+      const text = pending.join('\n\n').trim();
+      pending.length = 0;
+      if (text) {
+        const beforeCallId = toolCallIdOf(b);
+        notes.push({ text, ...(beforeCallId ? { beforeCallId } : {}) });
+      }
+      continue;
+    }
+    if (String(b.type || '').toLowerCase() === 'text') {
+      const text = String(b.text ?? b.content ?? '');
+      if (text) pending.push(text);
+    }
+  }
+  const finalText = pending.join('\n\n').trim();
+  return { notes, finalText };
+}
+
 function toolCallsFromBlocks(blocks: Array<Record<string, unknown>>): Array<{
   id: string;
   name: string;
@@ -237,8 +276,14 @@ export function branchToThreadMessages(branch: JsonlEntry[]): ThreadMessage[] {
     }
 
     if (role === 'assistant') {
-      const text = textFromBlocks(blocks);
       const tools = toolCallsFromBlocks(blocks);
+      let text = textFromBlocks(blocks);
+      let activityNotes: import('./turnActivity').ActivityNoteEntry[] | undefined;
+      if (tools.length) {
+        const split = splitNarrationAroundTools(blocks);
+        text = split.finalText || (split.notes.length ? '' : text);
+        if (split.notes.length) activityNotes = split.notes;
+      }
       const done: StepStatus = 'done';
       const steps: StepSummary[] = tools.map((t) =>
         sanitizeStepSummary({
@@ -258,6 +303,7 @@ export function branchToThreadMessages(branch: JsonlEntry[]): ThreadMessage[] {
         at,
         model,
         steps: steps.length ? steps : undefined,
+        ...(activityNotes ? { activityNotes } : {}),
       };
       const idx = messages.length;
       messages.push(msg);

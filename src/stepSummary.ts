@@ -283,6 +283,10 @@ export function summarizeSteps(steps: StepSummary[]): string {
       continue;
     }
     const kind = step.kind ?? classifyStepKind(step);
+    // Transient "Evaluating …" echoes are display noise, not real tools.
+    if (kind === 'other' && /^evaluating\b/i.test(String(step.label || '').trim())) {
+      continue;
+    }
     if (kind === 'command') {
       commands += 1;
     } else if (kind === 'edit') {

@@ -153,6 +153,8 @@
     "src/v302.test.ts",
     "src/v303.test.ts",
     "src/v303Review.test.ts",
+    "src/v310.test.ts",
+    "src/turnActivity.ts",
     "src/tabHandlers.ts",
     "src/acpChildWatch.ts",
     "src/turnStatePost.ts",

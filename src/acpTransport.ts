@@ -250,6 +250,18 @@ export class AcpTransport {
   private readonly toolCallCache = new ToolCallCache();
   /** Recent tool_call updates for correlating mismatched permission toolCallIds. */
   private readonly recentToolCalls: RecentToolCallHint[] = [];
+  /**
+   * toolCallId → display callId aliases. A permission card and its
+   * tool_call/tool_call_update stream can arrive under different ids; once
+   * correlated, every later update must keep updating the SAME step row.
+   */
+  private readonly stepCallIdAliases = new Map<string, string>();
+  /** Recently resolved approvals — lets late tool_call_updates find their step row. */
+  private readonly recentResolvedPermissions: Array<{
+    callId: string;
+    command?: string;
+    path?: string;
+  }> = [];
   private startGeneration = 0;
   private closed = false;
   private stderrTail = '';
@@ -693,6 +705,8 @@ export class AcpTransport {
       this.sessionAllowedTools.clear();
       this.toolCallCache.clear();
       this.recentToolCalls.length = 0;
+      this.stepCallIdAliases.clear();
+      this.recentResolvedPermissions.length = 0;
       this.options = {
         ...this.options,
         sessionId: undefined,
@@ -1393,6 +1407,14 @@ export class AcpTransport {
       return;
     }
     this.pendingPermissions.delete(callId);
+    this.recentResolvedPermissions.push({
+      callId,
+      command: pending.command,
+      path: pending.path,
+    });
+    while (this.recentResolvedPermissions.length > 8) {
+      this.recentResolvedPermissions.shift();
+    }
     this.handlers?.onPermissionResolved?.(callId);
     const escalation =
       decision === 'allow_for_session' ||
@@ -1442,6 +1464,10 @@ export class AcpTransport {
     command: string | undefined,
     filePath: string | undefined,
   ): string {
+    const alias = this.stepCallIdAliases.get(callId);
+    if (alias) {
+      return alias;
+    }
     if (this.pendingPermissions.has(callId)) {
       return callId;
     }
@@ -1452,7 +1478,24 @@ export class AcpTransport {
         Boolean(filePath) &&
         pending.path?.replace(/\\/g, '/') === filePath?.replace(/\\/g, '/');
       if (sameCommand || samePath) {
+        // Remember the mapping — after the approval resolves, later
+        // tool_call_update events under `callId` must keep updating the same
+        // step row instead of spawning a duplicate "Ran …" entry.
+        this.stepCallIdAliases.set(callId, pendingId);
         return pendingId;
+      }
+    }
+    // Approval already resolved — a late tool_call_update under a fresh id can
+    // still belong to that invocation; fold it into the same step row.
+    for (const resolved of this.recentResolvedPermissions) {
+      const sameCommand =
+        Boolean(command?.trim()) && resolved.command?.trim() === command?.trim();
+      const samePath =
+        Boolean(filePath) &&
+        resolved.path?.replace(/\\/g, '/') === filePath?.replace(/\\/g, '/');
+      if (sameCommand || samePath) {
+        this.stepCallIdAliases.set(callId, resolved.callId);
+        return resolved.callId;
       }
     }
     return callId;
@@ -1487,6 +1530,8 @@ export class AcpTransport {
     this.toolCallCache.clear();
     this.subagents.clear();
     this.recentToolCalls.length = 0;
+    this.stepCallIdAliases.clear();
+    this.recentResolvedPermissions.length = 0;
     try {
       await this.stop();
     } catch {
@@ -1505,6 +1550,8 @@ export class AcpTransport {
     this.cancelAllPendingPermissions();
     this.toolCallCache.clear();
     this.recentToolCalls.length = 0;
+    this.stepCallIdAliases.clear();
+    this.recentResolvedPermissions.length = 0;
     if (!client) {
       return;
     }

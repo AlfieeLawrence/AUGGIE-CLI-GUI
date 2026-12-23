@@ -1,7 +1,7 @@
 import { agentInlineLabel } from './backgroundAgent';
+import { visibleActivitySteps } from './turnActivity';
 import {
   classifyStepKind,
-  isSyntheticApprovalEcho,
   type StepKind,
   type StepSummary,
 } from './stepSummary';
@@ -53,13 +53,50 @@ function shortCommand(cmd: string | undefined): string {
   return line.length > 48 ? `${line.slice(0, 47)}…` : line;
 }
 
-function visibleSteps(steps: ReadonlyArray<StepSummary>): StepSummary[] {
-  return steps.filter(
-    (s) =>
-      !isSyntheticApprovalEcho(s.label) &&
-      !isSyntheticApprovalEcho(s.command) &&
-      s.status !== 'pending_approval',
-  );
+function normalizeCommandKey(step: StepSummary): string {
+  return String(step.command || step.label || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * tool_call + tool_call_update / terminal events for one invocation can arrive
+ * under different callIds — merge consecutive command rows that describe the
+ * same command into a single row that reflects the furthest-along status.
+ */
+function mergeDuplicateCommandSteps(list: StepSummary[]): StepSummary[] {
+  const out: StepSummary[] = [];
+  for (const step of list) {
+    const kind: StepKind = step.kind ?? classifyStepKind(step);
+    const prev = out[out.length - 1];
+    if (
+      kind === 'command' &&
+      prev &&
+      (prev.kind ?? classifyStepKind(prev)) === 'command' &&
+      normalizeCommandKey(prev) &&
+      normalizeCommandKey(prev) === normalizeCommandKey(step)
+    ) {
+      const statusRank = (s: StepSummary['status']) =>
+        s === 'error' ? 2 : s === 'done' ? 1 : 0;
+      const keep =
+        statusRank(step.status) > statusRank(prev.status) ? step : prev;
+      out[out.length - 1] = {
+        ...keep,
+        status:
+          prev.status === 'error' || step.status === 'error'
+            ? 'error'
+            : prev.status === 'done' || step.status === 'done'
+              ? 'done'
+              : 'running',
+        command: keep.command ?? prev.command ?? step.command,
+        terminalId: prev.terminalId ?? step.terminalId ?? keep.terminalId,
+      };
+      continue;
+    }
+    out.push(step);
+  }
+  return out;
 }
 
 /**
@@ -67,7 +104,7 @@ function visibleSteps(steps: ReadonlyArray<StepSummary>): StepSummary[] {
  * Groups consecutive reads / edits; keeps commands and agents as individual rows.
  */
 export function formatStepRows(steps: ReadonlyArray<StepSummary>): StepRowView[] {
-  const list = visibleSteps(steps);
+  const list = mergeDuplicateCommandSteps(visibleActivitySteps(steps));
   const rows: StepRowView[] = [];
   let i = 0;
   while (i < list.length) {

@@ -22,6 +22,10 @@ export interface ThreadMessage {
   routeProfile?: string;
   /** Display-only steps; never reinjected into prompts. */
   steps?: StepSummary[];
+  /** Intermediate narration sealed before tool calls — shown inside the collapsed activity block. */
+  activityNotes?: import('./turnActivity').ActivityNoteEntry[];
+  /** Estimated per-turn cost label for the response footer. */
+  costLabel?: string;
   /** User attachments — paths/metadata only (never base64). */
   attachments?: ThreadMessageAttachment[];
 }
@@ -45,6 +49,20 @@ export interface ThreadRecord {
 const STORAGE_KEY = 'auggieChat.uiThreads.v2';
 const MAX_THREADS = 40;
 const MAX_MESSAGES_PER_THREAD = 200;
+const MAX_ACTIVITY_NOTES = 24;
+const MAX_ACTIVITY_NOTE_CHARS = 2000;
+
+function sanitizeActivityNotes(
+  notes: ReadonlyArray<{ text: string; beforeCallId?: string }>,
+): Array<{ text: string; beforeCallId?: string }> {
+  return notes
+    .slice(-MAX_ACTIVITY_NOTES)
+    .map((n) => ({
+      text: String(n.text || '').slice(0, MAX_ACTIVITY_NOTE_CHARS),
+      ...(n.beforeCallId ? { beforeCallId: String(n.beforeCallId).slice(0, 200) } : {}),
+    }))
+    .filter((n) => n.text.trim());
+}
 
 /**
  * UI-only thread index (metadata + visible messages + native sessionId).
@@ -198,6 +216,8 @@ export class ThreadStore {
       routeReason?: string;
       routeProfile?: string;
       steps?: StepSummary[];
+      activityNotes?: import('./turnActivity').ActivityNoteEntry[];
+      costLabel?: string;
     },
   ): void {
     this.update(threadId, (t) => {
@@ -211,6 +231,12 @@ export class ThreadStore {
         if (meta?.routeReason != null) existing.routeReason = meta.routeReason;
         if (meta?.routeProfile != null) existing.routeProfile = meta.routeProfile;
         if (meta?.steps) existing.steps = sanitizeSteps(meta.steps);
+        if (meta?.activityNotes) {
+          existing.activityNotes = sanitizeActivityNotes(meta.activityNotes);
+        } else if (meta && 'activityNotes' in meta) {
+          delete existing.activityNotes;
+        }
+        if (meta?.costLabel != null) existing.costLabel = meta.costLabel;
       } else {
         t.messages.push({
           role: 'assistant',
@@ -222,6 +248,10 @@ export class ThreadStore {
           routeReason: meta?.routeReason,
           routeProfile: meta?.routeProfile,
           steps: meta?.steps ? sanitizeSteps(meta.steps) : undefined,
+          activityNotes: meta?.activityNotes
+            ? sanitizeActivityNotes(meta.activityNotes)
+            : undefined,
+          costLabel: meta?.costLabel,
         });
       }
       t.updatedAt = new Date().toISOString();

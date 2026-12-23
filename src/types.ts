@@ -208,6 +208,10 @@ export interface ThreadMessageView {
   routeProfile?: string;
   /** Display-only tool/command steps for this assistant turn (never sent to Auggie). */
   steps?: StepSummary[];
+  /** Intermediate narration shown inside the collapsed turn-activity block. */
+  activityNotes?: import('./turnActivity').ActivityNoteEntry[];
+  /** Estimated per-turn cost label (e.g. `~$0.012`) for the response footer. */
+  costLabel?: string;
   /** User-message attachment chips (disk paths + metadata only). */
   attachments?: MessageAttachmentView[];
 }

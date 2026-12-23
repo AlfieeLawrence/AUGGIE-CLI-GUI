@@ -342,6 +342,10 @@ const READ_ONLY_TABS_KEY = 'auggieChat.readOnlyTabs.v1';
 interface TabTurnCtx {
   turnId: string;
   assistant: string;
+  /** Text streamed since the last tool invocation — the final answer segment. */
+  narration: string;
+  /** Intermediate narration sealed before each new tool call (activity block). */
+  activityNotes: import('./turnActivity').ActivityNoteEntry[];
   steps: Map<string, StepSummary>;
   editPaths: Set<string>;
   hasAssistantText: boolean;
@@ -352,12 +356,16 @@ interface TabTurnCtx {
   effort?: string;
   routeReason?: string;
   routeProfile?: string;
+  /** Estimated per-turn cost label — filled in after usage totals refresh. */
+  costLabel?: string;
 }
 
 function newTabTurnCtx(turnId = ''): TabTurnCtx {
   return {
     turnId,
     assistant: '',
+    narration: '',
+    activityNotes: [],
     steps: new Map(),
     editPaths: new Set(),
     hasAssistantText: false,
@@ -1519,6 +1527,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           ctx.assistant = '';
         }
         ctx.assistant += delta;
+        ctx.narration += delta;
         if (delta.trim()) {
           ctx.hasAssistantText = true;
         }
@@ -2190,13 +2199,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const steps = [...ctx.steps.values()];
     if (!ctx.assistant.trim() && steps.length === 0) return;
     if (this.draftThread?.id === threadId) return;
-    this.threads.upsertAssistant(threadId, ctx.turnId, ctx.assistant, {
-      model: ctx.model,
-      effort: ctx.effort,
-      routeReason: ctx.routeReason,
-      routeProfile: ctx.routeProfile,
-      steps: steps.length ? steps : undefined,
-    });
+    this.threads.upsertAssistant(
+      threadId,
+      ctx.turnId,
+      ctx.narration.trim() || (ctx.activityNotes.length ? '' : ctx.assistant),
+      {
+        model: ctx.model,
+        effort: ctx.effort,
+        routeReason: ctx.routeReason,
+        routeProfile: ctx.routeProfile,
+        steps: steps.length ? steps : undefined,
+        activityNotes: ctx.activityNotes.length ? ctx.activityNotes : undefined,
+        costLabel: ctx.costLabel,
+      },
+    );
   }
 
   workspaceRoot(): string | undefined {
@@ -3295,6 +3311,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         usageTotals && (usageTotals.input > 0 || usageTotals.output > 0)
           ? formatEstimatedCost(sessionCostUsd)
           : undefined;
+      // Per-turn cost lands after the first finalize (usage refresh is later in
+      // finally) — stamp it on the ctx and re-finalize once so the footer shows
+      // the turn's own ~$cost, not the session-cumulative label below.
+      const perTurnCostLabel =
+        usageTotals && (usageTotals.input > 0 || usageTotals.output > 0)
+          ? formatEstimatedCost(estimatedCostUsd)
+          : undefined;
+      if (perTurnCostLabel && turn.turnId && turn.costLabel !== perTurnCostLabel) {
+        turn.costLabel = perTurnCostLabel;
+        this.finalizeAssistantTurn(threadId);
+      }
       if (this.activeThreadId === threadId) {
         this.estimatedCostLabel = turnCostLabel;
         this.saveUsageForTab(threadId);
@@ -3796,6 +3823,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       ...event,
       ...(imagePaths.length ? { imagePaths } : {}),
     });
+    // A brand-new tool invocation seals whatever narration streamed before it
+    // into the turn's activity block; the bubble keeps only the final segment.
+    if (!ctx.steps.has(step.callId) && ctx.narration.trim()) {
+      ctx.activityNotes.push({ text: ctx.narration.trim(), beforeCallId: step.callId });
+      ctx.narration = '';
+    }
     upsertStep(ctx.steps, step);
     if (step.kind === 'edit' && step.path) {
       this.trackEditedPath(step.path, ownerThreadId);
@@ -3918,14 +3951,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!ctx.assistant.trim() && steps.length === 0) {
       return;
     }
-    this.threads.upsertAssistant(threadId, ctx.turnId, ctx.assistant, {
-      model: ctx.model,
-      // Auto badges omit · effort unless thought_level was actually applied.
-      effort: ctx.effort,
-      routeReason: ctx.routeReason,
-      routeProfile: ctx.routeProfile,
-      steps: steps.length ? steps : undefined,
-    });
+    this.threads.upsertAssistant(
+      threadId,
+      ctx.turnId,
+      ctx.narration.trim() || (ctx.activityNotes.length ? '' : ctx.assistant),
+      {
+        model: ctx.model,
+        // Auto badges omit · effort unless thought_level was actually applied.
+        effort: ctx.effort,
+        routeReason: ctx.routeReason,
+        routeProfile: ctx.routeProfile,
+        steps: steps.length ? steps : undefined,
+        activityNotes: ctx.activityNotes.length ? ctx.activityNotes : undefined,
+        costLabel: ctx.costLabel,
+      },
+    );
     this.pushThreads();
     if (threadId === this.activeThreadId) {
       const thread = this.resolveThread(threadId);
@@ -5314,6 +5354,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           routeReason?: string;
           routeProfile?: string;
           steps?: StepSummary[];
+          activityNotes?: import('./turnActivity').ActivityNoteEntry[];
+          costLabel?: string;
         };
         this.threads.appendMessage(forked.id, {
           role: msg.role,
@@ -5325,6 +5367,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           routeReason: extra.routeReason,
           routeProfile: extra.routeProfile,
           steps: extra.steps,
+          activityNotes: extra.activityNotes,
+          costLabel: extra.costLabel,
         });
       }
     }

@@ -72,13 +72,13 @@ test('selectActiveBranch walks parentId from latest leaf and excludes stale bran
         role: 'assistant',
         model: 'claude-opus-5-5',
         content: [
-          { type: 'text', text: 'CLI reply' },
           {
             type: 'toolCall',
             id: 'tc1',
             name: 'bash',
             input: { command: 'echo hi' },
           },
+          { type: 'text', text: 'CLI reply' },
         ],
       },
     }),
