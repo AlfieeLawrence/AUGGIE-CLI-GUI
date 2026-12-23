@@ -183,7 +183,7 @@ describe('v3.0.3 review: Stop and background turn state', () => {
     assert.doesNotMatch(post, /this\.transport\.isTurning/);
     assert.match(post, /resolvePostedTurnStatus/);
     const stop = host.slice(host.indexOf("case 'turn:stop'"), host.indexOf("case 'agent:restart'"));
-    assert.ok(stop.indexOf("this.postTurnState('idle')") < stop.indexOf('tabTransport.stop()'));
+    assert.ok(stop.indexOf("this.postTurnState('idle')") < stop.indexOf('tabTransport.stopAndRecycle()'));
   });
 
   it('a background tab draining its queue cannot mark the visible idle tab running', () => {

@@ -6,6 +6,7 @@ import {
   isProcessAlive,
   shouldRetryClosedConnection,
   isClosedConnectionError as isConnectionFailure,
+  isTurnBusyError,
   type ProcessLivenessLike,
 } from './acpRecovery';
 import { bindChildProcessWatch, shouldNotifyChildDisconnect } from './acpChildWatch';
@@ -256,6 +257,8 @@ export class AcpTransport {
   private lastExitSignal: string | null | undefined;
   private turnSawOutput = false;
   private lastPromptError: string | undefined;
+  /** stopReason from the most recent session/prompt result ('cancelled', 'end_turn', …). */
+  private lastPromptStopReason: string | undefined;
   private lifecycleQueue: Promise<void> = Promise.resolve();
   private configOptions: SessionConfigOption[] = [];
   private terminals: TaskTerminalService | undefined;
@@ -277,6 +280,11 @@ export class AcpTransport {
 
   get isTurning(): boolean {
     return this.turning;
+  }
+
+  /** stopReason reported by the latest session/prompt ('cancelled' etc.). */
+  get lastStopReason(): string | undefined {
+    return this.lastPromptStopReason;
   }
 
   private childProcess(): (ProcessLivenessLike & {
@@ -1173,6 +1181,7 @@ export class AcpTransport {
     this.usageReportedThisTurn = false;
     this.turnSawOutput = false;
     this.lastPromptError = undefined;
+    this.lastPromptStopReason = undefined;
 
     let retries = 0;
     try {
@@ -1183,6 +1192,7 @@ export class AcpTransport {
             throw new Error('ACP connection closed');
           }
           const result = await this.client.prompt(text);
+          this.lastPromptStopReason = readPromptStopReason(result);
           this.logUsageProbe(result);
           this.ingestPromptUsage(result);
           if (!this.usageReportedThisTurn) {
@@ -1196,16 +1206,25 @@ export class AcpTransport {
         }
         if (!failure) break;
         if (this.cancelRequested || /cancel|abort/i.test(failure)) break;
-        if (
-          shouldRetryClosedConnection({
-            message: failure,
-            attempts: retries,
-            assistantOutput: this.turnSawOutput,
-            cancelled: this.cancelRequested,
-          })
-        ) {
+        // Spurious CLI ghost: auggie still thinks a previous turn is running.
+        // Recycle the process once (same 1-retry budget as a dropped connection).
+        const turnBusy = isTurnBusyError(failure);
+        const mayRetry = turnBusy
+          ? retries === 0 && !this.turnSawOutput
+          : shouldRetryClosedConnection({
+              message: failure,
+              attempts: retries,
+              assistantOutput: this.turnSawOutput,
+              cancelled: this.cancelRequested,
+            });
+        if (mayRetry) {
           retries += 1;
-          acpLog.warn('ACP connection closed before output; respawning once', { turnId, failure });
+          acpLog.warn(
+            turnBusy
+              ? 'CLI reported turn already in progress; respawning once'
+              : 'ACP connection closed before output; respawning once',
+            { turnId, failure },
+          );
           try {
             this.turning = false;
             await this.reconnect(opts?.expectedSessionId);
@@ -1303,6 +1322,63 @@ export class AcpTransport {
           this.handlers?.onError(`Stopped; failed to respawn ACP (${message}).`, true);
         }
       }
+    }
+
+    this.turning = false;
+    this.currentTurnId = null;
+    this.cancelRequested = false;
+    this.suppressDisconnectNotify = false;
+  }
+
+  /**
+   * User-interrupt Stop: send session/cancel and wait up to 1500ms for the
+   * in-flight session/prompt to settle. If the CLI ignores cancel (or is
+   * already dead), SIGTERM → SIGKILL the child and close the client WITHOUT
+   * respawning — the host hibernates the tab so the next send starts a clean
+   * `auggie --acp` attached to the same sessionId.
+   */
+  async stopAndRecycle(): Promise<void> {
+    this.cancelRequested = true;
+    this.suppressDisconnectNotify = true;
+    this.cancelAllPendingPermissions();
+
+    const pid = this.readChildPid();
+    if (!this.isAlive()) {
+      if (pid) killProcessTree(pid);
+      this.turning = false;
+      this.currentTurnId = null;
+      this.cancelRequested = false;
+      this.suppressDisconnectNotify = false;
+      return;
+    }
+
+    let cancelDone = false;
+    const cancelPromise = (async () => {
+      if (this.client) {
+        try {
+          await withTimeout(this.client.cancel(), 1500, 'Cancel');
+        } catch {
+          // settle check below decides whether the CLI is wedged
+        }
+      }
+      cancelDone = true;
+    })();
+
+    // Grace window: the in-flight session/prompt should settle after cancel.
+    await Promise.race([cancelPromise, sleep(1500)]);
+
+    if (!cancelDone || this.turning || !this.isAlive()) {
+      if (pid) {
+        killProcessTree(pid);
+        await sleep(1000);
+        escalateKillProcessTree(pid);
+      }
+      try {
+        await this.closeClient();
+      } catch {
+        // ignore
+      }
+      this.closed = true;
     }
 
     this.turning = false;
@@ -2357,6 +2433,20 @@ export class AcpTransport {
       });
     }
   }
+}
+
+function readPromptStopReason(result: unknown): string | undefined {
+  if (!result || typeof result !== 'object') {
+    return undefined;
+  }
+  const root = result as Record<string, unknown>;
+  const nested =
+    root.result && typeof root.result === 'object'
+      ? (root.result as Record<string, unknown>)
+      : undefined;
+  const value =
+    root.stopReason ?? nested?.stopReason ?? root.stop_reason ?? nested?.stop_reason;
+  return typeof value === 'string' ? value : undefined;
 }
 
 function flattenSelectValuesForLog(option: SessionConfigOption | undefined): string[] {

@@ -41,6 +41,11 @@ export function shouldRetryClosedConnection(input: {
   return isClosedConnectionError(input.message);
 }
 
+/** CLI-side ghost: auggie still believes a previous turn is running. */
+export function isTurnBusyError(message: string): boolean {
+  return /turn already in progress/i.test(message);
+}
+
 export function isCurrentTransportGeneration(eventGeneration: number, currentGeneration: number): boolean {
   return eventGeneration === currentGeneration;
 }

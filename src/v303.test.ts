@@ -27,6 +27,7 @@ import {
   vendorLabel,
 } from './routerExclusions';
 import { cliActionButton } from './settingsUi';
+import { computeMcpConfigHash } from './mcpRestart';
 import { createTabSessionState } from './tabSession';
 import {
   acceptQueueUpdate,
@@ -268,7 +269,7 @@ describe('v3.0.3 ACP connection recovery', () => {
       false,
     );
     const host = read('src/chatViewProvider.ts');
-    assert.match(host, /private resetTabAfterDisconnect[\s\S]*state\.isTurning = false;[\s\S]*type: 'streamEnded', tabId/);
+    assert.match(host, /private resetTabAfterDisconnect[\s\S]*this\.resetTurnState\(tabId\)[\s\S]*type: 'streamEnded', tabId/);
     assert.match(host, /this\.resetTabAfterDisconnect\(threadId\);\s*\}\s*void this\.drainQueueForTab\(threadId\);/);
   });
 
@@ -318,7 +319,7 @@ describe('v3.0.3 ACP connection recovery', () => {
     assert.match(stop.slice(deadCheck, stop.indexOf('const cancelPromise')), /this\.turning = false;[\s\S]*return;/);
     const host = read('src/chatViewProvider.ts');
     const hostStop = host.slice(host.indexOf("case 'turn:stop'"), host.indexOf("case 'agent:restart'"));
-    assert.ok(hostStop.indexOf("this.postTurnState('idle')") < hostStop.indexOf('tabTransport.stop()'));
+    assert.ok(hostStop.indexOf("this.postTurnState('idle')") < hostStop.indexOf('tabTransport.stopAndRecycle()'));
     assert.match(hostStop, /this\.resetTabAfterDisconnect\(stopId, \{ killChildren: true \}\)/);
   });
 
@@ -434,5 +435,108 @@ describe('v3.0.3 background queued send isolation', () => {
     assert.match(host, /threadId === this\.activeThreadId \? this\.pendingSelectionAttachments\.slice\(\) : \[\]/);
     assert.match(host, /this\.restoreActiveComposerPrefs\(threadId\);\s*this\.tabTurns\.set/);
     assert.doesNotMatch(host, /queueMicrotask\(\(\) => this\.queueDraining/);
+  });
+});
+
+describe('v3.0.3 MCP restart banner hardening', () => {
+  const mcpFn = () => {
+    const host = read('src/chatViewProvider.ts');
+    return host.slice(
+      host.indexOf('private async maybeHandleMcpChange'),
+      host.indexOf('private async handleSlashAction'),
+    );
+  };
+
+  it('requires a real mcpServers hash change before any banner or auto-restart', () => {
+    const fn = mcpFn();
+    const hashGate = fn.indexOf('mcpHashChanged(this.baselineMcpHash, currentHash)');
+    const decide = fn.indexOf('decideMcpRestart(');
+    assert.ok(hashGate >= 0, 'maybeHandleMcpChange must verify the MCP hash');
+    assert.ok(decide > hashGate, 'hash gate must precede decideMcpRestart');
+    assert.match(fn, /state\.mcpConfigDirty = false;/);
+  });
+
+  it('computeMcpConfigHash ignores unrelated settings keys and command strings', () => {
+    const base = { path: '/x/.augment/settings.json', kind: 'json' as const };
+    const hash = (content: string) => computeMcpConfigHash([{ ...base, content }]);
+    const a = hash(JSON.stringify({ mcpServers: { db: { command: 'pg' } }, theme: 'dark' }));
+    const b = hash(JSON.stringify({ mcpServers: { db: { command: 'pg' } }, theme: 'light' }));
+    const c = hash(
+      JSON.stringify({ mcpServers: { db: { command: 'pg' }, extra: { command: 'x' } }, theme: 'dark' }),
+    );
+    assert.equal(a, b);
+    assert.notEqual(a, c);
+  });
+
+  it('a user-interrupted turn shows only the passive banner, never Restart & Continue', () => {
+    const fn = mcpFn();
+    const interrupt = fn.indexOf('wasInterrupted');
+    assert.ok(interrupt >= 0, 'interrupt detection missing');
+    assert.match(fn, /lastStopReason === 'cancelled'/);
+    const branch = fn.slice(interrupt, fn.indexOf('decideMcpRestart('));
+    assert.match(branch, /message: 'MCP config changed · Restart Auggie CLI'/);
+    assert.match(branch, /external: true/);
+    assert.match(branch, /state\.mcpConfigDirty = false;/);
+    assert.match(branch, /state\.mcpExternalChange = true;/);
+    assert.match(branch, /return;/);
+    assert.doesNotMatch(branch, /Restart & Continue/);
+  });
+});
+
+describe('v3.0.3 ghost turn-lock fixes', () => {
+  it('single resetTurnState helper backs every turn-lock clear', () => {
+    const host = read('src/chatViewProvider.ts');
+    assert.match(host, /private resetTurnState\(tabId: string\): void/);
+    const reset = host.slice(
+      host.indexOf('private resetTabAfterDisconnect'),
+      host.indexOf('async ensureTabTransport'),
+    );
+    assert.match(reset, /this\.resetTurnState\(tabId\)/);
+    const send = host.slice(host.indexOf('private async handleSend'), host.indexOf('private async runSendTurn'));
+    assert.match(send, /this\.resetTurnState\(threadId\)/);
+    const turn = host.slice(host.indexOf('private async runSendTurn'), host.indexOf('private async maybeFailoverAndRetry'));
+    assert.match(turn, /this\.resetTurnState\(threadId\)/);
+  });
+
+  it('Stop recycles a stalled CLI after the grace window and hibernates the tab', () => {
+    const transport = read('src/acpTransport.ts');
+    const start = transport.indexOf('async stopAndRecycle(');
+    assert.ok(start >= 0, 'stopAndRecycle missing');
+    const recycle = transport.slice(start, transport.indexOf('resolvePermission(', start));
+    assert.match(recycle, /this\.client\.cancel\(\)/);
+    assert.match(recycle, /sleep\(1500\)/);
+    assert.match(recycle, /this\.turning/);
+    assert.match(recycle, /killProcessTree\(pid\)/);
+    assert.match(recycle, /escalateKillProcessTree\(pid\)/);
+    assert.match(recycle, /await this\.closeClient\(\)/);
+    assert.doesNotMatch(recycle, /respawn\(/);
+    const host = read('src/chatViewProvider.ts');
+    const stopCase = host.slice(host.indexOf("case 'turn:stop'"), host.indexOf("case 'agent:restart'"));
+    assert.match(stopCase, /stopAndRecycle\(\)/);
+    assert.match(stopCase, /pendingStops/);
+    assert.match(stopCase, /hibernate\(stopId\)/);
+    assert.match(host, /await pendingStop\.catch/);
+  });
+
+  it('a spurious CLI Turn already in progress respawns and retries at most once', () => {
+    const recovery = read('src/acpRecovery.ts');
+    assert.match(recovery, /isTurnBusyError[\s\S]*turn already in progress/i);
+    const transport = read('src/acpTransport.ts');
+    const send = transport.slice(
+      transport.indexOf('async sendTurn('),
+      transport.indexOf('cancelAllPendingPermissions(): void'),
+    );
+    assert.match(send, /isTurnBusyError\(failure\)/);
+    assert.match(send, /retries === 0 && !this\.turnSawOutput/);
+    assert.match(send, /await this\.reconnect\(opts\?\.expectedSessionId\)/);
+    assert.match(send, /await this\.ensureBoundForPrompt\(opts\?\.expectedSessionId\)/);
+    assert.match(send, /retries \+= 1;/);
+  });
+
+  it('ensureTabTransport recycles a stranded transport turn lock', () => {
+    const host = read('src/chatViewProvider.ts');
+    const ensure = host.slice(host.indexOf('async ensureTabTransport'), host.indexOf('private pushTabAttention'));
+    assert.match(ensure, /existing\.isTurning && state && !state\.isTurning/);
+    assert.match(ensure, /stopDead\(\)/);
   });
 });

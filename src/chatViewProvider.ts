@@ -398,6 +398,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readonly legacyTransport = new AcpTransport();
   /** In-flight per-tab ACP start (dedupes concurrent ensureTabTransport calls). */
   private readonly tabStartPromises = new Map<string, Promise<AcpTransport>>();
+  /** In-flight Stop recycle per tab — the next send waits so it never hits a zombie CLI turn. */
+  private readonly pendingStops = new Map<string, Promise<void>>();
   /** Per-tab in-flight turn bookkeeping (assistant text, steps, edit paths). */
   private readonly tabTurns = new Map<string, TabTurnCtx>();
   /** Tabs opened as read-only tasks (auggie --tools read,grep,find,ls). */
@@ -1680,7 +1682,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.pushQueueState(tabId);
       if (this.isTabTurning(tabId)) {
         const transport = this.tabSessions.getTransport(tabId);
-        this.tabSessions.setTurning(tabId, false);
+        this.resetTurnState(tabId);
         if (transport?.isAlive()) {
           void Promise.race([
             transport.stop(),
@@ -1758,12 +1760,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (effort !== undefined) this.activeEffort = effort;
   }
 
+  /**
+   * Single turn-lock reset for a tab. `state.isTurning` is the one source of
+   * truth for the send-lock and the UI streaming state — always cleared here,
+   * from try/finally, transport close/exit, and Stop, so the host lock can
+   * never be stranded while the UI shows idle.
+   */
+  private resetTurnState(tabId: string): void {
+    const state = this.tabSessions.getState(tabId);
+    if (state) state.isTurning = false;
+    this.tabSessions.setTurning(tabId, false);
+  }
+
   /** Reset a tab whose ACP process disconnected or whose turn failed. */
   private resetTabAfterDisconnect(tabId: string, opts?: { killChildren?: boolean }): void {
+    this.resetTurnState(tabId);
     const state = this.tabSessions.getState(tabId);
     if (!state) return;
-    state.isTurning = false;
-    this.tabSessions.setTurning(tabId, false);
     this.refreshTaskProcs(tabId);
     if (opts?.killChildren) {
       for (const task of state.liveTaskLedger.activeTasks.values()) {
@@ -1828,6 +1841,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const state = this.tabSessions.getState(threadId);
     const existing = this.tabSessions.getTransport(threadId);
     if (existing && state?.everSpawned && !state.hibernated) {
+      if (existing.isTurning && state && !state.isTurning) {
+        // Host already cleared the turn (Stop/disconnect) but the CLI never
+        // settled session/prompt — recycle the wedged process so the next send
+        // cannot hit a ghost 'Turn already in progress.'.
+        acpLog.warn('stranded ACP turn lock; recycling transport', { threadId });
+        await existing.stopDead();
+      }
       if (!existing.isAlive() && !existing.isTurning) {
         const sessionId =
           state.sessionId ||
@@ -2377,16 +2397,30 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               queueState.queuePaused = true;
               this.pushQueueState(stopId);
             }
-            this.tabSessions.setTurning(stopId, false);
+            this.resetTurnState(stopId);
             this.resetTabAfterDisconnect(stopId, { killChildren: true });
           }
           this.postTurnState('idle');
-          if (tabTransport) {
-            // Cancellation must not hold the composer while a dead process fails to answer.
-            const stopping = tabTransport.isAlive()
-              ? Promise.race([tabTransport.stop(), new Promise<void>((resolve) => setTimeout(resolve, 2500))])
-              : tabTransport.stopDead();
-            void stopping.catch(() => undefined);
+          if (tabTransport && stopId) {
+            // Graceful session/cancel first; a CLI that ignores it inside 1500ms
+            // is SIGTERM→SIGKILLed and the tab hibernated so the next send
+            // respawns a clean auggie --acp on the same sessionId.
+            const stopping = (async () => {
+              try {
+                if (tabTransport.isAlive()) await tabTransport.stopAndRecycle();
+                else await tabTransport.stopDead();
+                if (!tabTransport.isAlive()) {
+                  const st = this.tabSessions.getState(stopId);
+                  if (st && !st.hibernated) await this.tabSessions.hibernate(stopId);
+                }
+              } catch {
+                // Stop is best-effort; the turn lock is already cleared.
+              }
+            })();
+            this.pendingStops.set(stopId, stopping);
+            void stopping.finally(() => {
+              if (this.pendingStops.get(stopId) === stopping) this.pendingStops.delete(stopId);
+            });
           }
           if (stopId) {
             const stopped = this.tabSessions.getState(stopId);
@@ -2397,7 +2431,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             });
             ctx.editPaths.clear();
             this.finalizeAssistantTurn(stopId);
-            this.tabSessions.setTurning(stopId, false);
+            this.resetTurnState(stopId);
             this.sweepAndPushLiveTasks(stopId);
             await this.runPendingPlanRestart(stopId);
           }
@@ -2736,13 +2770,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.recordOutgoingUserMessage(threadId, msg);
       this.pendingUserRecord.add(threadId);
       this.clearTabErrorBanner(threadId);
+      // A Stop recycle may still be killing the wedged CLI — wait for it so the
+      // next prompt never collides with a zombie `session/prompt`.
+      const pendingStop = this.pendingStops.get(threadId);
+      if (pendingStop) await pendingStop.catch(() => undefined);
       tabTransport = await this.ensureTabTransport(threadId);
       if (!tabTransport.isAlive()) {
         const sessionId = this.resolveThread(threadId)?.nativeSessionId || this.tabSessions.getState(threadId)?.sessionId;
         await tabTransport.reconnect(sessionId);
       }
     } catch (err) {
-      this.tabSessions.setTurning(threadId, false);
+      this.resetTurnState(threadId);
       this.resetTabAfterDisconnect(threadId);
       this.pushTabAttention();
       this.sweepAndPushLiveTasks(threadId);
@@ -2752,7 +2790,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.runSendTurn(msg, threadId, tabTransport);
     } finally {
       // Safety net for early returns / throws (the happy path already cleared it).
-      this.tabSessions.setTurning(threadId, false);
+      this.resetTurnState(threadId);
       this.pushTabAttention();
       this.sweepAndPushLiveTasks(threadId);
       await this.runPendingPlanRestart(threadId);
@@ -3179,7 +3217,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         threadId,
         nativeId ?? this.resolveThread(threadId)?.nativeSessionId,
       );
-      this.tabSessions.setTurning(threadId, false);
+      this.resetTurnState(threadId);
       this.sweepAndPushLiveTasks(threadId);
       const memory = this.tabSessions.getState(threadId);
       if (memory) {
@@ -4993,6 +5031,39 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private async maybeHandleMcpChange(threadId: string): Promise<void> {
     const state = this.tabSessions.getState(threadId);
     if (!state?.mcpConfigDirty) return;
+    // Require a real mcpServers content-hash change — a tool/shell command that
+    // merely mentions settings.json (or edits non-MCP keys) must never raise
+    // the restart banner or trigger an auto-restart.
+    const currentHash = this.currentMcpHash();
+    if (this.baselineMcpHash === undefined) {
+      this.baselineMcpHash = currentHash;
+    }
+    if (!mcpHashChanged(this.baselineMcpHash, currentHash)) {
+      state.mcpConfigDirty = false;
+      state.mcpChangeFromTab = false;
+      state.mcpExternalChange = false;
+      state.mcpRestartWaitingForShells = false;
+      return;
+    }
+    // A user-interrupted turn never earns "Restart & Continue" — the user
+    // explicitly stopped the agent. Surface only the passive notice; the dirty
+    // flag clears now and the baseline is acknowledged on dismiss/restart, so
+    // it cannot reappear on later interrupts or tab switches.
+    const turnTransport = this.tabSessions.getTransport(threadId);
+    if (state.wasInterrupted || turnTransport?.lastStopReason === 'cancelled') {
+      state.mcpConfigDirty = false;
+      state.mcpChangeFromTab = false;
+      state.mcpExternalChange = true;
+      state.mcpRestartWaitingForShells = false;
+      this.post({
+        type: 'mcp:restartBanner',
+        tabId: threadId,
+        message: 'MCP config changed · Restart Auggie CLI',
+        canRestart: true,
+        external: true,
+      });
+      return;
+    }
     const shellRunning = [...state.liveTaskLedger.activeTasks.values()].some(
       (task) => task.status === 'running' && task.proc != null,
     ) || [...state.activeTasks.values()].some((task) => task.kind === 'shell');
