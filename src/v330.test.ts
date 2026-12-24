@@ -271,6 +271,16 @@ describe('v3.3.0 bot access enforcement (permissionPolicy + auggieArgs)', () => 
       }),
       undefined,
     );
+    // shell can't be path-verified → fail closed for subpaths bots
+    assert.ok(
+      botAccessBlockReason({
+        policy,
+        kind: 'bash',
+        toolName: 'bash',
+        title: 'Run npm run docs:build',
+        workspaceRoot: root,
+      }),
+    );
   });
 
   test('subpaths fails closed on symlink escape outside allowed paths', () => {

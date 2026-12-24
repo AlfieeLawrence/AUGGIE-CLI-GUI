@@ -8,6 +8,7 @@
 
 import type { BotConfig } from './botRegistry';
 import { normalizeWorkspacePath } from './botRegistry';
+import { stripDelegationDirectives } from './botDelegationDirective';
 
 export const BOT_DELEGATION_MAX_HOPS = 1;
 
@@ -87,7 +88,7 @@ export interface HandoffContext {
 
 /** Clip a handoff summary to a single readable line block. */
 export function clipHandoffSummary(text: string | undefined, max = 1200): string {
-  const flat = String(text || '').replace(/\s+$/g, '');
+  const flat = stripDelegationDirectives(text).replace(/\s+$/g, '');
   if (flat.length <= max) return flat.trim();
   return `${flat.slice(0, max - 1).trimEnd()}…`;
 }
@@ -109,6 +110,12 @@ export function buildHandoffMessage(target: Pick<BotConfig, 'name'>, ctx: Handof
   lines.push('', `Please continue from here as ${target.name}.`);
   return lines.join('\n');
 }
+
+export {
+  parseDelegationDirective,
+  stripDelegationDirectives,
+} from './botDelegationDirective';
+export type { DelegationDirective } from './botDelegationDirective';
 
 /** Bots eligible for a handoff/delegation pick in the current workspace. */
 export function eligibleDelegationTargets<T extends BotConfig>(

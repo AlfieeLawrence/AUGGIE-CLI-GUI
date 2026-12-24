@@ -1727,6 +1727,15 @@ export class AcpTransport {
       return { outcome: { outcome: 'cancelled' } };
     }
 
+    // MCP identity is needed by both the bot access gate and preset policy.
+    const mcpServers = listHomeMcpServerNames();
+    const mcpIdentity = formatMcpToolCall(merged as ToolCallSnapshot, {
+      toolName,
+      title,
+      kind,
+      mcpServers,
+    });
+
     // Named-bot access policy: read_only / subpaths fail closed before any
     // preset auto-allow or approval card can approve the mutation.
     const botBlock = botAccessBlockReason({
@@ -1736,6 +1745,9 @@ export class AcpTransport {
       title: String(title || ''),
       filePath: filePath || undefined,
       workspaceRoot: this.options?.workspaceRoot,
+      mcpServer: mcpIdentity?.server,
+      mcpTool: mcpIdentity?.tool,
+      rawInput: merged.rawInput,
     });
     if (botBlock) {
       if (deny) return { outcome: { outcome: 'selected', optionId: deny.optionId } };
@@ -1771,13 +1783,6 @@ export class AcpTransport {
       ? workspaceAllowedToolSet(listLocalToolPermissions(this.options.workspaceRoot))
       : undefined;
     const homeAllowed = workspaceAllowedToolSet(listHomeToolPermissions());
-    const mcpServers = listHomeMcpServerNames();
-    const mcpIdentity = formatMcpToolCall(merged as ToolCallSnapshot, {
-      toolName,
-      title,
-      kind,
-      mcpServers,
-    });
 
     // Path-gated Assisted / Interactive+ policy — evaluate AFTER merge.
     const auto = allow

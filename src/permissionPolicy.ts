@@ -281,6 +281,10 @@ export function botAccessBlockReason(input: {
   filePath?: string;
   workspaceRoot?: string;
   cwd?: string;
+  /** MCP identity when the call is an MCP tool (from formatMcpToolCall). */
+  mcpServer?: string;
+  mcpTool?: string;
+  rawInput?: unknown;
 }): string | undefined {
   const policy = input.policy;
   const access = policy?.access;
@@ -296,10 +300,34 @@ export function botAccessBlockReason(input: {
     if (isBotFileMutation(kind, toolName)) {
       return 'Bot is read-only: file edits are not permitted';
     }
+    // MCP tools can't be assumed read-only — only the ones the Interactive+
+    // policy already proves safe (local read-only schema tools, single-statement
+    // SELECT/EXPLAIN/SHOW) may run; everything else fails closed.
+    const mcpServer = (input.mcpServer || '').trim();
+    const isMcp =
+      kind.trim().toLowerCase() === 'mcp' ||
+      Boolean(mcpServer) ||
+      /^mcp__/i.test(toolName) ||
+      isLocalMcpTool(toolName, mcpServer) ||
+      isRemoteOrUntrustedMcp(toolName, mcpServer);
+    if (isMcp) {
+      const verdict = evaluateInteractivePlusMcp({
+        toolName: input.mcpTool || toolName,
+        server: mcpServer || undefined,
+        rawInput: input.rawInput,
+      });
+      if (verdict.decision === 'allow') return undefined;
+      return `Bot is read-only: ${verdict.reason}`;
+    }
     return undefined;
   }
 
   if (access === 'subpaths') {
+    // Shell commands can't be path-verified — fail closed so a docs-scoped
+    // bot can't write outside allowedPaths via `bash`/`run_command`.
+    if (shell) {
+      return 'Bot is restricted to specific paths: shell commands are not permitted';
+    }
     if (!isBotFileMutation(kind, toolName)) return undefined;
     const target = (input.filePath || '').trim();
     const root = input.workspaceRoot || input.cwd || '';

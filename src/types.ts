@@ -234,6 +234,9 @@ export interface ThreadSummary {
   isReadOnly?: boolean;
   worktreeSlug?: string;
   planMode?: boolean;
+  /** Bot backing this thread (bot DM tabs only; in-memory binding). */
+  botId?: string;
+  botName?: string;
 }
 
 /** Per-tab attention flags for inactive tab pills. */

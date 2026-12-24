@@ -349,12 +349,14 @@ import {
   type LoadedBot,
 } from './botRegistry';
 import {
+  BOT_DELEGATION_MAX_HOPS,
   buildHandoffMessage,
   canDelegate,
   clipHandoffSummary,
   eligibleDelegationTargets,
   findBotByNameOrId,
   parseBotMention,
+  parseDelegationDirective,
 } from './botDelegation';
 
 function normalizeReviewRel(uriPath: string): string {
@@ -1468,11 +1470,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const model = (prefs?.model ?? (threadId === this.activeThreadId ? this.activeModel : '')) || '';
     const effort = prefs?.effort ?? (threadId === this.activeThreadId ? this.activeEffort : undefined);
     const baseRules = strList('extraRules');
+    const rulePaths = [...baseRules];
     const botRulePath = bot ? this.botRegistry?.rulesPathFor(bot) : undefined;
-    const extraRules =
-      botRulePath && !baseRules.includes(botRulePath)
-        ? [...baseRules, botRulePath]
-        : baseRules;
+    if (botRulePath && !rulePaths.includes(botRulePath)) rulePaths.push(botRulePath);
+    const delegationRulePath = this.botDelegationRulePath(threadId, bot);
+    if (delegationRulePath && !rulePaths.includes(delegationRulePath)) {
+      rulePaths.push(delegationRulePath);
+    }
+    const extraRules = rulePaths;
     return {
       workspaceRoot: state?.worktreeSlug !== undefined && state.workspaceRoot ? state.workspaceRoot : root,
       worktree:
@@ -1486,7 +1491,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       discoverWorkspaces: cfg.get<string>('discoverWorkspaces') === 'auto' ? 'auto' : 'off',
       extraRules,
       planRulePath: this.context.asAbsolutePath('resources/rules/plan-mode.md'),
-      extraSkills: strList('extraSkills'),
+      extraSkills: [...strList('extraSkills'), ...(bot?.skills ?? [])],
       pluginDirs: strList('pluginDirs'),
       additionalWorkspaces: (vscode.workspace.workspaceFolders ?? [])
         .slice(1)
@@ -3426,7 +3431,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (turnBot && nativeId) {
         this.botRegistry?.setLastSessionId(turnBot.id, nativeId);
       }
-      if (!turnWasInterrupted) this.maybeNotifyBotFinished(threadId);
+      if (!turnWasInterrupted) {
+        this.maybeNotifyBotFinished(threadId);
+        this.maybeOfferBotDelegation(threadId);
+      }
       if (memory && usageTotals) {
         memory.previousUsage = {
           input: usageTotals.input,
@@ -7212,6 +7220,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         ? { worktreeSlug: this.tabSessions.getState(thread.id)?.worktreeSlug || 'worktree' }
         : {}),
       ...(this.tabSessions.getState(thread.id)?.planMode ? { planMode: true } : {}),
+      ...(this.tabSessions.getState(thread.id)?.botId
+        ? {
+            botId: this.tabSessions.getState(thread.id)!.botId,
+            botName: this.botRegistry?.get(this.tabSessions.getState(thread.id)!.botId!)?.name,
+          }
+        : {}),
     };
   }
 
@@ -9651,6 +9665,89 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       });
   }
 
+  /**
+   * Generated `--rule` file telling a delegating bot which teammates exist and
+   * the ```bot-delegate fence format. Written per-spawn into globalStorage so
+   * bot.json / rules.md stay untouched. Only emitted when the bot may delegate
+   * and the 1-hop budget allows it.
+   */
+  private botDelegationRulePath(
+    threadId: string,
+    bot: LoadedBot | undefined,
+  ): string | undefined {
+    if (!bot?.allowDelegation) return undefined;
+    const hopDepth = this.tabSessions.getState(threadId)?.botHopDepth ?? 0;
+    if (hopDepth >= BOT_DELEGATION_MAX_HOPS) return undefined;
+    const delegationEnabled =
+      vscode.workspace
+        .getConfiguration('auggie')
+        .get<boolean>('bots.enableAgentDelegation') ?? true;
+    if (!delegationEnabled) return undefined;
+    const peers = (this.botRegistry?.list() ?? []).filter(
+      (b) => b.id !== bot.id && this.botAllowedHere(b),
+    );
+    if (!peers.length) return undefined;
+    const dir = path.join(this.context.globalStorageUri.fsPath, 'bot-delegation');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${bot.id}.md`);
+    const lines = [
+      '# Bot delegation',
+      '',
+      `You are ${bot.name}. You may hand a sub-task to another specialist bot by ending your reply with exactly one fenced block:`,
+      '',
+      '```bot-delegate',
+      'bot: <exact bot name>',
+      'task: <one-paragraph task including relevant file paths and findings>',
+      '```',
+      '',
+      'Delegate at most once per reply, only when another bot is clearly better suited. Do not delegate to yourself. The delegated bot runs under its own rules and permissions.',
+      '',
+      'Available bots:',
+      ...peers.map(
+        (b) =>
+          `- ${b.name}${b.role ? ` — ${b.role}` : ''} [${this.botAccessLabel(b)}${b.allowDelegation ? '' : ', no delegation'}]`,
+      ),
+      '',
+    ];
+    try {
+      fs.writeFileSync(file, lines.join('\n'), 'utf8');
+      return file;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * After a bot turn ends, look for a ```bot-delegate fence in its final reply
+   * and route it through the standard handoff pipeline (approval card in
+   * Assisted/Interactive+, hard maxHops=1, target bot's own permissions).
+   */
+  private maybeOfferBotDelegation(threadId: string): void {
+    const bot = this.botForTab(threadId);
+    if (!bot) return;
+    const delegationEnabled =
+      vscode.workspace
+        .getConfiguration('auggie')
+        .get<boolean>('bots.enableAgentDelegation') ?? true;
+    if (!delegationEnabled) return;
+    const thread = this.resolveThread(threadId);
+    const lastAssistant = [...(thread?.messages ?? [])]
+      .reverse()
+      .find((m) => m.role === 'assistant' && m.text?.trim());
+    const directive = parseDelegationDirective(lastAssistant?.text);
+    if (!directive) return;
+    const hopDepth = this.tabSessions.getState(threadId)?.botHopDepth ?? 0;
+    if (hopDepth >= BOT_DELEGATION_MAX_HOPS) return;
+    const target = findBotByNameOrId(this.botRegistry?.list() ?? [], directive.botName);
+    if (!target || target.id === bot.id) return;
+    const task = directive.task.trim() || `Continue the work from ${bot.name}.`;
+    void this.dispatchBotHandoff({
+      botId: target.id,
+      text: `Delegated by ${bot.name}:\n\n${task}`,
+      sourceThreadId: threadId,
+    });
+  }
+
   /** `@bot:<name> <task>` delegation from any composer. */
   private async handleBotMention(
     mention: { botName: string; task: string },
@@ -9680,6 +9777,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     if (!target) {
       void vscode.window.showWarningMessage(`Auggie: no bot named “${mention.botName}”.`);
+      return;
+    }
+    if (sourceBot && target.id === sourceBot.id) {
+      void vscode.window.showWarningMessage(`Auggie: ${target.name} cannot delegate to itself.`);
       return;
     }
     if (!this.botAllowedHere(target)) {
@@ -9751,6 +9852,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     const sourceBot = this.botForTab(input.sourceThreadId);
+    if (sourceBot && target.id === sourceBot.id) {
+      void vscode.window.showWarningMessage(`Auggie: ${target.name} cannot hand off to itself.`);
+      return;
+    }
     const sourceState = input.sourceThreadId
       ? this.tabSessions.getState(input.sourceThreadId)
       : undefined;

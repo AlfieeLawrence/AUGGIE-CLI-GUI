@@ -12,6 +12,9 @@ export type HistoryThreadLike = {
   messages?: ReadonlyArray<unknown>;
   /** Last known context % from ACP/jsonl (optional). */
   lastContextPct?: number;
+  /** Bot backing this thread (bot DM tabs only). */
+  botId?: string;
+  botName?: string;
 };
 
 /** Real-time filter by title, session id, or workspace path. */
@@ -30,6 +33,8 @@ export function filterHistoryThreads<T extends HistoryThreadLike>(
       t.id || '',
       t.nativeSessionId || '',
       t.workspacePath || '',
+      t.botId ? `bot:${t.botId}` : '',
+      t.botName || '',
     ]
       .join('\n')
       .toLowerCase();

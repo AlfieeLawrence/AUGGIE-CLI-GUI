@@ -190,7 +190,8 @@
     "src/botRegistry.ts",
     "src/botDelegation.ts",
     "src/v320.test.ts",
-    "src/v330.test.ts"
+    "src/v330.test.ts",
+    "src/v340.test.ts"
   ],
   "exclude": [],
   "compilerOptions": {

@@ -55,6 +55,7 @@ import {
   normalizeFenceMarkdown,
   sanitizeRenderedHtml,
 } from '../src/markdownRender';
+import { stripDelegationDirectives } from '../src/botDelegationDirective';
 import {
   filterHistoryThreads,
   formatHistoryMeta,
@@ -448,6 +449,75 @@ const chromeEl = document.querySelector('.chrome') as HTMLElement;
 let agentsRailItems: import('../src/types').AgentRailItem[] = [];
 let botsRailItems: import('../src/types').BotRailItem[] = [];
 
+/** Stable 0–359 hue per bot id for tinted monogram avatars. */
+function botHue(id: string): number {
+  let h = 0;
+  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
+  return h % 360;
+}
+
+function botGlyphEl(bot: { id: string; name: string; avatarGlyph?: string }, cls = 'bot-glyph'): HTMLElement {
+  const glyph = (bot.avatarGlyph || bot.name.slice(0, 2)).trim();
+  const node = el('span', cls, glyph) as HTMLElement;
+  node.style.setProperty('--bot-hue', String(botHue(bot.id)));
+  return node;
+}
+
+/** The bot backing the active tab, when the active thread is a bot DM. */
+function activeBotRailItem(): import('../src/types').BotRailItem | undefined {
+  const id = state.activeThreadId;
+  if (!id) return undefined;
+  return botsRailItems.find((b) => b.tabId === id);
+}
+
+/** Identity strip above the transcript for bot threads + iMessage styling hook. */
+function renderBotProfile(): void {
+  const bot = activeBotRailItem();
+  transcript.classList.toggle('bot-thread', Boolean(bot));
+  if (!bot) {
+    botProfile.classList.add('hidden');
+    botProfile.innerHTML = '';
+    return;
+  }
+  botProfile.classList.remove('hidden');
+  botProfile.innerHTML = '';
+  const row = el('div', 'bot-profile-row');
+  row.appendChild(botGlyphEl(bot, 'bot-glyph bot-profile-avatar'));
+  const text = el('div', 'bot-profile-text');
+  const nameLine = el('div', 'bot-profile-name-line');
+  nameLine.appendChild(el('span', 'bot-profile-name', bot.name));
+  if (bot.role) nameLine.appendChild(el('span', 'bot-profile-role', bot.role));
+  text.appendChild(nameLine);
+  const metaParts = [bot.scopeLabel, bot.accessLabel, bot.status].filter(Boolean) as string[];
+  const meta = el('div', 'bot-profile-meta');
+  metaParts.forEach((part, i) => {
+    if (i > 0) meta.appendChild(el('span', 'agents-rail-sep', '·'));
+    meta.appendChild(el('span', i === metaParts.length - 1 ? 'agents-rail-status' : '', part));
+  });
+  text.appendChild(meta);
+  row.appendChild(text);
+  const actions = el('div', 'bot-profile-actions');
+  const rulesBtn = el('button', 'act-btn', 'Edit rules') as HTMLButtonElement;
+  rulesBtn.type = 'button';
+  rulesBtn.title = 'Open this bot’s rules.md';
+  rulesBtn.setAttribute('aria-label', `Edit rules for ${bot.name}`);
+  rulesBtn.innerHTML = `${ICONS.pencil}<span class="act-label">Edit rules</span>`;
+  rulesBtn.addEventListener('click', () =>
+    post({ type: 'bot:action', botId: bot.id, action: 'editRules' }),
+  );
+  const handoffBtn = el('button', 'act-btn handoff-btn', 'Hand off…') as HTMLButtonElement;
+  handoffBtn.type = 'button';
+  handoffBtn.title = 'Hand this conversation off to another bot';
+  handoffBtn.setAttribute('aria-label', 'Hand off to a bot');
+  handoffBtn.innerHTML = `${ICONS.handoff}<span class="act-label">Hand off…</span>`;
+  handoffBtn.addEventListener('click', () =>
+    post({ type: 'bot:handoff', threadId: state.activeThreadId }),
+  );
+  actions.append(rulesBtn, handoffBtn);
+  row.appendChild(actions);
+  botProfile.appendChild(row);
+}
+
 /** Sticky-bottom transcript scroll pin (global transcript). */
 let scrollPin: ScrollPinState = createScrollPinState(true);
 
@@ -639,6 +709,9 @@ busyBanner.appendChild(
     'Another tab is running or awaiting approval — click the active tab to respond or stop',
   ),
 );
+/** Compact identity strip shown above the transcript when a bot tab is active. */
+const botProfile = el('div', 'bot-profile hidden');
+botProfile.id = 'bot-profile';
 const composerHint = el('div', 'banner soft hidden');
 composerHint.id = 'composer-hint';
 composerHint.appendChild(el('span', '', ''));
@@ -1143,6 +1216,7 @@ app.append(
   settingsPanel,
   bannerHost,
   busyBanner,
+  botProfile,
   transcript,
   planStrip,
   liveTaskHost,
@@ -1813,6 +1887,7 @@ function paintThread(thread: ThreadSummary, freshContext?: boolean): void {
   }
   post({ type: 'tab:focus', threadId: thread.id });
   resetComposerTriggerDismissal();
+  renderBotProfile();
   pinAndScrollToBottom();
   if (!thread.messages.length) {
     showEmptyState();
@@ -2244,7 +2319,7 @@ function appendFilesChangedLink(node: HTMLElement, steps: StepSummary[] | undefi
 
 function renderMarkdownHtml(text: string): string {
   try {
-    const normalized = normalizeFenceMarkdown(text);
+    const normalized = normalizeFenceMarkdown(stripDelegationDirectives(text));
     const html = marked.parse(normalized, { async: false }) as string;
     return sanitizeRenderedHtml(enhanceCodeBlockHtml(html));
   } catch {
@@ -4004,10 +4079,9 @@ function renderAgentsRail(): void {
         const open = el('button', 'agents-rail-open') as HTMLButtonElement;
         open.type = 'button';
         open.tabIndex = -1;
-        const glyph = (bot.avatarGlyph || bot.name.slice(0, 2)).trim();
         open.title = `${bot.name}${bot.role ? ` · ${bot.role}` : ''} — ${bot.status}`;
         const line1 = el('span', 'agents-rail-line');
-        line1.appendChild(el('span', 'bot-glyph', glyph));
+        line1.appendChild(botGlyphEl(bot));
         const nameWrap = el('span', 'agents-rail-text');
         const nameLine = el('span', 'agents-rail-line');
         nameLine.appendChild(el('span', 'agents-rail-name', bot.name));
@@ -4542,6 +4616,7 @@ function renderTabs(): void {
       renderSubagentDrawer();
       switchComposerTab(threadId);
       state.activeThreadId = threadId;
+      renderBotProfile();
       bannerHost.innerHTML = '';
       state.review = [];
       state.isChangesDockCollapsed = true;
@@ -5607,7 +5682,14 @@ function renderPanels(): void {
         item.tabIndex = 0;
         item.setAttribute('role', 'button');
         const main = el('div', 'history-main');
-        main.appendChild(el('span', 'history-title', thread.title || 'New chat'));
+        const titleRow = el('span', 'history-title-row');
+        titleRow.appendChild(el('span', 'history-title', thread.title || 'New chat'));
+        if (thread.botName || thread.botId) {
+          const badge = el('span', 'bot-pill history-bot-badge', `◈ ${thread.botName || thread.botId}`);
+          badge.title = `Bot session${thread.botName ? ` — ${thread.botName}` : ''}`;
+          titleRow.appendChild(badge);
+        }
+        main.appendChild(titleRow);
         main.appendChild(el('span', 'history-time', relativeTime(thread.updatedAt)));
         main.appendChild(el('span', 'history-sub', formatHistoryMeta(thread)));
         const rowActions = el('div', 'history-actions');
@@ -6147,6 +6229,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     agentsRailItems = incoming.agents;
     botsRailItems = incoming.bots ?? [];
     renderAgentsRail();
+    renderBotProfile();
     renderReview();
     return;
   }
@@ -6170,6 +6253,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
     document.body.classList.toggle('view-panel', incoming.mode === 'panel');
     document.body.classList.toggle('view-sidebar', incoming.mode === 'sidebar');
     btnExpand.hidden = incoming.mode === 'panel';
+    renderBotProfile();
     return;
   }
   if (incoming?.type === 'preview:image') {
@@ -6541,6 +6625,7 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       renderPanels();
       renderChrome();
       renderTabs();
+      renderBotProfile();
       if (msg.activeThreadId) {
         const active = msg.threads.find((t) => t.id === msg.activeThreadId);
         if (

@@ -31,6 +31,8 @@ export interface BotConfig {
   access: BotAccess;
   /** Glob/prefix patterns like `docs/**`, `tests/**` — used when access === 'subpaths'. */
   allowedPaths?: string[];
+  /** Skill files/dirs passed to `auggie --skill` (a bot can be built around a skill). */
+  skills?: string[];
   defaultMode: BotDefaultMode;
   /** `auto_efficient` | `auto_regular` | `auto_max` | concrete model id. */
   defaultAutoTier?: string;
@@ -55,6 +57,7 @@ export interface BotTemplate {
   scope?: BotScope;
   access?: BotAccess;
   allowedPaths?: string[];
+  skills?: string[];
   defaultMode?: BotDefaultMode;
   defaultAutoTier?: string;
   notifyOnComplete?: boolean;
@@ -126,6 +129,7 @@ export function parseBotConfig(raw: unknown): BotConfig | undefined {
     allowedWorkspaces: allowedWorkspaces?.length ? allowedWorkspaces : undefined,
     access,
     allowedPaths,
+    skills: normalizeStringList(obj.skills),
     defaultMode,
     defaultAutoTier: String(obj.defaultAutoTier ?? '').trim() || undefined,
     notifyOnComplete: obj.notifyOnComplete !== false,
@@ -149,6 +153,7 @@ export function serializeBotConfig(bot: BotConfig): string {
   if (bot.avatarGlyph) clean.avatarGlyph = bot.avatarGlyph;
   if (bot.allowedWorkspaces?.length) clean.allowedWorkspaces = bot.allowedWorkspaces;
   if (bot.allowedPaths?.length) clean.allowedPaths = bot.allowedPaths;
+  if (bot.skills?.length) clean.skills = bot.skills;
   if (bot.defaultAutoTier) clean.defaultAutoTier = bot.defaultAutoTier;
   if (bot.lastSessionId) clean.lastSessionId = bot.lastSessionId;
   return `${JSON.stringify(clean, null, 2)}\n`;
@@ -186,6 +191,7 @@ export function loadBotTemplates(templatesPath: string | undefined): BotTemplate
           scope: SCOPE_VALUES.has(t.scope as BotScope) ? (t.scope as BotScope) : 'global',
           access: ACCESS_VALUES.has(t.access as BotAccess) ? (t.access as BotAccess) : 'full_workspace',
           allowedPaths: normalizeStringList(t.allowedPaths),
+          skills: normalizeStringList(t.skills),
           defaultMode: MODE_VALUES.has(t.defaultMode as BotDefaultMode)
             ? (t.defaultMode as BotDefaultMode)
             : 'interactive_plus',
@@ -330,6 +336,7 @@ export class BotRegistry {
         (this.workspaceRoot ? [normalizeWorkspacePath(this.workspaceRoot)] : undefined),
       access: overrides.access ?? template.access ?? 'full_workspace',
       allowedPaths: overrides.allowedPaths ?? template.allowedPaths,
+      skills: overrides.skills ?? template.skills,
       defaultMode: overrides.defaultMode ?? template.defaultMode ?? 'interactive_plus',
       defaultAutoTier: overrides.defaultAutoTier ?? template.defaultAutoTier,
       notifyOnComplete: overrides.notifyOnComplete ?? template.notifyOnComplete ?? true,
