@@ -100,6 +100,12 @@ export interface TabSessionState {
   botId?: string;
   /** Bot-to-bot delegation depth — hard-capped at 1 (no recursive loops). */
   botHopDepth?: number;
+  /** Set on a delegation target: threadId of the calling bot to return the result to. */
+  delegationReturnTo?: string;
+  /** Display name of the calling bot for the return message prefix. */
+  delegationReturnFrom?: string;
+  /** Auto-return deliveries into this thread without a human send — loop cap. */
+  delegationReturnStreak?: number;
   priorPermissionMode?: PermissionPreset;
   mcpConfigDirty: boolean;
   consecutiveAutoRestarts: number;

@@ -4419,8 +4419,9 @@ input:focus-visible,
   white-space: pre-wrap;
 }
 .transcript.bot-thread .msg.user .msg-actions {
-  right: 8px;
   top: -12px;
+  bottom: auto;
+  right: 8px;
 }
 .transcript.bot-thread .msg.assistant {
   align-self: stretch;

@@ -350,6 +350,7 @@ import {
 } from './botRegistry';
 import {
   BOT_DELEGATION_MAX_HOPS,
+  BOT_DELEGATION_RETURN_MAX,
   buildHandoffMessage,
   canDelegate,
   clipHandoffSummary,
@@ -357,6 +358,7 @@ import {
   findBotByNameOrId,
   parseBotMention,
   parseDelegationDirective,
+  stripDelegationDirectives,
 } from './botDelegation';
 
 function normalizeReviewRel(uriPath: string): string {
@@ -2759,7 +2761,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async handleSend(msg: Extract<WebviewToHostMessage, { type: 'turn:send' }>): Promise<void> {
+  private async handleSend(
+    msg: Extract<WebviewToHostMessage, { type: 'turn:send' }>,
+    opts?: { delegationInternal?: boolean },
+  ): Promise<void> {
     const requestedTab = msg.tabId && (this.tabSessions.getState(msg.tabId) || this.resolveThread(msg.tabId) || this.draftThread?.id === msg.tabId)
       ? msg.tabId
       : undefined;
@@ -2769,6 +2774,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.clearComposerDraftAndBroadcast(this.activeThreadId);
     }
     const sendTab = requestedTab || this.activeThreadId;
+    // A human (non-delegation) send resets the auto-return loop streak.
+    if (sendTab && !opts?.delegationInternal) {
+      const st = this.tabSessions.getState(sendTab);
+      if (st?.delegationReturnStreak) st.delegationReturnStreak = 0;
+    }
     // Credit safety: local GUI slash actions never reach ACP session/prompt.
     const leading = parseLeadingSlashCommand(msg.text || '');
     if (
@@ -3434,6 +3444,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (!turnWasInterrupted) {
         this.maybeNotifyBotFinished(threadId);
         this.maybeOfferBotDelegation(threadId);
+        void this.maybeReturnDelegationResult(threadId);
       }
       if (memory && usageTotals) {
         memory.previousUsage = {
@@ -9748,6 +9759,49 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  /**
+   * Delegation return path: when a bot that was delegated to finishes its turn,
+   * deliver its final reply back into the calling bot's thread so the caller
+   * can continue the work. One-shot per delegation; a streak cap stops
+   * autopilot A↔B ping-pong when no human ever types in the thread.
+   */
+  private async maybeReturnDelegationResult(threadId: string): Promise<void> {
+    const state = this.tabSessions.getState(threadId);
+    const returnTo = state?.delegationReturnTo;
+    if (!state || !returnTo) return;
+    const fromName = state.delegationReturnFrom || 'delegated bot';
+    state.delegationReturnTo = undefined;
+    state.delegationReturnFrom = undefined;
+
+    const srcState = this.tabSessions.getState(returnTo);
+    if (!srcState) return;
+    const streak = (srcState.delegationReturnStreak ?? 0) + 1;
+    srcState.delegationReturnStreak = streak;
+    if (streak > BOT_DELEGATION_RETURN_MAX) {
+      void vscode.window.showWarningMessage(
+        `Auggie: delegation loop limit reached — ${fromName} returned a result but the calling bot kept delegating. Send a message in its chat to reset.`,
+      );
+      return;
+    }
+
+    const thread = this.resolveThread(threadId);
+    const lastAssistant = [...(thread?.messages ?? [])]
+      .reverse()
+      .find((m) => m.role === 'assistant' && m.text?.trim());
+    const reply = stripDelegationDirectives(lastAssistant?.text).trim();
+    if (!reply) return;
+    const clipped = reply.length > 4000 ? `${reply.slice(0, 4000)}\n…(truncated)` : reply;
+    await this.handleSend(
+      {
+        type: 'turn:send',
+        text: `Result from ${fromName}:\n\n${clipped}`,
+        attachedFiles: [],
+        tabId: returnTo,
+      },
+      { delegationInternal: true },
+    );
+  }
+
   /** `@bot:<name> <task>` delegation from any composer. */
   private async handleBotMention(
     mention: { botName: string; task: string },
@@ -9891,13 +9945,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!botTabId) return;
     const nextHop = sourceBot ? (sourceState?.botHopDepth ?? 0) + 1 : 0;
     const st = this.tabSessions.getState(botTabId);
-    if (st) st.botHopDepth = nextHop;
-    await this.handleSend({
-      type: 'turn:send',
-      text: input.text,
-      attachedFiles: [],
-      tabId: botTabId,
-    });
+    if (st) {
+      st.botHopDepth = nextHop;
+      // Bot-initiated delegation: deliver the target's final reply back to the
+      // calling bot's thread when its turn completes (one-shot, streak-capped).
+      if (sourceBot && input.sourceThreadId) {
+        st.delegationReturnTo = input.sourceThreadId;
+        st.delegationReturnFrom = sourceBot.name;
+      }
+    }
+    await this.handleSend(
+      {
+        type: 'turn:send',
+        text: input.text,
+        attachedFiles: [],
+        tabId: botTabId,
+      },
+      { delegationInternal: true },
+    );
   }
 
   async quickSwitchAgent(): Promise<void> {

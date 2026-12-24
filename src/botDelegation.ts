@@ -12,6 +12,12 @@ import { stripDelegationDirectives } from './botDelegationDirective';
 
 export const BOT_DELEGATION_MAX_HOPS = 1;
 
+/**
+ * Max consecutive delegation-result auto-returns into one thread without a
+ * human send. Stops autopilot A↔B ping-pong; a real user message resets it.
+ */
+export const BOT_DELEGATION_RETURN_MAX = 4;
+
 /** `@bot:<name> <task>` — leading mention that delegates to another bot. */
 export const BOT_MENTION_RE = /^@bot:([^\s]+)\s*([\s\S]*)$/i;
 

@@ -229,4 +229,16 @@ describe('v3.4.0 — wiring assertions', () => {
     assert.ok(css.includes('.bot-profile'));
     assert.ok(css.includes('.transcript.bot-thread'));
   });
+
+  test('delegation results return to the calling bot, streak-capped', () => {
+    const src = read('src/chatViewProvider.ts');
+    assert.ok(src.includes('delegationReturnTo'));
+    assert.ok(src.includes('maybeReturnDelegationResult'));
+    assert.ok(src.includes('BOT_DELEGATION_RETURN_MAX'));
+    assert.ok(src.includes('delegationInternal'));
+    const state = read('src/tabSession.ts');
+    assert.ok(state.includes('delegationReturnStreak'));
+    const del = read('src/botDelegation.ts');
+    assert.ok(del.includes('BOT_DELEGATION_RETURN_MAX'));
+  });
 });
